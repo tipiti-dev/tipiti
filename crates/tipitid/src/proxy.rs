@@ -93,7 +93,8 @@ pub enum Launcher {
         abilities: Abilities,
         requests: mpsc::Sender<Request>,
         exit: Arc<Mutex<Option<String>>>,
-        redirect: Arc<Mutex<Option<String>>>,
+        /// The supervisor's last answer to a redirection, if there was one.
+        redirect: Arc<Mutex<Option<Result<(), String>>>>,
     },
 }
 
@@ -130,7 +131,7 @@ impl Launcher {
             while let Ok(event) = ipc::read(&mut reader, crate::supervisor::MAX_MESSAGE).await {
                 match event {
                     Event::ProxyExited(status) => *lock(&last_exit) = Some(status),
-                    Event::Redirect(error) => *lock(&last_redirect) = error,
+                    Event::Redirect(error) => *lock(&last_redirect) = Some(error.map_or(Ok(()), Err)),
                     Event::Ready(_) => {}
                 }
             }
@@ -203,7 +204,15 @@ impl Launcher {
         }
     }
 
-    fn redirect_error(&self) -> Option<String> {
+    /// The rules expire now, so an old answer says nothing about later ones.
+    fn forget_redirect(&self) {
+        if let Self::Supervised { redirect, .. } = self {
+            *lock(redirect) = None;
+        }
+    }
+
+    /// `None` until the supervisor has answered.
+    fn redirect_result(&self) -> Option<Result<(), String>> {
         match self {
             Self::Supervised { redirect, .. } => lock(redirect).clone(),
             Self::Direct { .. } => None,
@@ -425,7 +434,7 @@ impl ProxyModule {
             error = Some(report.failures.join("; "));
         }
         if state.redirecting && error.is_none() {
-            error = self.launcher.redirect_error();
+            error = self.launcher.redirect_result().and_then(Result::err);
         }
         ProxyStatus {
             running: state.connected,
@@ -440,7 +449,7 @@ impl ProxyModule {
             scriptlets: report.scriptlets,
             ca: report.ca.clone(),
             passthrough: lock(&self.pairs).pairs.clone(),
-            transparent: state.redirecting && self.launcher.redirect_error().is_none(),
+            transparent: state.redirecting && self.launcher.redirect_result() == Some(Ok(())),
         }
     }
 
@@ -613,6 +622,8 @@ impl ProxyModule {
                     let plan = current.redirect.as_ref().filter(|_| is_ready);
                     if let Some(plan) = plan {
                         self.launcher.redirect(Some(plan));
+                    } else {
+                        self.launcher.forget_redirect();
                     }
                     lock(&self.state).redirecting = plan.is_some();
                 }
@@ -789,6 +800,27 @@ mod tests {
     fn device(matches: &[&str], level: Option<Level>) -> DeviceConfig {
         let matches = matches.iter().map(ToString::to_string).collect();
         DeviceConfig { id: "a".into(), matches, level, ..DeviceConfig::default() }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn redirection_counts_only_after_the_supervisor_confirmed_it() {
+        let (requests, mut received) = mpsc::channel(4);
+        let redirect = Arc::new(Mutex::new(None));
+        let launcher = Launcher::Supervised {
+            abilities: Abilities::default(),
+            requests,
+            exit: Arc::default(),
+            redirect: redirect.clone(),
+        };
+        let plan = Plan { interfaces: vec!["br-lan".into()], port: 8443, rules: Vec::new(), others: true };
+        launcher.redirect(Some(&plan));
+        assert!(matches!(received.recv().await, Some(Request::Redirect(sent)) if sent == plan));
+        assert_eq!(launcher.redirect_result(), None, "asked, but not answered");
+        *lock(&redirect) = Some(Ok(()));
+        assert_eq!(launcher.redirect_result(), Some(Ok(())));
+        launcher.forget_redirect();
+        assert_eq!(launcher.redirect_result(), None, "after the rules expired");
     }
 
     #[test]
