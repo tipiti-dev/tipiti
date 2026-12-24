@@ -117,6 +117,13 @@ fn remove_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
+/// An error with everything that led to it; the outermost text alone is often
+/// as vague as "http2 error".
+fn causes(error: &(dyn std::error::Error + 'static)) -> String {
+    let chain = std::iter::successors(Some(error), |e| e.source()).map(ToString::to_string);
+    chain.collect::<Vec<_>>().join(": ")
+}
+
 /// Handles one request and always produces a response.
 pub async fn handle(
     shared: &Arc<Shared>,
@@ -157,7 +164,10 @@ pub async fn handle(
     let rewrite = engine.filter(|_| is_page(kind));
     match forward(shared, route, origin, request, target, &url, rewrite).await {
         Ok(response) => response,
-        Err(error) => message(StatusCode::BAD_GATEWAY, &format!("{} cannot be reached: {error}", route.host)),
+        Err(error) => message(
+            StatusCode::BAD_GATEWAY,
+            &format!("{} cannot be reached: {}", route.host, causes(&*error)),
+        ),
     }
 }
 

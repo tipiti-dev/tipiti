@@ -16,6 +16,8 @@ use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Browsers accept this much; some news sites send more than 16 KB.
+pub const MAX_HEADERS: u32 = 256 << 10;
 const NEXT_ADDRESS_AFTER: Duration = Duration::from_millis(250);
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -99,6 +101,7 @@ async fn start(
         let (sender, connection) = conn::http2::Builder::new(TokioExecutor::new())
             .initial_stream_window_size(256 << 10)
             .initial_connection_window_size(1 << 20)
+            .max_header_list_size(MAX_HEADERS)
             .handshake(TokioIo::new(stream))
             .await?;
         tokio::spawn(connection);

@@ -284,6 +284,7 @@ async fn inspect(
             .initial_stream_window_size(256 << 10)
             .initial_connection_window_size(1 << 20)
             .max_concurrent_streams(128)
+            .max_header_list_size(origin::MAX_HEADERS)
             .keep_alive_interval(IDLE)
             .serve_connection(TokioIo::new(client), service)
             .await

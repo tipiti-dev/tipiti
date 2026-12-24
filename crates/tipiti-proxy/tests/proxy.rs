@@ -91,6 +91,11 @@ async fn origin_response(
             .header("alt-svc", "h3=\":443\"")
             .body(Full::from(PAGE).boxed_unsync())
             .unwrap(),
+        "/headers" => {
+            let received = request.headers().get("cookie").map_or(0, |c| c.len());
+            let body = Full::from(received.to_string()).boxed_unsync();
+            builder.header("x-large", "y".repeat(40_000)).body(body).unwrap()
+        }
         "/endless" => {
             let body = StreamBody::new(Endless);
             builder.body(body.boxed_unsync()).unwrap()
@@ -145,7 +150,8 @@ async fn origin(tls: Option<Arc<ServerConfig>>) -> u16 {
                 };
                 let Ok(stream) = TlsAcceptor::from(tls).accept(stream).await else { return };
                 if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
-                    let http2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                    let mut http2 = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                    http2.max_header_list_size(1 << 20);
                     let _ = http2.serve_connection(TokioIo::new(stream), service).await;
                 } else {
                     let _ = http1.serve_connection(TokioIo::new(stream), service).with_upgrades().await;
@@ -395,8 +401,11 @@ async fn passes_blocks_and_inspects() {
         .unwrap();
     assert!(is_ours(&stream));
     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
-    let (mut sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .max_header_list_size(1 << 20)
+        .handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
     tokio::spawn(connection);
     let site = format!("https://site.example:{port}");
     let page = sender.send_request(get(&format!("{site}/page"), "document")).await.unwrap();
@@ -410,6 +419,12 @@ async fn passes_blocks_and_inspects() {
             "<script src=\"/app.js\"></script></head><body><div class=\"ad\">x</div></body></html>"
         )
     );
+
+    // Some sites send more than the 16 KB that HTTP/2 libraries accept by default.
+    let mut request = get(&format!("{site}/headers"), "empty");
+    request.headers_mut().insert("cookie", "z".repeat(40_000).parse().unwrap());
+    let large = sender.send_request(request).await.unwrap();
+    assert_eq!((large.status(), text(large).await.as_str()), (StatusCode::OK, "40000"));
 
     let blocked = sender.send_request(get(&format!("{site}/ad.js"), "script")).await.unwrap();
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
@@ -530,9 +545,11 @@ async fn plain_http_is_filtered_and_forwarded() {
     let page =
         sender.send_request(get(&format!("http://site.example:{port}/page"), "document")).await.unwrap();
     assert!(text(page).await.contains(".ad{display:none!important}"));
+    sender.ready().await.unwrap();
     let blocked = sender.send_request(get(&format!("http://bad.example:{port}/"), "document")).await.unwrap();
     assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
     drop(text(blocked).await);
+    sender.ready().await.unwrap();
     let other =
         sender.send_request(get(&format!("http://other.example:{port}/x"), "document")).await.unwrap();
     assert_eq!(text(other).await, format!("/x for other.example:{port}"));
