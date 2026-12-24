@@ -1,0 +1,2663 @@
+{
+  "components": {
+    "schemas": {
+      "ApiError": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "issues": {
+            "description": "Settings that failed validation.",
+            "items": {
+              "$ref": "#/components/schemas/ConfigIssue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ApiToken": {
+        "properties": {
+          "created": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created"
+        ],
+        "type": "object"
+      },
+      "Applied": {
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "warnings": {
+            "description": "Settings that were saved but could not take full effect.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "BlockConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "addresses": {
+            "default": [],
+            "description": "Addresses returned by the `address` mode.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/BlockMode",
+            "default": "null"
+          },
+          "ttl": {
+            "default": 60,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "BlockMode": {
+        "enum": [
+          "null",
+          "nxdomain",
+          "nodata",
+          "refused",
+          "address"
+        ],
+        "type": "string"
+      },
+      "Bucket": {
+        "properties": {
+          "blocked": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cached": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queries": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "start": {
+            "description": "Unix time in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "queries",
+          "blocked",
+          "cached"
+        ],
+        "type": "object"
+      },
+      "ByteSize": {
+        "description": "Byte count such as \"8MiB\"",
+        "type": "string"
+      },
+      "CaStatus": {
+        "properties": {
+          "expires": {
+            "description": "Unix time in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fingerprint": {
+            "description": "SHA-256 of the root certificate.",
+            "type": "string"
+          },
+          "intermediate_expires": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "root_offline": {
+            "description": "The root key was exported and removed from this machine.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "fingerprint",
+          "expires",
+          "intermediate_expires",
+          "root_offline"
+        ],
+        "type": "object"
+      },
+      "CacheConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "max_ttl": {
+            "default": 86400,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "min_ttl": {
+            "default": 0,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "negative_ttl": {
+            "default": 900,
+            "description": "Upper bound for \"does not exist\" answers.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prefetch": {
+            "default": true,
+            "description": "Refresh popular names shortly before they expire.",
+            "type": "boolean"
+          },
+          "stale": {
+            "default": 86400,
+            "description": "How long an expired answer may be used while upstreams are slow or down; 0 disables it.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Capabilities": {
+        "description": "What the installed build and platform can do.",
+        "properties": {
+          "isolated_ca": {
+            "description": "The CA key is out of reach of the DNS process.",
+            "type": "boolean"
+          },
+          "mac_matching": {
+            "type": "boolean"
+          },
+          "platform": {
+            "type": "string"
+          },
+          "proxy": {
+            "type": "boolean"
+          },
+          "quic": {
+            "type": "boolean"
+          },
+          "transparent": {
+            "description": "Transparent mode needs Linux, nftables and a daemon started as root.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "proxy",
+          "quic",
+          "transparent",
+          "isolated_ca",
+          "mac_matching",
+          "platform"
+        ],
+        "type": "object"
+      },
+      "CheckRequest": {
+        "properties": {
+          "client": {
+            "description": "Client address, to apply that device's policy.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain"
+        ],
+        "type": "object"
+      },
+      "CheckResult": {
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "policy": {
+            "type": "string"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Reason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "blocked",
+          "policy"
+        ],
+        "type": "object"
+      },
+      "Config": {
+        "additionalProperties": false,
+        "properties": {
+          "device": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/DeviceConfig"
+            },
+            "type": "array"
+          },
+          "dns": {
+            "$ref": "#/components/schemas/DnsConfig",
+            "default": {
+              "allow": [
+                "private"
+              ],
+              "bind": [
+                "loopback",
+                "lan"
+              ],
+              "block": {
+                "addresses": [],
+                "mode": "null",
+                "ttl": 60
+              },
+              "block_ipv6": false,
+              "bootstrap": [
+                "9.9.9.9",
+                "1.1.1.1",
+                "2620:fe::fe"
+              ],
+              "cache": {
+                "max_ttl": 86400,
+                "min_ttl": 0,
+                "negative_ttl": 900,
+                "prefetch": true,
+                "stale": 86400
+              },
+              "keep_browsers_local": true,
+              "local_names": [
+                "lan",
+                "local",
+                "internal",
+                "home.arpa",
+                "localhost",
+                "onion",
+                "invalid",
+                "test"
+              ],
+              "pool": [
+                {
+                  "fallback": "reserve",
+                  "name": "main",
+                  "strategy": "hedged",
+                  "upstreams": [
+                    "https://dns.quad9.net/dns-query",
+                    "https://cloudflare-dns.com/dns-query"
+                  ]
+                },
+                {
+                  "name": "reserve",
+                  "strategy": "strict",
+                  "upstreams": [
+                    "tls://9.9.9.9",
+                    "tls://1.1.1.1"
+                  ]
+                }
+              ],
+              "port": 53,
+              "rate_limit": 200,
+              "record": [],
+              "route": [],
+              "timeout_ms": 5000
+            }
+          },
+          "enroll": {
+            "$ref": "#/components/schemas/EnrollConfig",
+            "default": {
+              "bind": [
+                "loopback",
+                "lan"
+              ],
+              "enabled": true,
+              "port": 8081,
+              "test_port": 8082
+            }
+          },
+          "filter": {
+            "$ref": "#/components/schemas/FilterConfig",
+            "default": {
+              "enabled": true,
+              "list": [
+                {
+                  "enabled": true,
+                  "id": "adguard-dns",
+                  "kind": "block",
+                  "name": "AdGuard DNS filter",
+                  "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt"
+                }
+              ],
+              "rules": [],
+              "update_hours": 24
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LimitsConfig",
+            "default": {
+              "dns_cache": "8MiB",
+              "inflight": 2048,
+              "list_download": "48MiB",
+              "lists": "16MiB",
+              "log_disk": "0",
+              "log_memory": "4MiB",
+              "tcp_connections": 256
+            }
+          },
+          "log": {
+            "$ref": "#/components/schemas/LogConfig",
+            "default": {
+              "anonymize": false,
+              "full_urls": false,
+              "queries": "all"
+            }
+          },
+          "panel": {
+            "$ref": "#/components/schemas/PanelConfig",
+            "default": {
+              "allow": [
+                "private"
+              ],
+              "bind": [
+                "loopback",
+                "lan"
+              ],
+              "cert": "",
+              "enabled": true,
+              "hosts": [],
+              "key": "",
+              "port": 8053,
+              "session_hours": 168,
+              "tls": "auto"
+            }
+          },
+          "policy": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/PolicyConfig"
+            },
+            "type": "array"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/ProxyConfig",
+            "default": {
+              "bind": [
+                "loopback",
+                "lan"
+              ],
+              "body_buffer": "1MiB",
+              "cosmetics": true,
+              "default_exclusions": true,
+              "default_level": "connection",
+              "enabled": false,
+              "exclude": [],
+              "max_connections": 512,
+              "over_limit": "passthrough",
+              "port": 8080,
+              "scriptlets": true
+            }
+          },
+          "server": {
+            "$ref": "#/components/schemas/ServerConfig",
+            "default": {
+              "name": "Tipiti",
+              "workers": 0
+            }
+          },
+          "transparent": {
+            "$ref": "#/components/schemas/TransparentConfig",
+            "default": {
+              "enabled": false,
+              "interfaces": [],
+              "port": 8443
+            }
+          }
+        },
+        "type": "object"
+      },
+      "ConfigDocument": {
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/Config"
+          },
+          "defaults": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Config",
+                "description": "Built-in defaults, for reset controls."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "description": "Changes with every edit; send it back to avoid overwriting someone else's.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "config"
+        ],
+        "type": "object"
+      },
+      "ConfigIssue": {
+        "description": "One problem found by [`Config::validate`].",
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "description": "Dotted path of the setting, such as `dns.pool[0].name`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Count": {
+        "properties": {
+          "count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "count"
+        ],
+        "type": "object"
+      },
+      "Counters": {
+        "properties": {
+          "blocked": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cached": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forwarded": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused": {
+            "description": "Dropped by rate limits, access rules or full queues.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream_us": {
+            "description": "Mean time to answer a forwarded query, in microseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "queries",
+          "blocked",
+          "cached",
+          "forwarded",
+          "failed",
+          "refused",
+          "upstream_us"
+        ],
+        "type": "object"
+      },
+      "CreatedToken": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "token": {
+            "description": "Shown once. Send as `Authorization: Bearer <token>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "token"
+        ],
+        "type": "object"
+      },
+      "DeviceConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "default": "",
+            "type": "string"
+          },
+          "level": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Level"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "match": {
+            "default": [],
+            "description": "IP addresses, CIDRs or MAC addresses.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "policy": {
+            "default": "default",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "DnsConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "default": [
+              "private"
+            ],
+            "description": "Client networks that get answers: `private`, `onlink`, `any` or a CIDR.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bind": {
+            "default": [
+              "loopback",
+              "lan"
+            ],
+            "description": "`localhost`, `loopback`, `lan`, `all`, `if:<name>` or an IP address.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "block": {
+            "$ref": "#/components/schemas/BlockConfig",
+            "default": {
+              "addresses": [],
+              "mode": "null",
+              "ttl": 60
+            }
+          },
+          "block_ipv6": {
+            "default": false,
+            "description": "Answer IPv6 address queries with an empty result.",
+            "type": "boolean"
+          },
+          "bootstrap": {
+            "default": [
+              "9.9.9.9",
+              "1.1.1.1",
+              "2620:fe::fe"
+            ],
+            "description": "Plain DNS servers used only to find encrypted upstreams by name.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheConfig",
+            "default": {
+              "max_ttl": 86400,
+              "min_ttl": 0,
+              "negative_ttl": 900,
+              "prefetch": true,
+              "stale": 86400
+            }
+          },
+          "keep_browsers_local": {
+            "default": true,
+            "description": "Tell Firefox and iCloud Private Relay to keep using this resolver.",
+            "type": "boolean"
+          },
+          "local_names": {
+            "default": [
+              "lan",
+              "local",
+              "internal",
+              "home.arpa",
+              "localhost",
+              "onion",
+              "invalid",
+              "test"
+            ],
+            "description": "Names that stay local unless a route or record covers them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pool": {
+            "default": [
+              {
+                "fallback": "reserve",
+                "name": "main",
+                "strategy": "hedged",
+                "upstreams": [
+                  "https://dns.quad9.net/dns-query",
+                  "https://cloudflare-dns.com/dns-query"
+                ]
+              },
+              {
+                "name": "reserve",
+                "strategy": "strict",
+                "upstreams": [
+                  "tls://9.9.9.9",
+                  "tls://1.1.1.1"
+                ]
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PoolConfig"
+            },
+            "type": "array"
+          },
+          "port": {
+            "default": 53,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rate_limit": {
+            "default": 200,
+            "description": "Queries per second for each client; 0 disables the limit.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "record": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RecordConfig"
+            },
+            "type": "array"
+          },
+          "route": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RouteConfig"
+            },
+            "type": "array"
+          },
+          "timeout_ms": {
+            "default": 5000,
+            "description": "How long a query may wait for all upstreams together.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Empty": {
+        "type": "object"
+      },
+      "EnrollConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "bind": {
+            "default": [
+              "loopback",
+              "lan"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "port": {
+            "default": 8081,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "test_port": {
+            "default": 8082,
+            "description": "HTTPS port that proves the browser trusts the CA.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "FilterConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "list": {
+            "default": [
+              {
+                "enabled": true,
+                "id": "adguard-dns",
+                "kind": "block",
+                "name": "AdGuard DNS filter",
+                "url": "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt"
+              }
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ListConfig"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "default": [],
+            "description": "Custom rules, in the same syntax as the lists.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "update_hours": {
+            "default": 24,
+            "description": "Hours between list updates; 0 updates only on request.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "HealthState": {
+        "enum": [
+          "healthy",
+          "degraded",
+          "open",
+          "half-open"
+        ],
+        "type": "string"
+      },
+      "Info": {
+        "description": "Public facts the panel needs before login.",
+        "properties": {
+          "authenticated": {
+            "type": "boolean"
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "name": {
+            "type": "string"
+          },
+          "setup_required": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "setup_required",
+          "authenticated",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "Interface": {
+        "properties": {
+          "addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "loopback": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "up": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "addresses",
+          "loopback",
+          "up"
+        ],
+        "type": "object"
+      },
+      "Level": {
+        "enum": [
+          "dns",
+          "connection",
+          "inspect"
+        ],
+        "type": "string"
+      },
+      "LimitUse": {
+        "description": "Current use beside a configurable limit.",
+        "properties": {
+          "limit": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Dotted setting path, such as `limits.dns_cache`.",
+            "type": "string"
+          },
+          "used": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "used",
+          "limit"
+        ],
+        "type": "object"
+      },
+      "LimitsConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "dns_cache": {
+            "$ref": "#/components/schemas/ByteSize",
+            "default": "8MiB"
+          },
+          "inflight": {
+            "default": 2048,
+            "description": "Queries waiting for an upstream at the same time.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "list_download": {
+            "$ref": "#/components/schemas/ByteSize",
+            "default": "48MiB",
+            "description": "Largest accepted download of a single list."
+          },
+          "lists": {
+            "$ref": "#/components/schemas/ByteSize",
+            "default": "16MiB",
+            "description": "Size of the compiled domain set."
+          },
+          "log_disk": {
+            "$ref": "#/components/schemas/ByteSize",
+            "default": "0",
+            "description": "0 keeps the query log in memory only."
+          },
+          "log_memory": {
+            "$ref": "#/components/schemas/ByteSize",
+            "default": "4MiB"
+          },
+          "tcp_connections": {
+            "default": 256,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ListConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ListKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "description": "`https://`, `http://` or an absolute file path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "url"
+        ],
+        "type": "object"
+      },
+      "ListKind": {
+        "enum": [
+          "block",
+          "allow"
+        ],
+        "type": "string"
+      },
+      "ListStatus": {
+        "properties": {
+          "bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "domains": {
+            "description": "Domains taken from the list.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ListKind"
+          },
+          "name": {
+            "type": "string"
+          },
+          "skipped": {
+            "description": "Rules that DNS filtering cannot express.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updated": {
+            "description": "Unix time in seconds; 0 when never downloaded.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "url",
+          "enabled",
+          "kind",
+          "domains",
+          "skipped",
+          "updated",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "ListenerStatus": {
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "service",
+          "address"
+        ],
+        "type": "object"
+      },
+      "LogConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "anonymize": {
+            "default": false,
+            "description": "Store clients as their network instead of their address.",
+            "type": "boolean"
+          },
+          "full_urls": {
+            "default": false,
+            "description": "Record full URLs of inspected requests. Off unless chosen explicitly.",
+            "type": "boolean"
+          },
+          "queries": {
+            "$ref": "#/components/schemas/LogMode",
+            "default": "all"
+          }
+        },
+        "type": "object"
+      },
+      "LogMode": {
+        "enum": [
+          "all",
+          "blocked",
+          "off"
+        ],
+        "type": "string"
+      },
+      "LoginRequest": {
+        "properties": {
+          "password": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "password"
+        ],
+        "type": "object"
+      },
+      "MemoryUse": {
+        "properties": {
+          "available": {
+            "description": "Memory available on this machine; 0 when unknown.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/LimitUse"
+            },
+            "type": "array"
+          },
+          "resident": {
+            "description": "Resident memory of the core process; 0 when unknown.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resident",
+          "available",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "NewToken": {
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "Outcome": {
+        "enum": [
+          "forwarded",
+          "cached",
+          "stale",
+          "local",
+          "blocked",
+          "failed",
+          "refused",
+          "passed",
+          "inspected"
+        ],
+        "type": "string"
+      },
+      "OverLimit": {
+        "enum": [
+          "passthrough",
+          "refuse"
+        ],
+        "type": "string"
+      },
+      "PanelConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "default": [
+              "private"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bind": {
+            "default": [
+              "loopback",
+              "lan"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cert": {
+            "default": "",
+            "description": "PEM files; a self-signed certificate is generated when both are empty.",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "hosts": {
+            "default": [],
+            "description": "Extra host names the panel may be opened with.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key": {
+            "default": "",
+            "type": "string"
+          },
+          "port": {
+            "default": 8053,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_hours": {
+            "default": 168,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tls": {
+            "$ref": "#/components/schemas/TlsMode",
+            "default": "auto"
+          }
+        },
+        "type": "object"
+      },
+      "PassthroughPair": {
+        "properties": {
+          "device": {
+            "description": "Device id, or the address of an unknown client.",
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "since": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device",
+          "host",
+          "since"
+        ],
+        "type": "object"
+      },
+      "PasswordRequest": {
+        "properties": {
+          "current": {
+            "type": "string"
+          },
+          "new": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "current",
+          "new"
+        ],
+        "type": "object"
+      },
+      "PauseRequest": {
+        "properties": {
+          "seconds": {
+            "description": "0 resumes blocking now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seconds"
+        ],
+        "type": "object"
+      },
+      "PolicyConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "default": [],
+            "description": "Domains always allowed, with their subdomains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "block": {
+            "default": [],
+            "description": "Domains always blocked, with their subdomains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blocking": {
+            "default": true,
+            "type": "boolean"
+          },
+          "lists": {
+            "default": [],
+            "description": "List ids; empty means every enabled list.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PoolConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "fallback": {
+            "description": "Pool to use when every upstream of this one fails.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "strategy": {
+            "$ref": "#/components/schemas/Strategy"
+          },
+          "upstreams": {
+            "items": {
+              "$ref": "#/components/schemas/UpstreamConfig"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "upstreams"
+        ],
+        "type": "object"
+      },
+      "Profile": {
+        "description": "Starting points offered at first setup. They only choose initial values.",
+        "enum": [
+          "minimal",
+          "standard",
+          "full"
+        ],
+        "type": "string"
+      },
+      "ProxyConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "bind": {
+            "default": [
+              "loopback",
+              "lan"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body_buffer": {
+            "$ref": "#/components/schemas/ByteSize",
+            "default": "1MiB",
+            "description": "Largest HTML response that is rewritten."
+          },
+          "cosmetics": {
+            "default": true,
+            "type": "boolean"
+          },
+          "default_exclusions": {
+            "default": true,
+            "description": "Also exclude banking, health, government and update hosts.",
+            "type": "boolean"
+          },
+          "default_level": {
+            "$ref": "#/components/schemas/Level",
+            "default": "connection",
+            "description": "Level of devices without their own setting. Never `inspect`."
+          },
+          "enabled": {
+            "default": false,
+            "type": "boolean"
+          },
+          "exclude": {
+            "default": [],
+            "description": "Hosts that are never inspected.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_connections": {
+            "default": 512,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "over_limit": {
+            "$ref": "#/components/schemas/OverLimit",
+            "default": "passthrough"
+          },
+          "port": {
+            "default": 8080,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scriptlets": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ProxyStatus": {
+        "properties": {
+          "blocked": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ca": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CaStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "connections": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inspected": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "passed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "passthrough": {
+            "description": "Pairs that stopped being inspected after repeated handshake failures.",
+            "items": {
+              "$ref": "#/components/schemas/PassthroughPair"
+            },
+            "type": "array"
+          },
+          "pid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "resident": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "scriptlets": {
+            "description": "Scriptlets available to `##+js()` rules.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "transparent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running",
+          "pid",
+          "resident",
+          "connections",
+          "inspected",
+          "passed",
+          "blocked",
+          "rules",
+          "scriptlets",
+          "passthrough",
+          "transparent"
+        ],
+        "type": "object"
+      },
+      "QueryEntry": {
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "code": {
+            "description": "Response code such as `NOERROR`.",
+            "type": "string"
+          },
+          "device": {
+            "description": "Device name when the client is known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "type": "string"
+          },
+          "duration_us": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Record type for DNS, or `HTTP` and `TLS` for proxy events.",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Reason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "time": {
+            "description": "Unix time in milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "upstream": {
+            "description": "Upstream that answered.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "Present only when full URL logging is on.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "time",
+          "client",
+          "domain",
+          "kind",
+          "outcome",
+          "code",
+          "duration_us"
+        ],
+        "type": "object"
+      },
+      "QueryPage": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/QueryEntry"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Pass as `before` to get older entries.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entries"
+        ],
+        "type": "object"
+      },
+      "RawConfig": {
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "toml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "toml"
+        ],
+        "type": "object"
+      },
+      "Reason": {
+        "description": "Why a domain was blocked or allowed.",
+        "properties": {
+          "lists": {
+            "description": "List ids; `custom` for the user's own rules and `policy:<name>` for policy domains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rule": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "lists",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "RecordConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "ttl": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "value": {
+            "description": "IP address, or a host name for an alias.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "value"
+        ],
+        "type": "object"
+      },
+      "RouteConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "fallback": {
+            "description": "`none` keeps these names from ever leaving the pool.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domains",
+          "pool"
+        ],
+        "type": "object"
+      },
+      "SeenDevice": {
+        "description": "A client seen recently, configured or not.",
+        "properties": {
+          "address": {
+            "type": "string"
+          },
+          "blocked": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "device": {
+            "description": "Id of the matching configured device.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_seen": {
+            "description": "Unix time in seconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "level": {
+            "$ref": "#/components/schemas/Level"
+          },
+          "mac": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "address",
+          "level",
+          "last_seen",
+          "queries",
+          "blocked"
+        ],
+        "type": "object"
+      },
+      "ServerConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "default": "Tipiti",
+            "description": "Name shown in the panel and on the enrollment page.",
+            "type": "string"
+          },
+          "workers": {
+            "default": 0,
+            "description": "Worker threads; 0 picks up to two, which is enough for a home network.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "Session": {
+        "properties": {
+          "csrf": {
+            "description": "Send as `X-Tipiti-CSRF` with every request that changes something.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "csrf"
+        ],
+        "type": "object"
+      },
+      "SetupRequest": {
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "profile": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Profile"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "token": {
+            "description": "One-time token printed by the daemon.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "password"
+        ],
+        "type": "object"
+      },
+      "Stats": {
+        "properties": {
+          "bucket_seconds": {
+            "description": "Seconds covered by each bucket.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "buckets": {
+            "description": "Oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/Bucket"
+            },
+            "type": "array"
+          },
+          "top_blocked": {
+            "description": "Computed from the queries still in the log.",
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "type": "array"
+          },
+          "top_clients": {
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "type": "array"
+          },
+          "top_domains": {
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "type": "array"
+          },
+          "top_lists": {
+            "items": {
+              "$ref": "#/components/schemas/Count"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "bucket_seconds",
+          "buckets",
+          "top_blocked",
+          "top_domains",
+          "top_clients",
+          "top_lists"
+        ],
+        "type": "object"
+      },
+      "Status": {
+        "properties": {
+          "blocked_domains": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "blocking": {
+            "type": "boolean"
+          },
+          "counters": {
+            "$ref": "#/components/schemas/Counters"
+          },
+          "listeners": {
+            "items": {
+              "$ref": "#/components/schemas/ListenerStatus"
+            },
+            "type": "array"
+          },
+          "memory": {
+            "$ref": "#/components/schemas/MemoryUse"
+          },
+          "paused_seconds": {
+            "description": "Seconds until blocking resumes; 0 when not paused.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uptime_seconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "uptime_seconds",
+          "blocking",
+          "paused_seconds",
+          "counters",
+          "memory",
+          "listeners",
+          "warnings",
+          "blocked_domains"
+        ],
+        "type": "object"
+      },
+      "Strategy": {
+        "enum": [
+          "hedged",
+          "strict",
+          "weighted",
+          "parallel",
+          "sticky"
+        ],
+        "type": "string"
+      },
+      "TlsMode": {
+        "enum": [
+          "auto",
+          "required",
+          "off"
+        ],
+        "type": "string"
+      },
+      "TransparentConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "default": false,
+            "type": "boolean"
+          },
+          "interfaces": {
+            "default": [],
+            "description": "LAN interfaces whose forwarded traffic is redirected.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "port": {
+            "default": 8443,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "UpdateLists": {
+        "properties": {
+          "id": {
+            "description": "Update only this list.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpstreamConfig": {
+        "description": "A plain URL, or a table when addresses or a weight are needed.",
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/components/schemas/UpstreamDetail"
+          }
+        ]
+      },
+      "UpstreamDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "addresses": {
+            "description": "Pinned addresses; skips the bootstrap lookup.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "type": "string"
+          },
+          "weight": {
+            "description": "Share of queries under the `weighted` strategy.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "UpstreamStatus": {
+        "properties": {
+          "failures": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_us": {
+            "description": "Smoothed answer time in microseconds; 0 before the first answer.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "p95_us": {
+            "description": "Time that 95% of recent answers beat.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pool": {
+            "type": "string"
+          },
+          "queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/HealthState"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pool",
+          "url",
+          "state",
+          "latency_us",
+          "p95_us",
+          "queries",
+          "failures"
+        ],
+        "type": "object"
+      },
+      "UpstreamTest": {
+        "properties": {
+          "addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "UpstreamTestResult": {
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latency_us": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "latency_us"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "session": {
+        "in": "cookie",
+        "name": "tipiti_session",
+        "type": "apiKey"
+      },
+      "token": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "license": {
+      "name": "MIT OR Apache-2.0"
+    },
+    "title": "Tipiti API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/cache/flush": {
+      "post": {
+        "operationId": "FlushCache",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "Empty the DNS cache"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Empty the DNS cache"
+      }
+    },
+    "/api/v1/check": {
+      "post": {
+        "operationId": "Check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckResult"
+                }
+              }
+            },
+            "description": "Explain what happens to a domain"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Explain what happens to a domain"
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "operationId": "GetConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigDocument"
+                }
+              }
+            },
+            "description": "Whole configuration"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Whole configuration"
+      },
+      "put": {
+        "operationId": "PutConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigDocument"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Applied"
+                }
+              }
+            },
+            "description": "Validate, apply and save the configuration"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Validate, apply and save the configuration"
+      }
+    },
+    "/api/v1/config/raw": {
+      "get": {
+        "operationId": "GetRawConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RawConfig"
+                }
+              }
+            },
+            "description": "Configuration file as text"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Configuration file as text"
+      },
+      "put": {
+        "operationId": "PutRawConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RawConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Applied"
+                }
+              }
+            },
+            "description": "Validate, apply and save the configuration file"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Validate, apply and save the configuration file"
+      }
+    },
+    "/api/v1/config/reload": {
+      "post": {
+        "operationId": "ReloadConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Applied"
+                }
+              }
+            },
+            "description": "Read the configuration file again"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Read the configuration file again"
+      }
+    },
+    "/api/v1/devices": {
+      "get": {
+        "operationId": "Devices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SeenDevice"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Clients seen recently"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Clients seen recently"
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "Events",
+        "responses": {
+          "200": {
+            "description": "Server-sent events: `query` and `status`"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Server-sent events: `query` and `status`"
+      }
+    },
+    "/api/v1/info": {
+      "get": {
+        "operationId": "Info",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            },
+            "description": "Version, capabilities and login state"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Version, capabilities and login state"
+      }
+    },
+    "/api/v1/interfaces": {
+      "get": {
+        "operationId": "Interfaces",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Interface"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Network interfaces that listeners can use"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Network interfaces that listeners can use"
+      }
+    },
+    "/api/v1/lists": {
+      "get": {
+        "operationId": "Lists",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ListStatus"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Lists with size, age and errors"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Lists with size, age and errors"
+      }
+    },
+    "/api/v1/lists/update": {
+      "post": {
+        "operationId": "UpdateLists",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLists"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "Download lists now"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Download lists now"
+      }
+    },
+    "/api/v1/login": {
+      "post": {
+        "operationId": "Login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            },
+            "description": "Start a session"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+               

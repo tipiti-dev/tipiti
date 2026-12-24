@@ -1,0 +1,35 @@
+[package]
+name = "tipiti-dns"
+description = "DNS listeners, cache, upstream pools and transports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[features]
+default = ["quic"]
+# DNS over QUIC upstreams.
+quic = ["dep:quinn"]
+
+[dependencies]
+arc-swap.workspace = true
+bytes.workspace = true
+h2.workspace = true
+hashbrown.workspace = true
+http.workspace = true
+quinn = { workspace = true, optional = true }
+aws-lc-rs.workspace = true
+rustls.workspace = true
+tipiti-filter.workspace = true
+tipiti-platform.workspace = true
+tipiti-policy.workspace = true
+tipiti-protocol.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

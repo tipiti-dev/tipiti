@@ -1,0 +1,1109 @@
+//! The path of one query: access, local names, policy, cache, upstreams.
+
+use crate::{
+    cache::{Cache, Cached, Key, STALE_AFTER, STALE_TTL},
+    health::mix,
+    limiter::Limiter,
+    transport::{Resources, random},
+    upstream::{Fallback, ResolveError, Upstreams},
+    wire::{self, Age, Answer, LocalData, MAX_MESSAGE, Name, Query, TtlLimits, qtype, rcode},
+};
+use arc_swap::ArcSwap;
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tipiti_policy::{Client, DomainRules, PolicyEngine, Verdict};
+use tipiti_protocol::{
+    api::Outcome,
+    config::{BlockMode, Config, Level, NO_FALLBACK},
+    net::{Cidr, Network, canonical, is_private},
+};
+use tokio::{sync::watch, time::timeout};
+
+/// Names that ask whether this network filters DNS. Answering "no such name"
+/// keeps the browser or system on this resolver.
+const CANARIES: [&str; 3] = ["use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"];
+const LOCAL_TTL: u32 = 300;
+
+/// Policy and rules always change together, because rules index the policies.
+pub struct Filter {
+    pub policy: PolicyEngine,
+    pub rules: DomainRules,
+    pub enabled: bool,
+}
+
+impl Filter {
+    /// `name` must be lowercase, without a trailing dot.
+    pub fn decide(&self, client: Client, name: &[u8]) -> Verdict {
+        if self.enabled { self.policy.decide(&self.rules, client, name) } else { Verdict::Default }
+    }
+}
+
+/// What happened to one query. Borrowed, so observers pay only for what they keep.
+pub struct Event<'a> {
+    pub client: IpAddr,
+    pub who: Client,
+    pub name: &'a Name,
+    pub qtype: u16,
+    pub outcome: Outcome,
+    pub code: u8,
+    pub duration: Duration,
+    pub upstream: Option<&'a str>,
+    pub verdict: Verdict,
+    /// The name the verdict is about: the query, or an alias in its answer.
+    pub matched: &'a Name,
+    pub filter: &'a Filter,
+}
+
+pub trait Observer: Send + Sync {
+    fn query(&self, event: &Event<'_>);
+    /// A query dropped before it was parsed.
+    fn refused(&self);
+}
+
+#[derive(Default)]
+struct LocalRecord {
+    addresses: Vec<IpAddr>,
+    alias: Option<Name>,
+    ttl: u32,
+}
+
+/// Settings derived from one configuration.
+struct Settings {
+    allow: Vec<Network>,
+    rate_limit: u32,
+    inflight_limit: u32,
+    limits: TtlLimits,
+    stale: u32,
+    prefetch: bool,
+    block_ipv6: bool,
+    canaries: bool,
+    block_mode: BlockMode,
+    block_addresses: Vec<IpAddr>,
+    block_ttl: u32,
+    records: HashMap<String, LocalRecord>,
+    wildcards: HashMap<String, LocalRecord>,
+    reverse: HashMap<IpAddr, Name>,
+    local_names: HashSet<String>,
+    routes: HashMap<String, (usize, Fallback)>,
+    upstreams: Upstreams,
+}
+
+fn lower(name: &str) -> String {
+    tipiti_policy::normalize_host(name)
+}
+
+/// The name and its parents, most specific first.
+fn suffixes(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors((!name.is_empty()).then_some(name), |n| n.split_once('.').map(|(_, parent)| parent))
+}
+
+impl Settings {
+    fn new(config: &Config, upstreams: Upstreams) -> Self {
+        let dns = &config.dns;
+        let mut settings = Self {
+            allow: dns.allow.iter().filter_map(|n| n.parse().ok()).collect(),
+            rate_limit: dns.rate_limit,
+            inflight_limit: config.limits.inflight,
+            limits: TtlLimits {
+                min: dns.cache.min_ttl,
+                max: dns.cache.max_ttl,
+                negative: dns.cache.negative_ttl,
+            },
+            stale: dns.cache.stale,
+            prefetch: dns.cache.prefetch,
+            block_ipv6: dns.block_ipv6,
+            canaries: dns.keep_browsers_local,
+            block_mode: dns.block.mode,
+            block_addresses: dns.block.addresses.iter().filter_map(|a| a.parse().ok()).collect(),
+            block_ttl: dns.block.ttl,
+            records: HashMap::new(),
+            wildcards: HashMap::new(),
+            reverse: HashMap::new(),
+            local_names: dns.local_names.iter().map(|n| lower(n)).collect(),
+            routes: HashMap::new(),
+            upstreams,
+        };
+        for route in &dns.route {
+            let Some(pool) = settings.upstreams.pool_index(&route.pool) else { continue };
+            let fallback = match route.fallback.as_deref() {
+                None => Fallback::Pool,
+                Some(NO_FALLBACK) => Fallback::Never,
+                Some(name) => settings.upstreams.pool_index(name).map_or(Fallback::Never, Fallback::To),
+            };
+            for domain in &route.domains {
+                settings.routes.insert(lower(domain), (pool, fallback));
+            }
+        }
+        for record in &dns.record {
+            let name = lower(&record.name);
+            let (table, name) = match name.strip_prefix("*.") {
+                Some(parent) => (&mut settings.wildcards, parent.to_owned()),
+                None => (&mut settings.records, name),
+            };
+            let entry = table.entry(name.clone()).or_default();
+            entry.ttl = record.ttl;
+            match (record.value.parse::<IpAddr>(), name.parse::<Name>()) {
+                (Ok(ip), Ok(name)) => {
+                    entry.addresses.push(ip);
+                    settings.reverse.entry(ip).or_insert(name);
+                }
+                _ => entry.alias = lower(&record.value).parse().ok(),
+            }
+        }
+        settings
+    }
+
+    fn allows(&self, ip: IpAddr, on_link: &[Cidr]) -> bool {
+        self.allow.iter().any(|network| match network {
+            Network::Private => is_private(ip),
+            Network::OnLink => ip.is_loopback() || on_link.iter().any(|net| net.contains(ip)),
+            Network::Any => true,
+            Network::Cidr(net) => net.contains(ip),
+        })
+    }
+
+    fn record(&self, name: &str) -> Option<&LocalRecord> {
+        if self.records.is_empty() && self.wildcards.is_empty() {
+            return None;
+        }
+        self.records
+            .get(name)
+            .or_else(|| suffixes(name).skip(1).find_map(|parent| self.wildcards.get(parent)))
+    }
+
+    fn route(&self, name: &str) -> Option<(usize, Fallback)> {
+        if self.routes.is_empty() {
+            return None;
+        }
+        suffixes(name).find_map(|suffix| self.routes.get(suffix)).copied()
+    }
+
+    /// Where to resolve a name, or `None` when it must stay on this network.
+    fn destination(&self, query: &Query) -> Option<(usize, Fallback)> {
+        let name = query.name.as_str();
+        if let Some(route) = self.route(name) {
+            return Some(route);
+        }
+        let single_label = !name.contains('.') && matches!(query.qtype, qtype::A | qtype::AAAA);
+        let local = single_label
+            || suffixes(name).any(|suffix| self.local_names.contains(suffix))
+            || wire::reverse_address(name).is_some_and(is_private);
+        (!local).then_some((0, Fallback::Pool))
+    }
+}
+
+/// Shared outcome of one upstream resolution.
+#[derive(Clone)]
+struct Landed {
+    message: Arc<[u8]>,
+    code: u8,
+    has_cname: bool,
+    upstream: Arc<str>,
+}
+
+type Flight = watch::Receiver<Option<Result<Landed, Arc<ResolveError>>>>;
+
+/// A query that needs an upstream. Pass it to [`Resolver::finish`].
+pub struct Pending {
+    request: Box<[u8]>,
+    query: Query,
+    client: IpAddr,
+    who: Client,
+    verdict: Verdict,
+    started: Instant,
+    limit: usize,
+    flight: Flight,
+    stale: Option<Cached>,
+    /// The answer belongs to this local record and gets its name.
+    alias: bool,
+    settings: Arc<Settings>,
+    filter: Arc<Filter>,
+}
+
+pub enum Step {
+    /// The reply is in the output buffer.
+    Reply,
+    /// No reply at all.
+    Silent,
+    Wait(Box<Pending>),
+}
+
+/// The question as the pipeline sees it.
+struct Asked<'a> {
+    request: &'a [u8],
+    query: Query,
+    client: IpAddr,
+    who: Client,
+    started: Instant,
+    limit: usize,
+}
+
+pub struct Resolver {
+    settings: ArcSwap<Settings>,
+    /// Networks attached to this machine.
+    on_link: ArcSwap<Vec<Cidr>>,
+    filter: ArcSwap<Filter>,
+    neighbors: ArcSwap<HashMap<IpAddr, [u8; 6]>>,
+    cache: Cache,
+    flights: Mutex<HashMap<Key, Flight>>,
+    inflight: AtomicU32,
+    limiter: Limiter,
+    /// Unix seconds until which blocking is paused; 0 when it is not.
+    paused_until: AtomicU64,
+    started: Instant,
+    observer: Arc<dyn Observer>,
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+impl Resolver {
+    pub fn new(
+        config: &Config,
+        resources: &Resources,
+        filter: Filter,
+        observer: Arc<dyn Observer>,
+    ) -> Result<Arc<Self>, String> {
+        let upstreams = Upstreams::new(&config.dns, resources, None)?;
+        Ok(Self::with_upstreams(config, upstreams, filter, observer))
+    }
+
+    fn with_upstreams(
+        config: &Config,
+        upstreams: Upstreams,
+        filter: Filter,
+        observer: Arc<dyn Observer>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            settings: ArcSwap::from_pointee(Settings::new(config, upstreams)),
+            on_link: ArcSwap::default(),
+            filter: ArcSwap::from_pointee(filter),
+            neighbors: ArcSwap::default(),
+            cache: Cache::new(config.limits.dns_cache.as_usize(), random()),
+            flights: Mutex::default(),
+            inflight: AtomicU32::new(0),
+            limiter: Limiter::default(),
+            paused_until: AtomicU64::new(0),
+            started: Instant::now(),
+            observer,
+        })
+    }
+
+    /// Switches to another configuration. Queries in progress finish under the
+    /// old one, and unchanged upstreams keep their connections and health.
+    pub fn configure(&self, config: &Config, resources: &Resources) -> Result<(), String> {
+        let previous = self.settings.load_full();
+        let upstreams = Upstreams::new(&config.dns, resources, Some(&previous.upstreams))?;
+        self.settings.store(Arc::new(Settings::new(config, upstreams)));
+        self.cache.resize(config.limits.dns_cache.as_usize());
+        // Routes and TTL limits shape what is stored.
+        self.cache.clear();
+        Ok(())
+    }
+
+    pub fn set_filter(&self, filter: Filter) {
+        self.filter.store(Arc::new(filter));
+    }
+
+    pub fn filter(&self) -> Arc<Filter> {
+        self.filter.load_full()
+    }
+
+    pub fn set_neighbors(&self, table: HashMap<IpAddr, [u8; 6]>) {
+        self.neighbors.store(Arc::new(table));
+    }
+
+    pub fn neighbors(&self) -> Arc<HashMap<IpAddr, [u8; 6]>> {
+        self.neighbors.load_full()
+    }
+
+    /// Networks attached to this machine, for the `onlink` access rule.
+    pub fn set_on_link(&self, on_link: Vec<Cidr>) {
+        self.on_link.store(Arc::new(on_link));
+    }
+
+    /// Pauses blocking for some seconds; 0 resumes it.
+    pub fn pause(&self, seconds: u64) {
+        let until = if seconds == 0 { 0 } else { unix_seconds().saturating_add(seconds) };
+        self.paused_until.store(until, Ordering::Relaxed);
+    }
+
+    pub fn paused_seconds(&self) -> u64 {
+        match self.paused_until.load(Ordering::Relaxed) {
+            0 => 0,
+            until => until.saturating_sub(unix_seconds()),
+        }
+    }
+
+    pub fn cache_used(&self) -> usize {
+        self.cache.used_bytes()
+    }
+
+    pub fn flush_cache(&self) {
+        self.cache.clear();
+    }
+
+    pub fn inflight(&self) -> u32 {
+        self.inflight.load(Ordering::Relaxed)
+    }
+
+    pub fn upstream_status(&self) -> Vec<tipiti_protocol::api::UpstreamStatus> {
+        self.settings.load().upstreams.status()
+    }
+
+    pub async fn probe_idle(&self) {
+        self.settings.load_full().upstreams.probe_idle().await;
+    }
+
+    pub fn identify(&self, client: IpAddr) -> Client {
+        self.identify_with(&self.filter.load(), canonical(client))
+    }
+
+    fn identify_with(&self, filter: &Filter, client: IpAddr) -> Client {
+        let mac = if filter.policy.needs_mac() { self.neighbors.load().get(&client).copied() } else { None };
+        filter.policy.identify(client, mac)
+    }
+
+    /// Policy for one name, honouring a pause.
+    pub fn decide(&self, filter: &Filter, who: Client, name: &[u8]) -> Verdict {
+        if self.paused_seconds() > 0 { Verdict::Default } else { filter.decide(who, name) }
+    }
+
+    /// Handles a query as far as possible without waiting. Cached, local and
+    /// blocked names finish here, without spawning a task.
+    pub fn begin(
+        self: &Arc<Self>,
+        request: &[u8],
+        client: IpAddr,
+        over_udp: bool,
+        out: &mut Vec<u8>,
+    ) -> Step {
+        let started = Instant::now();
+        let client = canonical(client);
+        let settings = self.settings.load();
+        let allowed = settings.allows(client, &self.on_link.load());
+        let now_ms = started.saturating_duration_since(self.started).as_millis() as u64;
+        if allowed && !self.limiter.allow(client, settings.rate_limit, now_ms) {
+            self.observer.refused();
+            return Step::Silent;
+        }
+        let query = match Query::parse(request) {
+            Ok(query) => query,
+            Err(error) => {
+                self.observer.refused();
+                let reply = allowed.then(|| wire::write_format_error(out, request, error)).flatten();
+                return if reply.is_some() { Step::Reply } else { Step::Silent };
+            }
+        };
+        let limit = if over_udp { query.udp_limit() } else { MAX_MESSAGE };
+        if !allowed || query.qclass != 1 {
+            self.observer.refused();
+            wire::write_local(out, request, &query, rcode::REFUSED, LocalData::Empty, 0, limit);
+            return Step::Reply;
+        }
+        let filter = self.filter.load();
+        let who = self.identify_with(&filter, client);
+        let asked = Asked { request, query, client, who, started, limit };
+        self.answer(&settings, &filter, asked, out)
+    }
+
+    fn answer(
+        self: &Arc<Self>,
+        settings: &Arc<Settings>,
+        filter: &Arc<Filter>,
+        asked: Asked<'_>,
+        out: &mut Vec<u8>,
+    ) -> Step {
+        let Asked { request, ref query, limit, .. } = asked;
+        let name = query.name.as_str();
+        let mut local = |code: u8, data: LocalData<'_>, ttl: u32| {
+            wire::write_local(out, request, query, code, data, ttl, limit);
+            self.report(filter, &asked, Outcome::Local, code, None, Verdict::Default, &query.name);
+            Step::Reply
+        };
+        if query.qtype == qtype::ANY {
+            // RFC 8482: a minimal answer is enough and cannot be abused.
+            return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
+        }
+        let mut resolved = *query;
+        let mut alias = false;
+        if let Some(record) = settings.record(name) {
+            match record.alias {
+                Some(target) if matches!(query.qtype, qtype::A | qtype::AAAA) => {
+                    if let Some(record) = settings.record(target.as_str()).filter(|r| r.alias.is_none()) {
+                        return local(rcode::NOERROR, LocalData::Addresses(&record.addresses), record.ttl);
+                    }
+                    resolved.name = target;
+                    alias = true;
+                }
+                Some(target) if query.qtype == qtype::CNAME => {
+                    return local(rcode::NOERROR, LocalData::Name(&target), record.ttl);
+                }
+                _ => return local(rcode::NOERROR, LocalData::Addresses(&record.addresses), record.ttl),
+            }
+        }
+        if name == "localhost" || name.ends_with(".localhost") {
+            let loopback = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+            return local(rcode::NOERROR, LocalData::Addresses(&loopback), LOCAL_TTL);
+        }
+        if query.qtype == qtype::PTR
+            && let Some(target) = wire::reverse_address(name).and_then(|ip| settings.reverse.get(&ip))
+        {
+            return local(rcode::NOERROR, LocalData::Name(target), LOCAL_TTL);
+        }
+        if settings.canaries && CANARIES.contains(&name) {
+            return local(rcode::NXDOMAIN, LocalData::Empty, LOCAL_TTL);
+        }
+        if settings.block_ipv6 && query.qtype == qtype::AAAA {
+            return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
+        }
+
+        let verdict = self.decide(filter, asked.who, name.as_bytes());
+        if verdict.is_blocked() {
+            let code = write_blocked(settings, out, request, query, limit);
+            self.report(filter, &asked, Outcome::Blocked, code, None, verdict, &query.name);
+            return Step::Reply;
+        }
+
+        let key = Key::new(&resolved);
+        let mut stale = None;
+        if let Some(cached) = self.cache.get(&key, settings.stale) {
+            if !cached.expired {
+                if cached.refresh && settings.prefetch {
+                    self.fly(settings, key, &resolved, asked.client);
+                }
+                let landed = Landed {
+                    message: cached.message,
+                    code: cached.code,
+                    has_cname: cached.has_cname,
+                    upstream: Arc::from(""),
+                };
+                self.deliver(
+                    settings,
+                    filter,
+                    &asked,
+                    verdict,
+                    alias,
+                    &landed,
+                    Age::Fresh(cached.age),
+                    Outcome::Cached,
+                    out,
+                );
+                return Step::Reply;
+            }
+            stale = Some(cached);
+        }
+        let Some(flight) = self.fly(settings, key, &resolved, asked.client) else {
+            let local = settings.destination(&resolved).is_none();
+            let (outcome, code) =
+                if local { (Outcome::Local, rcode::NXDOMAIN) } else { (Outcome::Refused, rcode::SERVFAIL) };
+            wire::write_local(out, request, query, code, LocalData::Empty, LOCAL_TTL, limit);
+            self.report(filter, &asked, outcome, code, None, verdict, &query.name);
+            return Step::Reply;
+        };
+        Step::Wait(Box::new(Pending {
+            request: request.into(),
+            query: *query,
+            client: asked.client,
+            who: asked.who,
+            verdict,
+            started: asked.started,
+            limit,
+            flight,
+            stale,
+            alias,
+            settings: settings.clone(),
+            filter: filter.clone(),
+        }))
+    }
+
+    /// Joins the resolution already running for this question, or starts one.
+    /// `None` means that the name is local or that too many queries wait.
+    fn fly(
+        self: &Arc<Self>,
+        settings: &Arc<Settings>,
+        key: Key,
+        query: &Query,
+        client: IpAddr,
+    ) -> Option<Flight> {
+        let (pool, fallback) = settings.destination(query)?;
+        let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flight) = flights.get(&key) {
+            return Some(flight.clone());
+        }
+        if flights.len() >= settings.inflight_limit as usize {
+            return None;
+        }
+        let (sender, receiver) = watch::channel(None);
+        flights.insert(key.clone(), receiver.clone());
+        self.inflight.store(flights.len() as u32, Ordering::Relaxed);
+        drop(flights);
+        let guard = FlightGuard { resolver: self.clone(), key };
+        let (settings, query) = (settings.clone(), *query);
+        let client_hash = client_hash(client);
+        tokio::spawn(async move {
+            let result =
+                settings.upstreams.resolve(pool, fallback, &query, client_hash, settings.limits).await;
+            let result = match result {
+                Ok(resolved) => {
+                    let Answer { message, code, has_cname, .. } = &resolved.answer;
+                    guard.resolver.cache.insert(guard.key.clone(), &resolved.answer);
+                    Ok(Landed {
+                        message: message.as_ref().into(),
+                        code: *code,
+                        has_cname: *has_cname,
+                        upstream: resolved.upstream,
+                    })
+                }
+                Err(error) => Err(Arc::new(error)),
+            };
+            // Leave the table first, so that nobody joins a finished flight.
+            drop(guard);
+            let _ = sender.send(Some(result));
+        });
+        Some(receiver)
+    }
+
+    /// Waits for the upstream answer and writes the reply.
+    pub async fn finish(&self, mut pending: Box<Pending>, out: &mut Vec<u8>) {
+        let result = {
+            let landed = async {
+                match pending.flight.wait_for(Option::is_some).await {
+                    Ok(result) => (*result).clone(),
+                    Err(_) => None,
+                }
+            };
+            match &pending.stale {
+                // A slow refresh continues in the background for the next client.
+                Some(_) => timeout(STALE_AFTER, landed).await.unwrap_or(None),
+                None => landed.await,
+            }
+        };
+        let Pending { settings, filter, .. } = &*pending;
+        let asked = Asked {
+            request: &pending.request,
+            query: pending.query,
+            client: pending.client,
+            who: pending.who,
+            started: pending.started,
+            limit: pending.limit,
+        };
+        let (landed, age, outcome) = match (result, &pending.stale) {
+            (Some(Ok(landed)), _) => (landed, Age::Fresh(0), Outcome::Forwarded),
+            (Some(Err(error)), stale) if stale.is_none() || *error == ResolveError::Bogus => {
+                return self.fail(filter, &asked, pending.verdict, out);
+            }
+            (_, Some(cached)) => {
+                let landed = Landed {
+                    message: cached.message.clone(),
+                    code: cached.code,
+                    has_cname: cached.has_cname,
+                    upstream: Arc::from(""),
+                };
+                (landed, Age::Stale(STALE_TTL), Outcome::Stale)
+            }
+            _ => return self.fail(filter, &asked, pending.verdict, out),
+        };
+        self.deliver(settings, filter, &asked, pending.verdict, pending.alias, &landed, age, outcome, out);
+    }
+
+    fn fail(&self, filter: &Filter, asked: &Asked<'_>, verdict: Verdict, out: &mut Vec<u8>) {
+        wire::write_local(
+            out,
+            asked.request,
+            &asked.query,
+            rcode::SERVFAIL,
+            LocalData::Empty,
+            0,
+            asked.limit,
+        );
+        self.report(filter, asked, Outcome::Failed, rcode::SERVFAIL, None, verdict, &asked.query.name);
+    }
+
+    /// Writes an upstream or cached answer after the checks that depend on the client.
+    #[expect(clippy::too_many_arguments, reason = "private helper shared by the cached and the awaited path")]
+    fn deliver(
+        &self,
+        settings: &Settings,
+        filter: &Filter,
+        asked: &Asked<'_>,
+        verdict: Verdict,
+        alias: bool,
+        landed: &Landed,
+        age: Age,
+        outcome: Outcome,
+        out: &mut Vec<u8>,
+    ) {
+        let Asked { request, query, limit, .. } = asked;
+        // A first-party name can be an alias of a tracker. An explicit
+        // exception for the name itself covers its aliases too.
+        if landed.has_cname && verdict == Verdict::Default {
+            for target in wire::cname_targets(&landed.message) {
+                let verdict = self.decide(filter, asked.who, target.as_bytes());
+                if verdict.is_blocked() {
+                    let code = write_blocked(settings, out, request, query, *limit);
+                    self.report(filter, asked, Outcome::Blocked, code, None, verdict, &target);
+                    return;
+                }
+            }
+        }
+        let upstream = Some(&*landed.upstream).filter(|u| !u.is_empty());
+        if alias {
+            let answer = Answer {
+                message: landed.message.as_ref().into(),
+                code: landed.code,
+                ttl: 0,
+                has_cname: false,
+                truncated: false,
+                bogus: false,
+            };
+            let addresses = LocalData::Addresses(&answer.addresses());
+            wire::write_local(out, request, query, landed.code, addresses, STALE_TTL, *limit);
+        } else {
+            let readable =
+                matches!(query.qtype, qtype::HTTPS | qtype::SVCB) && asked.who.level >= Level::Connection;
+            let stripped = if readable { wire::strip_ech(&landed.message) } else { None };
+            let message = stripped.as_deref().unwrap_or(&landed.message);
+            wire::write_reply(out, message, request, query, age, *limit);
+        }
+        self.report(filter, asked, outcome, landed.code, upstream, verdict, &query.name);
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "mirrors the fields of an event")]
+    fn report(
+        &self,
+        filter: &Filter,
+        asked: &Asked<'_>,
+        outcome: Outcome,
+        code: u8,
+        upstream: Option<&str>,
+        verdict: Verdict,
+        matched: &Name,
+    ) {
+        self.observer.query(&Event {
+            client: asked.client,
+            who: asked.who,
+            name: &asked.query.name,
+            qtype: asked.query.qtype,
+            outcome,
+            code,
+            duration: asked.started.elapsed(),
+            upstream,
+            verdict,
+            matched,
+            filter,
+        });
+    }
+
+    /// Resolves a host for the server itself or its proxy, without policy or logging.
+    pub async fn addresses(self: &Arc<Self>, host: &str) -> Vec<IpAddr> {
+        if let Ok(ip) = host.parse() {
+            return vec![ip];
+        }
+        let Ok(name) = lower(host).parse::<Name>() else { return Vec::new() };
+        let settings = self.settings.load_full();
+        let name = match settings.record(name.as_str()) {
+            Some(LocalRecord { alias: Some(target), .. }) => *target,
+            Some(record) => return record.addresses.clone(),
+            None => name,
+        };
+        let ask = |qtype: u16| {
+            let settings = &settings;
+            async move {
+                let query = Query::new(name, qtype);
+                let key = Key::new(&query);
+                let message = match self.cache.get(&key, 0) {
+                    Some(cached) => cached.message,
+                    None => {
+                        let mut flight = self.fly(settings, key, &query, IpAddr::V4(Ipv4Addr::LOCALHOST))?;
+                        let result = flight.wait_for(Option::is_some).await.ok()?.clone();
+                        result?.ok()?.message
+                    }
+                };
+                let answer = Answer {
+                    message: message.as_ref().into(),
+                    code: 0,
+                    ttl: 0,
+                    has_cname: false,
+                    truncated: false,
+                    bogus: false,
+                };
+                Some(answer.addresses())
+            }
+        };
+        let (v6, v4) = tokio::join!(
+            async { if settings.block_ipv6 { None } else { ask(qtype::AAAA).await } },
+            ask(qtype::A),
+        );
+        // Alternate families so that a broken one costs a single attempt.
+        let (mut v6, mut v4) = (v6.unwrap_or_default().into_iter(), v4.unwrap_or_default().into_iter());
+        let mut addresses = Vec::new();
+        loop {
+            let pair = [v6.next(), v4.next()];
+            if pair == [None, None] {
+                return addresses;
+            }
+            addresses.extend(pair.into_iter().flatten());
+        }
+    }
+}
+
+fn client_hash(client: IpAddr) -> u64 {
+    match client {
+        IpAddr::V4(v4) => mix(u32::from(v4).into()),
+        IpAddr::V6(v6) => mix((u128::from(v6) >> 64) as u64),
+    }
+}
+
+/// Writes the configured kind of block and returns its response code.
+fn write_blocked(settings: &Settings, out: &mut Vec<u8>, request: &[u8], query: &Query, limit: usize) -> u8 {
+    const NULL: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::UNSPECIFIED)];
+    let (code, data) = match settings.block_mode {
+        BlockMode::Null => (rcode::NOERROR, LocalData::Addresses(&NULL)),
+        BlockMode::Address => (rcode::NOERROR, LocalData::Addresses(&settings.block_addresses)),
+        BlockMode::Nodata => (rcode::NOERROR, LocalData::Empty),
+        BlockMode::Nxdomain => (rcode::NXDOMAIN, LocalData::Empty),
+        BlockMode::Refused => (rcode::REFUSED, LocalData::Empty),
+    };
+    wire::write_local(out, request, query, code, data, settings.block_ttl, limit);
+    code
+}
+
+/// Removes a flight from the table even if its task panics.
+struct FlightGuard {
+    resolver: Arc<Resolver>,
+    key: Key,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        let mut flights = self.resolver.flights.lock().unwrap_or_else(PoisonError::into_inner);
+        flights.remove(&self.key);
+        self.resolver.inflight.store(flights.len() as u32, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        upstream::testing::{Behavior, FakeServer, pools},
+        wire::Edns,
+    };
+    use tipiti_filter::Compiler;
+    use tipiti_protocol::config::{DeviceConfig, RecordConfig, RouteConfig, Strategy};
+
+    /// Remembers `(name, outcome)` of every query.
+    #[derive(Default)]
+    struct RecordingObserver(Mutex<Vec<(String, Outcome)>>);
+
+    impl Observer for RecordingObserver {
+        fn query(&self, event: &Event<'_>) {
+            self.0.lock().unwrap().push((event.name.as_str().into(), event.outcome));
+        }
+        fn refused(&self) {
+            self.0.lock().unwrap().push((String::new(), Outcome::Refused));
+        }
+    }
+
+    struct Bench {
+        resolver: Arc<Resolver>,
+        observer: Arc<RecordingObserver>,
+        main: FakeServer,
+        router: FakeServer,
+    }
+
+    fn bench(change: impl FnOnce(&mut Config)) -> Bench {
+        let mut config = Config::default();
+        config.dns.pool[1].name = "router".into();
+        change(&mut config);
+        let main = FakeServer::new(1, Behavior::Reply { after_ms: 10 });
+        let router = FakeServer::new(2, Behavior::Reply { after_ms: 1 });
+        let mut upstreams =
+            pools(&[(Strategy::Strict, &[&main], None), (Strategy::Strict, &[&router], None)]);
+        upstreams.rename_for_test(&["main", "router"]);
+        let policy = PolicyEngine::new(&config);
+        let mut compiler = Compiler::new(1, vec!["ads".into()]);
+        compiler.add_list(0, false, &b"||ads.com^"[..]).unwrap();
+        let rules = policy.domain_rules(Arc::new(compiler.build().unwrap()));
+        let observer = Arc::new(RecordingObserver::default());
+        let filter = Filter { policy, rules, enabled: true };
+        Bench {
+            resolver: Resolver::with_upstreams(&config, upstreams, filter, observer.clone()),
+            observer,
+            main,
+            router,
+        }
+    }
+
+    const CLIENT: &str = "192.168.1.50";
+
+    impl Bench {
+        async fn ask_from(&self, client: &str, name: &str, qtype: u16) -> Option<Answer> {
+            let query = Query {
+                edns: Some(Edns { udp_payload: 1232, dnssec_ok: false }),
+                ..Query::new(name.parse().unwrap(), qtype)
+            };
+            let mut out = Vec::new();
+            match self.resolver.begin(&query.encode(9, false), client.parse().unwrap(), true, &mut out) {
+                Step::Reply => {}
+                Step::Silent => return None,
+                Step::Wait(pending) => self.resolver.finish(pending, &mut out).await,
+            }
+            let limits = TtlLimits { min: 0, max: u32::MAX, negative: u32::MAX };
+            Some(Answer::parse(&out, &query, limits).unwrap())
+        }
+
+        async fn ask(&self, name: &str, qtype: u16) -> Answer {
+            self.ask_from(CLIENT, name, qtype).await.unwrap()
+        }
+
+        async fn address(&self, name: &str) -> String {
+            let answer = self.ask(name, qtype::A).await;
+            answer.addresses().first().map_or(wire::code_name(answer.code).into(), ToString::to_string)
+        }
+
+        fn last_outcome(&self) -> Outcome {
+            self.observer.0.lock().unwrap().last().unwrap().1
+        }
+    }
+
+    fn record(name: &str, value: &str) -> RecordConfig {
+        RecordConfig { name: name.into(), value: value.into(), ttl: 60 }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwards_then_caches() {
+        let bench = bench(|_| {});
+        assert_eq!(bench.address("example.com").await, "10.0.0.1");
+        assert_eq!(bench.last_outcome(), Outcome::Forwarded);
+        assert_eq!(bench.address("EXAMPLE.com").await, "10.0.0.1");
+        assert_eq!(bench.last_outcome(), Outcome::Cached);
+        assert_eq!(bench.main.received(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocks_and_pauses() {
+        let bench = bench(|_| {});
+        assert_eq!(bench.address("x.ads.com").await, "0.0.0.0");
+        assert_eq!(bench.last_outcome(), Outcome::Blocked);
+        assert_eq!(bench.main.received(), 0);
+        bench.resolver.pause(60);
+        assert_eq!(bench.address("x.ads.com").await, "10.0.0.1");
+        bench.resolver.pause(0);
+        assert_eq!(bench.address("x.ads.com").await, "0.0.0.0");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn block_modes() {
+        for (mode, code, addresses) in [
+            (BlockMode::Nxdomain, rcode::NXDOMAIN, 0),
+            (BlockMode::Nodata, rcode::NOERROR, 0),
+            (BlockMode::Refused, rcode::REFUSED, 0),
+            (BlockMode::Address, rcode::NOERROR, 1),
+        ] {
+            let bench = bench(|c| {
+                c.dns.block.mode = mode;
+                c.dns.block.addresses = vec!["192.168.1.9".into()];
+            });
+            let answer = bench.ask("ads.com", qtype::A).await;
+            assert_eq!((answer.code, answer.addresses().len()), (code, addresses), "{mode:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clients_outside_allowed_networks_are_refused() {
+        let bench = bench(|_| {});
+        let ask = |client: &'static str| bench.ask_from(client, "example.com", qtype::A);
+        assert_eq!(ask("203.0.113.5").await.unwrap().code, rcode::REFUSED);
+        assert_eq!(ask("2001:db8::5").await.unwrap().code, rcode::REFUSED);
+        assert_eq!(bench.main.received(), 0);
+        for client in ["10.1.1.1", "127.0.0.1", "fd00::5", "fe80::5", "::ffff:192.168.0.4"] {
+            assert_eq!(ask(client).await.unwrap().code, rcode::NOERROR, "{client}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_link_networks_follow_the_interfaces() {
+        let bench = bench(|c| c.dns.allow = vec!["onlink".into()]);
+        let code = |client: &'static str| async {
+            bench.ask_from(client, "example.com", qtype::A).await.unwrap().code
+        };
+        assert_eq!(code("2001:db8::5").await, rcode::REFUSED);
+        bench.resolver.set_on_link(vec!["2001:db8::/64".parse().unwrap()]);
+        assert_eq!(code("2001:db8::5").await, rcode::NOERROR);
+        assert_eq!(code("192.168.1.5").await, rcode::REFUSED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_drops_silently() {
+        let bench = bench(|c| c.dns.rate_limit = 5);
+        let mut answered = 0;
+        for _ in 0..50 {
+            answered += usize::from(bench.ask_from(CLIENT, "example.com", qtype::A).await.is_some());
+        }
+        assert!((10..=11).contains(&answered), "{answered} answers | expected: a burst of twice the rate");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identical_queries_share_one_upstream_query() {
+        let bench = bench(|_| {});
+        let asks = (0..20).map(|_| bench.ask("example.com", qtype::A));
+        let mut set = Vec::new();
+        for ask in asks {
+            set.push(Box::pin(ask));
+        }
+        let mut done = 0;
+        std::future::poll_fn(|context| {
+            set.retain_mut(|ask| {
+                let ready = std::future::Future::poll(ask.as_mut(), context).is_ready();
+                done += usize::from(ready);
+                !ready
+            });
+            if set.is_empty() { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        assert_eq!((done, bench.main.received()), (20, 1));
+        assert_eq!(bench.resolver.inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_answers_cover_slow_and_dead_upstreams() {
+        let bench = bench(|_| {});
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        for behavior in [Behavior::Refuse, Behavior::Silent, Behavior::Reply { after_ms: 3_000 }] {
+            bench.main.set(behavior);
+            let started = tokio::time::Instant::now();
+            let answer = bench.ask("example.com", qtype::A).await;
+            assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL), "{behavior:?}");
+            assert_eq!(bench.last_outcome(), Outcome::Stale);
+            assert!(started.elapsed() <= STALE_AFTER + Duration::from_millis(1), "{:?}", started.elapsed());
+            tokio::time::sleep(Duration::from_secs(6)).await;
+        }
+        assert_eq!(bench.ask("example.com", qtype::A).await.ttl, 297, "the slow refresh still landed");
+        bench.main.set(Behavior::Refuse);
+        assert_eq!(bench.ask("unknown.com", qtype::A).await.code, rcode::SERVFAIL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bogus_answers_fail_even_with_a_stale_copy() {
+        let bench = bench(|_| {});
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Bogus);
+        assert_eq!(bench.ask("example.com", qtype::A).await.code, rcode::SERVFAIL);
+        assert_eq!(bench.router.received(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_names_never_leak() {
+        let bench = bench(|_| {});
+        for name in
+            ["printer", "nas.lan", "x.home.arpa", "1.1.168.192.in-addr.arpa", "1.0.0.127.in-addr.arpa"]
+        {
+            let qtype = if name.ends_with(".arpa") && name != "x.home.arpa" { qtype::PTR } else { qtype::A };
+            assert_eq!(bench.ask(name, qtype).await.code, rcode::NXDOMAIN, "{name}");
+        }
+        assert_eq!(bench.main.received() + bench.router.received(), 0);
+        assert_eq!(bench.address("localhost").await, "127.0.0.1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routes_send_names_to_their_pool() {
+        let bench = bench(|c| {
+            c.dns.route = vec![RouteConfig {
+                domains: vec!["lan".into(), "168.192.in-addr.arpa".into()],
+                pool: "router".into(),
+                fallback: Some("none".into()),
+            }];
+        });
+        assert_eq!(bench.address("nas.lan").await, "10.0.0.2");
+        assert_eq!(bench.ask("1.1.168.192.in-addr.arpa", qtype::PTR).await.code, rcode::NOERROR);
+        bench.router.set(Behavior::Refuse);
+        assert_eq!(bench.ask("other.lan", qtype::A).await.code, rcode::SERVFAIL);
+        assert_eq!(bench.main.received(), 0, "fallback none must not leak");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn records_aliases_wildcards_and_reverse() {
+        let bench = bench(|c| {
+            c.dns.record = vec![
+                record("nas.lan", "192.168.1.2"),
+                record("*.apps.lan", "192.168.1.3"),
+                record("files.lan", "nas.lan"),
+                record("search.lan", "www.example.com"),
+            ];
+        });
+        assert_eq!(bench.address("nas.lan").await, "192.168.1.2");
+        assert_eq!(bench.address("a.b.apps.lan").await, "192.168.1.3");
+        assert_eq!(bench.address("files.lan").await, "192.168.1.2");
+        assert_eq!(bench.address("search.lan").await, "10.0.0.1");
+        assert_eq!(bench.ask("nas.lan", qtype::AAAA).await.code, rcode::NOERROR);
+        let reverse = bench.ask("2.1.168.192.in-addr.arpa", qtype::PTR).await;
+        assert_eq!(reverse.code, rcode::NOERROR);
+        assert!(reverse.message.windows(4).any(|w| w == b"\x03nas"));
+        assert_eq!(bench.resolver.addresses("nas.lan").await, ["192.168.1.2".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canaries_and_ipv6_blocking() {
+        let bench = bench(|c| c.dns.block_ipv6 = true);
+        assert_eq!(bench.ask("use-application-dns.net", qtype::A).await.code, rcode::NXDOMAIN);
+        let answer = bench.ask("example.com", qtype::AAAA).await;
+        assert_eq!((answer.code, answer.addresses().len()), (rcode::NOERROR, 0));
+        assert_eq!(bench.main.received(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn trackers_behind_an_alias_are_blocked_for_filtered_devices_only() {
+        let bench = bench(|c| {
+            c.policy = vec![tipiti_protocol::config::PolicyConfig {
+                name: "off".into(),
+                blocking: false,
+                ..Default::default()
+            }];
+            c.device = vec![DeviceConfig {
+                id: "lab".into(),
+                matches: vec!["10.0.0.9".into()],
+                policy: "off".into(),
+                ..Default::default()
+            }];
+        });
+        bench.main.set(Behavior::Alias { target: "track.ads.com" });
+        assert_eq!(bench.address("metrics.shop.com").await, "0.0.0.0");
+        assert_eq!(bench.last_outcome(), Outcome::Blocked);
+        assert_eq!(bench.address("metrics.shop.com").await, "0.0.0.0", "also from the cache");
+        let answer = bench.ask_from("10.0.0.9", "metrics.shop.com", qtype::A).await.unwrap();
+        assert_eq!(answer.addresses(), ["10.0.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(bench.main.received(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inflight_limit_is_enforced() {
+        let bench = bench(|c| c.limits.inflight = 64);
+        bench.main.set(Behavior::Silent);
+        let mut waiting = Vec::new();
+        let mut out = Vec::new();
+        for n in 0..64 {
+            let query = Query::new(format!("host{n}.example").parse().unwrap(), qtype::A);
+            let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
+            assert!(matches!(step, Step::Wait(_)), "query {n}");
+            waiting.push(step);
+        }
+        let query = Query::new("one.more.example".parse().unwrap(), qtype::A);
+        let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
+        assert!(matches!(step, Step::Reply));
+        assert_eq!(bench.last_outcome(), Outcome::Refused);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(bench.resolver.inflight(), 0);
+    }
+}

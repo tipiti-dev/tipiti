@@ -1,0 +1,166 @@
+//! DNS over HTTPS (RFC 8484) on one shared HTTP/2 connection.
+
+use super::{Connector, IDLE, TransportError};
+use crate::wire::{HEADER, MAX_MESSAGE, Query};
+use bytes::Bytes;
+use h2::client::SendRequest;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+const MESSAGE_TYPE: &str = "application/dns-message";
+
+struct Activity {
+    start: Instant,
+    /// Milliseconds from `start` to the last query.
+    last: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl Activity {
+    fn touch(&self) {
+        self.last.store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    fn idle(&self) -> Duration {
+        self.start.elapsed().saturating_sub(Duration::from_millis(self.last.load(Ordering::Relaxed)))
+    }
+}
+
+#[derive(Clone)]
+struct Connection {
+    sender: SendRequest<Bytes>,
+    activity: Arc<Activity>,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    current: Mutex<Option<Connection>>,
+}
+
+async fn connect(connector: &Connector) -> Result<Connection, TransportError> {
+    let stream = connector.tls(&[b"h2"]).await?;
+    if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Err(TransportError("server does not support HTTP/2".into()));
+    }
+    let (sender, mut connection) = h2::client::Builder::new()
+        .enable_push(false)
+        .initial_window_size(MAX_MESSAGE as u32)
+        .initial_connection_window_size(1 << 20)
+        .max_header_list_size(16 << 10)
+        .header_table_size(4096)
+        .handshake(stream)
+        .await
+        .map_err(|e| TransportError::new("HTTP/2", e))?;
+    let activity =
+        Arc::new(Activity { start: Instant::now(), last: AtomicU64::new(0), closed: AtomicBool::new(false) });
+    let shared = activity.clone();
+    let mut ping = connection.ping_pong();
+    tokio::spawn(async move {
+        let idle = async {
+            loop {
+                let idle = shared.idle();
+                if idle >= IDLE {
+                    return;
+                }
+                tokio::time::sleep(IDLE - idle).await;
+                // Detects a connection that a router forgot about.
+                if shared.idle() < IDLE
+                    && let Some(ping) = ping.as_mut()
+                    && !matches!(
+                        tokio::time::timeout(Duration::from_secs(5), ping.ping(h2::Ping::opaque())).await,
+                        Ok(Ok(_))
+                    )
+                {
+                    return;
+                }
+            }
+        };
+        tokio::select! { _ = &mut connection => {}, () = idle => {} }
+        shared.closed.store(true, Ordering::Release);
+    });
+    Ok(Connection { sender, activity })
+}
+
+pub async fn exchange(
+    connector: &Connector,
+    shared: &Shared,
+    query: &Query,
+) -> Result<Vec<u8>, TransportError> {
+    for _ in 0..2 {
+        let (connection, reused) = {
+            let mut current = shared.current.lock().await;
+            match current.as_ref().filter(|c| !c.activity.closed.load(Ordering::Acquire)) {
+                Some(connection) => (connection.clone(), true),
+                None => {
+                    let connection = connect(connector).await?;
+                    *current = Some(connection.clone());
+                    (connection, false)
+                }
+            }
+        };
+        connection.activity.touch();
+        let result = request(connector, connection.sender, query).await;
+        match result {
+            // The server may have just closed the idle connection.
+            Err(Failure::Connection(_)) if reused => {
+                connection.activity.closed.store(true, Ordering::Release)
+            }
+            Err(Failure::Connection(error)) => {
+                connection.activity.closed.store(true, Ordering::Release);
+                return Err(error);
+            }
+            Err(Failure::Response(error)) => return Err(error),
+            Ok(answer) => return Ok(answer),
+        }
+    }
+    Err(TransportError("connection closed".into()))
+}
+
+enum Failure {
+    Connection(TransportError),
+    Response(TransportError),
+}
+
+async fn request(
+    connector: &Connector,
+    sender: SendRequest<Bytes>,
+    query: &Query,
+) -> Result<Vec<u8>, Failure> {
+    let broken = |e: h2::Error| Failure::Connection(TransportError::new("HTTP/2", e));
+    let url = &connector.url;
+    let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
+    let port = if url.port == 443 { String::new() } else { format!(":{}", url.port) };
+    let body = query.encode(0, true);
+    let request = http::Request::post(format!("https://{host}{port}{}", url.path))
+        .header("content-type", MESSAGE_TYPE)
+        .header("accept", MESSAGE_TYPE)
+        .header("content-length", body.len())
+        .body(())
+        .map_err(|e| Failure::Response(TransportError::new("request", e)))?;
+    let mut sender = sender.ready().await.map_err(broken)?;
+    let (response, mut stream) = sender.send_request(request, false).map_err(broken)?;
+    stream.send_data(body.into(), true).map_err(broken)?;
+    let response = response.await.map_err(broken)?;
+    if response.status() != http::StatusCode::OK {
+        return Err(Failure::Response(TransportError(format!("HTTP status {}", response.status().as_u16()))));
+    }
+    let mut body = response.into_body();
+    let mut answer = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(broken)?;
+        if answer.len() + chunk.len() > MAX_MESSAGE {
+            return Err(Failure::Response(TransportError("answer is too large".into())));
+        }
+        let _ = body.flow_control().release_capacity(chunk.len());
+        answer.extend_from_slice(&chunk);
+    }
+    if answer.len() < HEADER {
+        return Err(Failure::Response(TransportError("answer is too short".into())));
+    }
+    Ok(answer)
+}

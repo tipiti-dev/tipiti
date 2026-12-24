@@ -1,0 +1,752 @@
+//! Layered pools of upstreams: selection, hedging, fallback and probing.
+
+use crate::{
+    health::{Candidate, Health, Millis, Outcome, mix, order},
+    transport::{Resources, Transport, TransportError, random},
+    wire::{Answer, Name, Query, TtlLimits, qtype, rcode},
+};
+use std::{
+    collections::HashMap,
+    fmt,
+    future::{Future, poll_fn},
+    pin::Pin,
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
+use tipiti_protocol::{
+    api::{HealthState, UpstreamStatus},
+    config::{DnsConfig, NO_FALLBACK, Strategy, UpstreamDetail},
+};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+
+/// Upstreams of a pool in use are measured at least this often.
+const PROBE_IDLE_AFTER: Millis = 5 * 60_000;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Known-broken upstreams are asked in quick succession as a last resort.
+const DESPERATE_DELAY: Duration = Duration::from_millis(50);
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Something that answers queries. [`Transport`] is the real one.
+pub trait Exchange: Send + Sync {
+    fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>>;
+}
+
+impl Exchange for Transport {
+    fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+        Box::pin(Transport::exchange(self, query))
+    }
+}
+
+/// Milliseconds since the first use of this clock.
+fn now() -> Millis {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    Instant::now().saturating_duration_since(*START).as_millis() as Millis
+}
+
+pub struct Upstream {
+    pub url: Arc<str>,
+    exchange: Box<dyn Exchange>,
+    health: Mutex<Health>,
+    queries: AtomicU64,
+    failures: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl Upstream {
+    pub fn new(url: &str, exchange: Box<dyn Exchange>) -> Self {
+        Self {
+            url: url.into(),
+            exchange,
+            health: Mutex::default(),
+            queries: AtomicU64::new(0),
+            failures: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    fn health<T>(&self, use_health: impl FnOnce(&mut Health) -> T) -> T {
+        use_health(&mut self.health.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn record(&self, outcome: Outcome) {
+        self.health(|h| h.record(outcome, now(), random() as u32));
+    }
+
+    fn note_error(&self, error: String) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        *self.last_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    /// Measures the upstream with a neutral query that reveals nothing.
+    async fn probe(&self) {
+        let query = Query::new(Name::ROOT, qtype::NS);
+        let started = Instant::now();
+        let error = match timeout(PROBE_TIMEOUT, self.exchange.exchange(&query)).await {
+            Ok(Ok(raw)) => match judge(&raw, &query, PROBE_LIMITS) {
+                Judgement::Accept(_) => return self.record(Outcome::Success { latency_us: micros(started) }),
+                Judgement::Servfail(_) => "SERVFAIL".into(),
+                Judgement::Bogus => "DNSSEC validation failed".into(),
+                Judgement::Reject(error) => error,
+            },
+            Ok(Err(error)) => error.0,
+            Err(_) => "timed out".into(),
+        };
+        self.note_error(error);
+        self.record(Outcome::Failure);
+    }
+}
+
+const PROBE_LIMITS: TtlLimits = TtlLimits { min: 0, max: 0, negative: 0 };
+
+fn micros(since: Instant) -> u32 {
+    since.elapsed().as_micros().min(u32::MAX.into()) as u32
+}
+
+struct Pool {
+    name: String,
+    strategy: Strategy,
+    members: Vec<(Arc<Upstream>, u16)>,
+    fallback: Option<usize>,
+    last_used: AtomicU64,
+}
+
+/// Where a query may go when its pool fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fallback {
+    /// Whatever the pool itself says.
+    #[default]
+    Pool,
+    /// Nowhere: the name must not leave the pool.
+    Never,
+    To(usize),
+}
+
+#[derive(Debug)]
+pub struct Resolved {
+    pub answer: Answer,
+    pub upstream: Arc<str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    /// The resolver validated the answer and it is forged or broken.
+    Bogus,
+    Exhausted,
+}
+
+pub struct Upstreams {
+    pools: Vec<Pool>,
+    timeout: Duration,
+    /// By URL and pinned addresses, so a reload keeps health and connections.
+    known: HashMap<(String, Vec<String>), Arc<Upstream>>,
+}
+
+impl fmt::Debug for Upstreams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.pools.iter().map(|p| &p.name)).finish()
+    }
+}
+
+struct Attempt {
+    upstream: Arc<Upstream>,
+    started: Instant,
+    future: BoxFuture<'static, Result<Vec<u8>, TransportError>>,
+}
+
+enum Judgement {
+    Accept(Answer),
+    Servfail(Answer),
+    Bogus,
+    Reject(String),
+}
+
+fn judge(raw: &[u8], query: &Query, limits: TtlLimits) -> Judgement {
+    match Answer::parse(raw, query, limits) {
+        Err(error) => Judgement::Reject(error.to_string()),
+        Ok(answer) if answer.bogus => Judgement::Bogus,
+        Ok(answer) => match answer.code {
+            rcode::NOERROR | rcode::NXDOMAIN => Judgement::Accept(answer),
+            rcode::SERVFAIL => Judgement::Servfail(answer),
+            code => Judgement::Reject(crate::wire::code_name(code).into()),
+        },
+    }
+}
+
+enum PoolResult {
+    Done(Resolved),
+    Bogus,
+    Exhausted,
+}
+
+impl Upstreams {
+    /// Builds the pools of a configuration, reusing upstreams of `previous`.
+    pub fn new(config: &DnsConfig, resources: &Resources, previous: Option<&Self>) -> Result<Self, String> {
+        let mut known = HashMap::new();
+        let mut build = |detail: &UpstreamDetail| -> Result<Arc<Upstream>, String> {
+            let key = (detail.url.clone(), detail.addresses.clone());
+            if let Some(existing) = known.get(&key).or_else(|| previous?.known.get(&key)) {
+                let existing = Arc::clone(existing);
+                known.insert(key, existing.clone());
+                return Ok(existing);
+            }
+            let upstream = Arc::new(Upstream::new(&detail.url, Box::new(Transport::new(detail, resources)?)));
+            known.insert(key, upstream.clone());
+            Ok(upstream)
+        };
+        let mut pools = Vec::new();
+        for pool in &config.pool {
+            let mut members = Vec::new();
+            for upstream in &pool.upstreams {
+                let detail = upstream.detail();
+                members.push((build(&detail)?, detail.weight));
+            }
+            let fallback = pool.fallback.as_deref().filter(|f| *f != NO_FALLBACK);
+            pools.push(Pool {
+                name: pool.name.clone(),
+                strategy: pool.strategy,
+                members,
+                fallback: fallback.and_then(|name| config.pool.iter().position(|p| p.name == name)),
+                last_used: AtomicU64::new(0),
+            });
+        }
+        Ok(Self { pools, timeout: Duration::from_millis(config.timeout_ms.into()), known })
+    }
+
+    pub fn pool_index(&self, name: &str) -> Option<usize> {
+        self.pools.iter().position(|p| p.name == name)
+    }
+
+    /// Asks the pool, then its fallbacks. Penalties are applied only when some
+    /// upstream answered: if all fail together, the local link is the suspect.
+    pub async fn resolve(
+        &self,
+        pool: usize,
+        fallback: Fallback,
+        query: &Query,
+        client: u64,
+        limits: TtlLimits,
+    ) -> Result<Resolved, ResolveError> {
+        let deadline = Instant::now() + self.timeout;
+        let mut blamed = Vec::new();
+        let mut servfail = None;
+        let mut visited = vec![false; self.pools.len()];
+        let mut next = Some(pool);
+        let mut result = Err(ResolveError::Exhausted);
+        while let Some(index) = next.filter(|&i| i < self.pools.len() && !visited[i]) {
+            visited[index] = true;
+            match self
+                .ask_pool(&self.pools[index], query, client, limits, deadline, &mut blamed, &mut servfail)
+                .await
+            {
+                PoolResult::Done(resolved) => result = Ok(resolved),
+                PoolResult::Bogus => result = Err(ResolveError::Bogus),
+                PoolResult::Exhausted => {
+                    next = match fallback {
+                        Fallback::Never => None,
+                        Fallback::To(target) if index == pool => Some(target),
+                        _ => self.pools[index].fallback,
+                    };
+                    continue;
+                }
+            }
+            break;
+        }
+        if !matches!(result, Err(ResolveError::Exhausted)) {
+            for (upstream, outcome) in blamed {
+                upstream.record(outcome);
+            }
+        }
+        match (result, servfail) {
+            // Someone did answer, so the client may as well see it.
+            (Err(ResolveError::Exhausted), Some(resolved)) => Ok(resolved),
+            (result, _) => result,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one call site; the state belongs to one resolution")]
+    async fn ask_pool(
+        &self,
+        pool: &Pool,
+        query: &Query,
+        client: u64,
+        limits: TtlLimits,
+        deadline: Instant,
+        blamed: &mut Vec<(Arc<Upstream>, Outcome)>,
+        servfail: &mut Option<Resolved>,
+    ) -> PoolResult {
+        let time = now();
+        pool.last_used.store(time, Ordering::Relaxed);
+        let mut candidates = Vec::with_capacity(pool.members.len());
+        for (upstream, weight) in &pool.members {
+            candidates.push(upstream.health(|health| {
+                if health.trial_due(time) {
+                    health.begin_trial(time);
+                    // Trials run beside the client's query, so they never slow it down.
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move { upstream.probe().await });
+                }
+                Candidate::new(health, *weight)
+            }));
+        }
+        let mut waiting = order(pool.strategy, &candidates, mix(client), random()).into_iter();
+        let mut attempts: Vec<Attempt> = Vec::with_capacity(2);
+        let mut launch_at = Instant::now();
+        loop {
+            while waiting.len() > 0 && (attempts.is_empty() || Instant::now() >= launch_at) {
+                let Some(index) = waiting.next().map(usize::from) else { break };
+                let upstream = pool.members[index].0.clone();
+                launch_at = Instant::now()
+                    + match pool.strategy {
+                        _ if candidates[index].rank >= 2 => DESPERATE_DELAY,
+                        Strategy::Parallel => Duration::ZERO,
+                        Strategy::Hedged => upstream.health(|h| h.hedge_delay()),
+                        // These strategies choose who answers, so they wait longer before moving on.
+                        Strategy::Strict | Strategy::Weighted | Strategy::Sticky => upstream
+                            .health(|h| h.hedge_delay() * 4)
+                            .clamp(Duration::from_millis(300), Duration::from_millis(1500)),
+                    };
+                upstream.queries.fetch_add(1, Ordering::Relaxed);
+                let (server, query) = (upstream.clone(), *query);
+                attempts.push(Attempt {
+                    upstream,
+                    started: Instant::now(),
+                    future: Box::pin(async move { server.exchange.exchange(&query).await }),
+                });
+            }
+            if attempts.is_empty() {
+                return PoolResult::Exhausted;
+            }
+            let finished = poll_fn(|context| {
+                for (index, attempt) in attempts.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = attempt.future.as_mut().poll(context) {
+                        return Poll::Ready((index, result));
+                    }
+                }
+                Poll::Pending
+            });
+            let (index, result) = tokio::select! {
+                finished = finished => finished,
+                () = sleep_until(launch_at), if waiting.len() > 0 => continue,
+                () = sleep_until(deadline) => {
+                    for attempt in attempts {
+                        attempt.upstream.note_error("timed out".into());
+                        blamed.push((attempt.upstream, Outcome::Failure));
+                    }
+                    return PoolResult::Exhausted;
+                }
+            };
+            let Attempt { upstream, started, .. } = attempts.swap_remove(index);
+            // A failure means there is no reason to wait before the next one.
+            launch_at = Instant::now();
+            let error = match result.map(|raw| judge(&raw, query, limits)) {
+                Ok(Judgement::Accept(answer)) => {
+                    upstream.record(Outcome::Success { latency_us: micros(started) });
+                    finish_in_background(attempts, *query, deadline);
+                    return PoolResult::Done(Resolved { answer, upstream: upstream.url.clone() });
+                }
+                // An unvalidated answer from someone else would defeat the check.
+                Ok(Judgement::Bogus) => return PoolResult::Bogus,
+                Ok(Judgement::Servfail(answer)) => {
+                    blamed.push((upstream.clone(), Outcome::Servfail));
+                    servfail.get_or_insert(Resolved { answer, upstream: upstream.url.clone() });
+                    continue;
+                }
+                Ok(Judgement::Reject(error)) => error,
+                Err(error) => error.0,
+            };
+            upstream.note_error(error);
+            blamed.push((upstream, Outcome::Failure));
+        }
+    }
+
+    /// Probes upstreams that real traffic did not reach lately. Pools nobody
+    /// uses stay silent. Call about once a minute.
+    pub async fn probe_idle(&self) {
+        let time = now();
+        let mut probes = tokio::task::JoinSet::new();
+        for pool in &self.pools {
+            let used = pool.last_used.load(Ordering::Relaxed);
+            if used == 0 || time.saturating_sub(used) > PROBE_IDLE_AFTER {
+                continue;
+            }
+            for (upstream, _) in &pool.members {
+                let due = upstream.health(|health| {
+                    let due = health.trial_due(time)
+                        || health.state() != HealthState::Open
+                            && time.saturating_sub(health.last_used()) > PROBE_IDLE_AFTER;
+                    if due {
+                        health.begin_trial(time);
+                    }
+                    due
+                });
+                if due {
+                    let upstream = upstream.clone();
+                    probes.spawn(async move {
+                        // Spread out, so that a pool does not wake every connection at once.
+                        tokio::time::sleep(Duration::from_millis(random() % 5_000)).await;
+                        upstream.probe().await;
+                    });
+                }
+            }
+        }
+        while probes.join_next().await.is_some() {}
+    }
+
+    pub fn status(&self) -> Vec<UpstreamStatus> {
+        let members = self.pools.iter().flat_map(|pool| pool.members.iter().map(move |(u, _)| (pool, u)));
+        members
+            .map(|(pool, upstream)| {
+                let health = upstream.health(|h| h.clone());
+                UpstreamStatus {
+                    pool: pool.name.clone(),
+                    url: upstream.url.to_string(),
+                    state: health.state(),
+                    latency_us: health.latency_us(),
+                    p95_us: health.p95_us(),
+                    queries: upstream.queries.load(Ordering::Relaxed),
+                    failures: upstream.failures.load(Ordering::Relaxed),
+                    last_error: upstream.last_error.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Lets overtaken attempts finish. Cancelling them would abort handshakes that
+/// are merely slow, and the upstream would never get its connection.
+fn finish_in_background(attempts: Vec<Attempt>, query: Query, deadline: Instant) {
+    for Attempt { upstream, started, future } in attempts {
+        upstream.record(Outcome::Overtaken);
+        tokio::spawn(async move {
+            let error = match timeout_at(deadline, future).await {
+                Ok(Ok(raw)) => match judge(&raw, &query, PROBE_LIMITS) {
+                    Judgement::Accept(_) => {
+                        return upstream.record(Outcome::Success { latency_us: micros(started) });
+                    }
+                    Judgement::Servfail(_) | Judgement::Bogus => return upstream.record(Outcome::Servfail),
+                    Judgement::Reject(error) => error,
+                },
+                Ok(Err(error)) => error.0,
+                Err(_) => "timed out".into(),
+            };
+            upstream.note_error(error);
+            upstream.record(Outcome::Failure);
+        });
+    }
+}
+
+/// Sends one probe to an upstream that is not part of the configuration yet.
+pub async fn test(detail: &UpstreamDetail, resources: &Resources) -> Result<Duration, String> {
+    let transport = Transport::new(detail, resources)?;
+    let query = Query::new(Name::ROOT, qtype::NS);
+    let started = Instant::now();
+    let raw = timeout(PROBE_TIMEOUT, transport.exchange(&query))
+        .await
+        .map_err(|_| format!("no answer within {} seconds", PROBE_TIMEOUT.as_secs()))?
+        .map_err(|e| e.0)?;
+    match judge(&raw, &query, PROBE_LIMITS) {
+        Judgement::Accept(_) => Ok(started.elapsed()),
+        Judgement::Servfail(_) => Err("answered SERVFAIL".into()),
+        Judgement::Bogus => Err("answered that DNSSEC validation failed".into()),
+        Judgement::Reject(error) => Err(format!("answered {error}")),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::wire::testing::response;
+
+    /// What a [`FakeServer`] does with every query.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Behavior {
+        Reply {
+            after_ms: u64,
+        },
+        Code {
+            code: u8,
+            after_ms: u64,
+        },
+        /// An alias to `target`, then its address.
+        Alias {
+            target: &'static str,
+        },
+        Bogus,
+        /// Never answers, like a dropped packet.
+        Silent,
+        Refuse,
+    }
+
+    /// An upstream whose behaviour tests can change at any time.
+    #[derive(Clone)]
+    pub struct FakeServer(pub Arc<FakeState>);
+
+    pub struct FakeState {
+        pub behavior: Mutex<Behavior>,
+        pub received: AtomicU64,
+        address: u8,
+    }
+
+    impl FakeServer {
+        pub fn new(address: u8, behavior: Behavior) -> Self {
+            Self(Arc::new(FakeState { behavior: Mutex::new(behavior), received: AtomicU64::new(0), address }))
+        }
+        pub fn set(&self, behavior: Behavior) {
+            *self.0.behavior.lock().unwrap() = behavior;
+        }
+        pub fn received(&self) -> u64 {
+            self.0.received.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Exchange for FakeServer {
+        fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+            Box::pin(async move {
+                self.0.received.fetch_add(1, Ordering::Relaxed);
+                let behavior = *self.0.behavior.lock().unwrap();
+                let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+                match behavior {
+                    Behavior::Reply { after_ms } => {
+                        wait(after_ms).await;
+                        let data = vec![10, 0, 0, self.0.address];
+                        let records =
+                            [(query.qtype, 300, if query.qtype == qtype::A { data } else { Vec::new() })];
+                        Ok(response(query, 0, &records, &[]))
+                    }
+                    Behavior::Code { code, after_ms } => {
+                        wait(after_ms).await;
+                        Ok(response(query, code, &[], &[]))
+                    }
+                    Behavior::Alias { target } => {
+                        let alias = (qtype::CNAME, 300, crate::wire::testing::wire_name(target));
+                        let address = (qtype::A, 300, vec![10, 0, 0, self.0.address]);
+                        Ok(response(query, 0, &[alias, address], &[]))
+                    }
+                    Behavior::Bogus => {
+                        let mut raw = response(query, rcode::SERVFAIL, &[], &[]);
+                        let length_at = raw.len() - 2;
+                        raw[length_at..].copy_from_slice(&[0, 6]);
+                        raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
+                        Ok(raw)
+                    }
+                    Behavior::Silent => std::future::pending().await,
+                    Behavior::Refuse => Err(TransportError("connection refused".into())),
+                }
+            })
+        }
+    }
+
+    impl Upstreams {
+        pub fn rename_for_test(&mut self, names: &[&str]) {
+            for (pool, name) in self.pools.iter_mut().zip(names) {
+                pool.name = (*name).into();
+            }
+        }
+    }
+
+    /// Pools of fakes: `(strategy, servers, fallback)`.
+    pub fn pools(list: &[(Strategy, &[&FakeServer], Option<usize>)]) -> Upstreams {
+        let pools = list.iter().enumerate().map(|(n, (strategy, servers, fallback))| Pool {
+            name: format!("pool{n}"),
+            strategy: *strategy,
+            members: servers
+                .iter()
+                .map(|s| {
+                    (Arc::new(Upstream::new(&format!("fake{}", s.0.address), Box::new((*s).clone()))), 1)
+                })
+                .collect(),
+            fallback: *fallback,
+            last_used: AtomicU64::new(0),
+        });
+        Upstreams { pools: pools.collect(), timeout: Duration::from_secs(5), known: HashMap::new() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
+    use crate::wire::testing::LIMITS;
+    use Behavior::*;
+
+    fn query() -> Query {
+        Query::new("example.com".parse().unwrap(), qtype::A)
+    }
+
+    async fn ask(upstreams: &Upstreams) -> Result<Resolved, ResolveError> {
+        upstreams.resolve(0, Fallback::Pool, &query(), 1, LIMITS).await
+    }
+
+    fn state(upstreams: &Upstreams, url: &str) -> HealthState {
+        upstreams.status().into_iter().find(|s| s.url == url).unwrap().state
+    }
+
+    const FAST: Behavior = Reply { after_ms: 10 };
+
+    #[tokio::test(start_paused = true)]
+    async fn hedging_asks_a_second_upstream_only_when_the_first_is_slow() {
+        let (a, b) = (FakeServer::new(1, FAST), FakeServer::new(2, Reply { after_ms: 30 }));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], None)]);
+        for _ in 0..20 {
+            ask(&upstreams).await.unwrap();
+        }
+        assert_eq!((a.received(), b.received()), (19, 1), "the second is measured once, then left alone");
+
+        a.set(Reply { after_ms: 2_000 });
+        let started = Instant::now();
+        let resolved = ask(&upstreams).await.unwrap();
+        assert_eq!(&*resolved.upstream, "fake2");
+        assert!(started.elapsed() < Duration::from_millis(60), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outage_and_recovery() {
+        let (a, b) = (FakeServer::new(1, FAST), FakeServer::new(2, Reply { after_ms: 40 }));
+        let upstreams = pools(&[(Strategy::Strict, &[&a, &b], None)]);
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake1");
+        a.set(Refuse);
+        for _ in 0..40 {
+            assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(state(&upstreams, "fake1"), HealthState::Open);
+        assert!(a.received() <= 9, "{} queries reached a dead upstream", a.received());
+        a.set(FAST);
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        ask(&upstreams).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(state(&upstreams, "fake1"), HealthState::Healthy);
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn packet_loss_never_reaches_the_client() {
+        for strategy in
+            [Strategy::Hedged, Strategy::Strict, Strategy::Weighted, Strategy::Parallel, Strategy::Sticky]
+        {
+            let (a, b) = (FakeServer::new(1, FAST), FakeServer::new(2, FAST));
+            let upstreams = pools(&[(strategy, &[&a, &b], None)]);
+            for n in 0..100 {
+                a.set(if n % 3 == 0 { Silent } else { FAST });
+                let started = Instant::now();
+                assert!(ask(&upstreams).await.is_ok(), "{strategy:?} query {n}");
+                assert!(
+                    started.elapsed() < Duration::from_secs(2),
+                    "{strategy:?} took {:?}",
+                    started.elapsed()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_upstream_stops_costing_time() {
+        let (a, b) = (FakeServer::new(1, Silent), FakeServer::new(2, Reply { after_ms: 20 }));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], None)]);
+        for _ in 0..4 {
+            ask(&upstreams).await.unwrap();
+        }
+        let started = Instant::now();
+        ask(&upstreams).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(25), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn total_link_failure_penalizes_nobody() {
+        let (a, b, c) = (FakeServer::new(1, Refuse), FakeServer::new(2, Silent), FakeServer::new(3, Refuse));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], Some(1)), (Strategy::Strict, &[&c], None)]);
+        for _ in 0..10 {
+            assert_eq!(ask(&upstreams).await.unwrap_err(), ResolveError::Exhausted);
+        }
+        for url in ["fake1", "fake2", "fake3"] {
+            assert_eq!(state(&upstreams, url), HealthState::Healthy, "{url}");
+        }
+        for server in [&a, &b, &c] {
+            server.set(FAST);
+        }
+        let started = Instant::now();
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake1");
+        assert!(started.elapsed() < Duration::from_millis(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn negative_answers_never_trigger_fallback() {
+        for code in [rcode::NXDOMAIN, rcode::NOERROR] {
+            let (a, b) = (FakeServer::new(1, Code { code, after_ms: 5 }), FakeServer::new(2, FAST));
+            let upstreams = pools(&[(Strategy::Strict, &[&a], Some(1)), (Strategy::Strict, &[&b], None)]);
+            assert_eq!(ask(&upstreams).await.unwrap().answer.code, code);
+            assert_eq!(b.received(), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_follows_pool_route_and_never_leaks() {
+        let (a, b, c) = (FakeServer::new(1, Refuse), FakeServer::new(2, FAST), FakeServer::new(3, FAST));
+        let upstreams = pools(&[
+            (Strategy::Strict, &[&a], Some(1)),
+            (Strategy::Strict, &[&b], None),
+            (Strategy::Strict, &[&c], None),
+        ]);
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+        let to = |fallback| {
+            let u = &upstreams;
+            async move { u.resolve(0, fallback, &query(), 1, LIMITS).await }
+        };
+        assert_eq!(&*to(Fallback::To(2)).await.unwrap().upstream, "fake3");
+        let before = (b.received(), c.received());
+        assert_eq!(to(Fallback::Never).await.unwrap_err(), ResolveError::Exhausted);
+        assert_eq!((b.received(), c.received()), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_cycles_end() {
+        let (a, b) = (FakeServer::new(1, Refuse), FakeServer::new(2, Refuse));
+        let upstreams = pools(&[(Strategy::Strict, &[&a], Some(1)), (Strategy::Strict, &[&b], Some(0))]);
+        assert_eq!(ask(&upstreams).await.unwrap_err(), ResolveError::Exhausted);
+        assert_eq!((a.received(), b.received()), (1, 1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn servfail_tries_another_and_bogus_does_not() {
+        let (a, b) =
+            (FakeServer::new(1, Code { code: rcode::SERVFAIL, after_ms: 5 }), FakeServer::new(2, FAST));
+        let upstreams = pools(&[(Strategy::Strict, &[&a, &b], None)]);
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+        b.set(Refuse);
+        assert_eq!(ask(&upstreams).await.unwrap().answer.code, rcode::SERVFAIL, "the only answer there is");
+        b.set(FAST);
+        a.set(Bogus);
+        let before = b.received();
+        assert_eq!(ask(&upstreams).await.unwrap_err(), ResolveError::Bogus);
+        assert_eq!(b.received(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_handshakes_are_not_cancelled() {
+        let (a, b) =
+            (FakeServer::new(1, Reply { after_ms: 1_000 }), FakeServer::new(2, Reply { after_ms: 5 }));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], None)]);
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let status = upstreams.status();
+        assert!(status[0].latency_us >= 500_000, "the slow answer was measured: {}", status[0].latency_us);
+        assert_eq!(status[0].state, HealthState::Healthy);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_pools_in_use_are_probed() {
+        let (a, b, c) = (FakeServer::new(1, FAST), FakeServer::new(2, FAST), FakeServer::new(3, FAST));
+        let upstreams = pools(&[(Strategy::Strict, &[&a, &b], None), (Strategy::Strict, &[&c], None)]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        ask(&upstreams).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        ask(&upstreams).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        upstreams.probe_idle().await;
+        assert_eq!((a.received(), b.received(), c.received()), (2, 1, 0));
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "tipiti-protocol"
+description = "Versioned configuration and API types shared by the Tipiti server, panel and clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+# Permissive on purpose: this crate must never depend on a GPL crate (CI checks it).
+license = "MIT OR Apache-2.0"
+
+[features]
+# Only the schema generator needs this; shipped binaries never enable it.
+openapi = ["dep:utoipa"]
+
+[dependencies]
+serde.workspace = true
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+toml.workspace = true
+
+[[example]]
+name = "openapi"
+required-features = ["openapi"]
