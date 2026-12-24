@@ -1,0 +1,54 @@
+# Decisions
+
+## Where the implementation differs from the first plan
+
+| Planned | Built | Reason |
+|---|---|---|
+| `hickory` for DNS | Own message parser and transports on `rustls`, `h2` and `quinn` | The core forwards messages almost unchanged. A cached or blocked answer needs no allocation, and memory stays far below the budget. The parser is tested with mutated messages. |
+| `rama` for the proxy | `hyper` and `tokio-rustls` | Both are needed anyway for the API and upstreams. |
+| `axum`, `rust-embed` | `hyper` with a route table | The table also generates the OpenAPI description. |
+| React | Preact 11 | Same programming model at a fraction of the size: the whole panel is 26 KB compressed. |
+| SQLite for logs | JSON lines in segments | Appends and deletes whole files; reads only on request. No C library, no write amplification on flash. |
+| `ring` | `aws-lc-rs` | rustls prefers it, and it supports post-quantum key exchange. Costs about 1 MB. |
+| TPROXY | `redirect` in nftables | One table and no policy routing, so there is less to clean up. The original address comes from connection tracking. |
+| Argon2 for the password | PBKDF2-SHA256, 600,000 rounds | Argon2 needs tens of megabytes per login, more than the whole daemon uses. |
+| Non-root container | Root supervisor that splits into two users | One non-root user could not protect the CA key from the DNS process. `docker run --user 953` still works, without that protection. |
+
+The *Decided* items of the plan are unchanged: DNS and proxy in one product, `hedged` by default, one full build with
+runtime switches, a minimal OpenWrt build, configurable limits, and an enrollment page served by Tipiti.
+
+## Choices worth knowing
+
+- **DNSSEC** is validated by the upstream. Tipiti passes the results on and does not retry a bogus answer elsewhere.
+- **Encrypted Client Hello** keys are removed from DNS answers for devices at level `connection` or `inspect`; otherwise the
+  proxy could not see the server name. Devices at level `dns` keep them.
+- **The proxy never connects** to loopback, link-local or this server's own addresses, so it is no way to reach services
+  that listen only locally.
+- **Invalid origin certificates**: Tipiti connects to the origin first. If the certificate is not valid, it passes the
+  connection through, and the browser shows the original error.
+- **A blocked name is blocked in the proxy too**, whatever the device's level, because the proxy resolves names for it.
+- **Domain sets** store 64-bit hashes with list bits, about 10 bytes per domain, in a memory-mapped file.
+
+## Dependencies
+
+All licenses are compatible with GPL-3.0; `deny.toml` enforces the list, and CI fails on new ones.
+
+| Crate | License | Used for | Alternative |
+|---|---|---|---|
+| `tokio` | MIT | Asynchronous I/O | Threads; too much memory per connection |
+| `hyper`, `h2`, `hyper-util` | MIT | HTTP | None of comparable maturity |
+| `rustls`, `tokio-rustls` | Apache-2.0, ISC or MIT | TLS | OpenSSL; harder to build statically |
+| `aws-lc-rs` | ISC and Apache-2.0 | Cryptography | `ring`; no post-quantum key exchange |
+| `quinn`, `quinn-udp` | MIT or Apache-2.0 | DNS over QUIC, batched UDP | Leaving out QUIC, as the minimal build does |
+| `webpki-roots` | CDLA-Permissive-2.0 | Public authorities | The system's store; often missing on routers |
+| `adblock` | MPL-2.0 | URL and cosmetic rules, only in the proxy | Own engine; years of compatibility work |
+| `lol_html` | BSD-3-Clause | Streaming HTML changes | Parsing whole pages in memory |
+| `encoding_rs` | (Apache-2.0 or MIT) and BSD-3-Clause | Character sets, already part of `lol_html` | None |
+| `rcgen`, `x509-parser` | MIT or Apache-2.0 | Certificates | Own encoder |
+| `qrcodegen` | MIT | QR code of the enrollment page | Leaving it out |
+| `flate2` | MIT or Apache-2.0 | gzip | None |
+| `memmap2`, `xxhash-rust`, `hashbrown`, `arc-swap` | MIT, Apache-2.0, BSL-1.0 | Domain sets, cache, shared state | Standard library, slower or larger |
+| `toml`, `toml_edit`, `serde`, `serde_json` | MIT or Apache-2.0 | Configuration and API | None |
+| `if-addrs`, `socket2`, `libc`, `windows-sys` | MIT, BSD-3-Clause or Apache-2.0 | System interfaces | Own bindings |
+| `utoipa` | MIT or Apache-2.0 | OpenAPI; not part of the program | Writing the description by hand |
+| `preact` | MIT | Panel | Svelte, React |

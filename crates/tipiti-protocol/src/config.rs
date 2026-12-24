@@ -1041,6 +1041,17 @@ mod tests {
     }
 
     #[test]
+    fn documented_configuration_is_true() {
+        let document = include_str!("../../../docs/configuration.md").replace("\r\n", "\n");
+        let blocks: Vec<_> =
+            document.split("```toml\n").skip(1).map(|b| b.split("```").next().unwrap()).collect();
+        assert!(blocks.len() > 3);
+        let parsed =
+            blocks.iter().map(|b| toml::from_str::<Config>(b).unwrap_or_else(|e| panic!("{e}\n{b}")));
+        assert_eq!(parsed.collect::<Vec<_>>()[0], Config::default(), "the first block lists the defaults");
+    }
+
+    #[test]
     fn plan_example_parses() {
         let config: Config = toml::from_str(
             r#"

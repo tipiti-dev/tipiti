@@ -1,6 +1,6 @@
 //! A few scriptlets written for Tipiti. They follow the names and arguments
 //! that filter lists use. uBlock Origin's own set is GPL code from a third
-//! party and comes as an optional file, see `docs/scriptlets.md`.
+//! party and comes as an optional file, see `docs/proxy.md`.
 
 pub struct Scriptlet {
     pub name: &'static str,
