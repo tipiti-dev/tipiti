@@ -62,17 +62,23 @@ pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
 /// when it is Tipiti's own, never `/etc` or a home directory.
 #[cfg(unix)]
 pub fn give_config(file: &Path, user: User) -> io::Result<()> {
-    use std::os::unix::fs::lchown;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown, lchown};
     let Some(directory) = file.parent().filter(|d| !d.as_os_str().is_empty()) else { return Ok(()) };
     let is_new = !directory.exists();
     std::fs::create_dir_all(directory)?;
     if is_new || directory.file_name().is_some_and(|n| n == "tipiti") {
         lchown(directory, Some(user.uid), Some(user.gid))?;
     }
-    match std::fs::symlink_metadata(file) {
-        Ok(metadata) if metadata.is_file() => lchown(file, Some(user.uid), Some(user.gid)),
-        _ => Ok(()),
+    // The user may control the directory by now. Working on the open file, and
+    // refusing other names of it, keeps a link from handing over another file.
+    let open =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file);
+    let Ok(open) = open else { return Ok(()) };
+    let metadata = open.metadata()?;
+    if metadata.is_file() && metadata.nlink() == 1 && metadata.uid() != user.uid {
+        fchown(&open, Some(user.uid), Some(user.gid))?;
     }
+    Ok(())
 }
 
 /// How to start this program again. On Linux this is a link to the running
@@ -212,6 +218,10 @@ mod tests {
         std::fs::write(&config, "").unwrap();
         give_config(&config, user).unwrap();
         assert_eq!((owner(&config), owner(&base.join("shared"))), (12345, 0));
+        let linked = base.join("shared/linked.toml");
+        std::fs::hard_link(&outside, &linked).unwrap();
+        give_config(&linked, user).unwrap();
+        assert_eq!(owner(&outside), 0, "a file with another name is left alone");
         std::fs::remove_dir_all(base).unwrap();
     }
 }

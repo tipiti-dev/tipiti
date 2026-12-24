@@ -58,7 +58,7 @@ mod linux {
         process::{ExitStatus, Stdio},
     };
     use tipiti_platform::{
-        firewall::Firewall,
+        firewall::{Firewall, check_owner},
         privileges::{
             User, become_user, die_with_parent, give_config, give_directory, is_root, own_program, user,
         },
@@ -107,6 +107,9 @@ mod linux {
         match core_user {
             None => eprintln!("tipitid: running as root, because the user \"tipiti\" does not exist"),
             Some(user) => {
+                if proxy_user.is_some() {
+                    keep_ca_from_core(paths, user);
+                }
                 for directory in [&paths.data, paths.cache()] {
                     give_directory(directory, user)
                         .map_err(|e| format!("cannot prepare {}: {e}", directory.display()))?;
@@ -125,6 +128,26 @@ mod linux {
         // Children die with the thread that started them, so there is only one.
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         runtime.map_err(|e| format!("cannot start the runtime: {e}"))?.block_on(supervisor.serve(arguments))
+    }
+
+    /// Handles a CA from the time before the proxy had its own user, which is
+    /// inside the data directory that the core is about to get.
+    fn keep_ca_from_core(paths: &Paths, core: User) {
+        use std::os::unix::fs::MetadataExt;
+        let (old, new) = (paths.proxy(false), paths.proxy(true));
+        if old == new || !old.is_dir() {
+            return;
+        }
+        // Root alone could read it until now, so moving it is enough.
+        let was_private = std::fs::metadata(&paths.data).is_ok_and(|m| m.uid() != core.uid);
+        if was_private && !new.exists() && std::fs::rename(&old, &new).is_ok() {
+            return;
+        }
+        eprintln!(
+            "tipitid: {} contains an old CA that the DNS process can read. Remove its certificate from your \
+             devices and delete the directory.",
+            old.display()
+        );
     }
 
     fn describe(status: std::io::Result<ExitStatus>) -> String {
@@ -153,7 +176,17 @@ mod linux {
             });
             let abilities =
                 Abilities { isolated_ca: self.proxy_user.is_some(), firewall: self.firewall.is_some() };
-            let _ = ipc::write(&mut writer, &Event::Ready(abilities)).await;
+            // A separate task and a bounded queue: a core that stops reading
+            // must not stop the supervisor.
+            let (events, mut queue) = tokio::sync::mpsc::channel::<Event>(16);
+            tokio::spawn(async move {
+                while let Some(event) = queue.recv().await {
+                    if ipc::write(&mut writer, &event).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let _ = events.try_send(Event::Ready(abilities));
 
             let signals = [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup()];
             let [Ok(mut terminate), Ok(mut interrupt), Ok(mut hangup)] = signals.map(signal) else {
@@ -191,7 +224,7 @@ mod linux {
                     Some(request) = requests.recv() => self.handle(request).await,
                 };
                 if let Some(event) = event {
-                    let _ = ipc::write(&mut writer, &event).await;
+                    let _ = events.try_send(event);
                 }
             }
         }
@@ -208,7 +241,14 @@ mod linux {
                 }
                 Request::Redirect(plan) => {
                     let firewall = self.firewall.as_mut()?;
-                    Some(Event::Redirect(firewall.apply(plan).err()))
+                    // The core may only send traffic to the proxy, not to a
+                    // port of its own.
+                    let owner = self.proxy_user.or(self.core_user).map_or(0, |u| u.uid);
+                    let result = match &self.proxy {
+                        None => Err("the proxy is not running".into()),
+                        Some(_) => check_owner(plan.port, owner).and_then(|()| firewall.apply(plan)),
+                    };
+                    Some(Event::Redirect(result.err()))
                 }
                 Request::StopRedirect => {
                     self.firewall.as_mut()?.clear();
@@ -222,7 +262,7 @@ mod linux {
             if let Some(user) = self.proxy_user {
                 give_directory(&self.proxy_directory, user).map_err(failed)?;
             }
-            let mut proxy = command(&["proxy".into()], self.proxy_user, false)
+            let mut proxy = command(&["proxy".into()], self.proxy_user.or(self.core_user), false)
                 .map_err(failed)?
                 .env_clear()
                 .current_dir("/")

@@ -17,5 +17,7 @@ not in public issues. Tipiti has no stable release yet, so only the latest versi
   inspection is chosen per device and never for a whole network.
 - **Someone with root on the server**, who can read the CA key. You can keep the root key offline, see
   [docs/proxy.md](docs/proxy.md).
+- **A compromised DNS process on enrolled devices.** It cannot take the CA key, but it decides what the proxy inspects and
+  which rules and scriptlets run in pages. Isolation keeps the key safe, not the pages, while such a process is active.
 - **On Windows and without root**, DNS and proxy run as the same user, so the DNS process could read the CA key. The panel
   says which case applies.
