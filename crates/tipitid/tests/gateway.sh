@@ -54,7 +54,7 @@ cleanup() {
 trap cleanup EXIT
 
 for name in tipiti tipiti-proxy; do
-    grep -q "^$name:" /etc/passwd || adduser -S -D -H -s /sbin/nologin "$name"
+    grep -q "^$name:" /etc/passwd || useradd -r -M "$name" 2>/dev/null || adduser -S -D -H "$name"
 done
 for ns in client router origin; do ip netns add "$ns"; on "$ns" ip link set lo up; done
 link() { # <namespace> <subnet>

@@ -9,7 +9,7 @@ for _ in $(seq 1 60); do
     sleep 0.5
 done
 docker exec "$container" /usr/bin/tipiti status
-# Columns: user id, command.
-processes=$(docker top "$container" -eo uid,args)
+# Columns: process id, user id, command.
+processes=$(docker top "$container" -eo pid,uid,args)
 echo "$processes"
-echo "$processes" | grep -Eq '^ *953 .*--supervised' || { echo "expected: the core as user 953"; exit 1; }
+echo "$processes" | grep -Eq '^ *[0-9]+ +953 .*--supervised' || { echo "expected: the core as user 953"; exit 1; }

@@ -498,13 +498,20 @@ async fn slow_clients_do_not_make_the_proxy_buffer() {
         core.tls(core.device_roots(&authority, true), "site.example", port, &[b"http/1.1"]).await.unwrap();
     let mut sender = http1(stream).await;
     let response = sender.send_request(get("/endless", "empty")).await.unwrap();
-    // Nobody reads the body, so the origin must come to a halt.
+    // Nobody reads the body, so the origin must come to a halt. A slow machine
+    // needs a while to fill the buffers of the system, which hold most of it.
+    let mut sent = 0;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = std::mem::replace(&mut sent, ENDLESS.load(Ordering::Relaxed));
+        assert!(sent < 24 << 20, "{sent} bytes left the origin");
+        if sent == before {
+            break;
+        }
+    }
+    let before = sent;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let first = ENDLESS.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(ENDLESS.load(Ordering::Relaxed), first, "the origin keeps sending");
-    // Socket buffers of the system hold most of this.
-    assert!(first < 24 << 20, "{first} bytes left the origin");
+    assert_eq!(ENDLESS.load(Ordering::Relaxed), before, "the origin keeps sending");
     drop(response);
 }
 
