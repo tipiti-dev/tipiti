@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile
+        working-directory: ui
+      - run: bun run check && bun test && bun run build
+        working-directory: ui
+      - name: The TypeScript types match the API description
+        run: bun run api && git diff --exit-code
+        working-directory: ui
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --workspace --locked
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo clippy -p tipitid --no-default-features --all-targets --locked
+      - name: The API description matches the Rust types
+        run: |
+          cargo run -q -p tipiti-protocol --example openapi --features openapi > openapi.json
+          diff openapi.json crates/tipiti-protocol/openapi.json
+      - name: The permissive protocol crate uses no other Tipiti crate
+        run: '! cargo tree -p tipiti-protocol --all-features -e normal | grep -E "tipiti-(policy|filter|dns|ca|proxy|rewrite|platform|api)|tipitid"'
+      - name: Transparent mode and privilege separation
+        run: |
+          cargo build -p tipitid --locked
+          sudo apt-get install -y -q nftables iproute2
+          sudo crates/tipitid/tests/gateway.sh target/debug/tipitid
+      - name: Tests that need root
+        run: sudo -E "$(command -v cargo)" test -p tipiti-platform --locked
+
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  budgets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bun install --frozen-lockfile && bun run build
+        working-directory: ui
+      - run: |
+          cargo build --release --locked -p tipitid --no-default-features
+          mv target/release/tipitid tipitid-minimal
+          cargo build --release --locked -p tipitid
+          cargo build --release --locked -p tipiti-dns --example load
+          bench/budgets.sh target/release/tipitid tipitid-minimal target/release/examples/load
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -f packaging/Dockerfile -t tipiti .
+      - name: The container answers and separates its processes
+        run: packaging/test-image.sh tipiti
