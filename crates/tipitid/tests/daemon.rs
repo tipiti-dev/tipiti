@@ -1,0 +1,378 @@
+//! The real binary, driven over its real sockets.
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tipiti_dns::wire::{Answer, LocalData, Query, TtlLimits, qtype, rcode, write_local};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// A DNS server that answers every A query with 192.0.2.1.
+struct FakeUpstream {
+    port: u16,
+    received: Arc<AtomicU32>,
+}
+
+impl FakeUpstream {
+    fn start() -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let received = Arc::new(AtomicU32::new(0));
+        let counter = received.clone();
+        std::thread::spawn(move || {
+            let mut buffer = [0; 1500];
+            while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
+                let query = Query::parse(&buffer[..length]).unwrap();
+                counter.fetch_add(1, Ordering::Relaxed);
+                let mut out = Vec::new();
+                let address = [IpAddr::from([192, 0, 2, 1])];
+                write_local(
+                    &mut out,
+                    &buffer[..length],
+                    &query,
+                    0,
+                    LocalData::Addresses(&address),
+                    300,
+                    1232,
+                );
+                let _ = socket.send_to(&out, peer);
+            }
+        });
+        Self { port, received }
+    }
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head
+            .lines()
+            .find_map(|l| l.split_once(": ").filter(|(n, _)| n.eq_ignore_ascii_case(name)))
+            .map(|h| h.1)
+    }
+}
+
+fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Reply {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nconnection: close\r\ncontent-length: {}\r\n", body.len());
+    if !headers.iter().any(|(name, _)| *name == "host") {
+        request += &format!("host: 127.0.0.1:{port}\r\n");
+    }
+    if !body.is_empty() && !headers.iter().any(|(name, _)| *name == "content-type") {
+        request += "content-type: application/json\r\n";
+    }
+    for (name, value) in headers {
+        request += &format!("{name}: {value}\r\n");
+    }
+    stream.write_all(format!("{request}\r\n{body}").as_bytes()).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let (head, body) =
+        response.split_once("\r\n\r\n").unwrap_or_else(|| panic!("no HTTP response: {response:?}"));
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    Reply { status, head: head.into(), body: body.into() }
+}
+
+struct Daemon {
+    child: Child,
+    directory: PathBuf,
+    dns: u16,
+    panel: u16,
+    token: String,
+}
+
+impl Daemon {
+    /// Starts a daemon with one local list that blocks `ads.example`.
+    fn start(upstream: &FakeUpstream, extra: &str) -> Self {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!("tipitid-e2e-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let list = directory.join("list.txt");
+        fs::write(&list, "||ads.example^\n||tracker.example^$third-party\n").unwrap();
+        let (dns, panel) = (free_port(), free_port());
+        fs::write(
+            directory.join("tipiti.toml"),
+            format!(
+                "# keep this comment\n[dns]\nbind = [\"127.0.0.1\"]\nport = {dns}\n\n\
+                 [[dns.pool]]\nname = \"main\"\nupstreams = [\"udp://127.0.0.1:{}\"]\n\n\
+                 [panel]\nbind = [\"127.0.0.1\"]\nport = {panel}\n\n\
+                 [[filter.list]]\nid = \"local\"\nurl = '{}'\n{extra}",
+                upstream.port,
+                list.display()
+            ),
+        )
+        .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+            .args(["--config".into(), directory.join("tipiti.toml"), "--data".into(), directory.join("data")])
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut daemon = Self { child, directory, dns, panel, token: String::new() };
+        daemon.wait("the local access file", |d| d.directory.join("data/local.json").is_file());
+        let access: Value =
+            serde_json::from_slice(&fs::read(daemon.directory.join("data/local.json")).unwrap()).unwrap();
+        daemon.token = access["token"].as_str().unwrap().into();
+        daemon.wait("the list to compile", |d| d.api("GET", "/status", None).json()["blocked_domains"] == 1);
+        daemon
+    }
+
+    fn wait(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
+        let started = Instant::now();
+        while !ready(self) {
+            assert!(self.child.try_wait().unwrap().is_none(), "the daemon exited while waiting for {what}");
+            assert!(started.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn api(&self, method: &str, path: &str, body: Option<&Value>) -> Reply {
+        let bearer = format!("Bearer {}", self.token);
+        http(self.panel, method, &format!("/api/v1{path}"), &[("authorization", &bearer)], body)
+    }
+
+    fn resolve_at(&self, port: u16, name: &str, over_tcp: bool) -> Option<Answer> {
+        let query = Query::new(name.parse().unwrap(), qtype::A);
+        let request = query.encode(7, false);
+        let mut buffer = vec![0; 1500];
+        let length = if over_tcp {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+            stream.write_all(&(request.len() as u16).to_be_bytes()).unwrap();
+            stream.write_all(&request).unwrap();
+            let mut length = [0; 2];
+            stream.read_exact(&mut length).unwrap();
+            let length = usize::from(u16::from_be_bytes(length));
+            stream.read_exact(&mut buffer[..length]).unwrap();
+            length
+        } else {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            socket.send_to(&request, ("127.0.0.1", port)).unwrap();
+            socket.recv(&mut buffer).ok()?
+        };
+        let limits = TtlLimits { min: 0, max: u32::MAX, negative: u32::MAX };
+        Some(Answer::parse(&buffer[..length], &query, limits).unwrap())
+    }
+
+    fn resolve(&self, name: &str) -> String {
+        let answer = self.resolve_at(self.dns, name, false).expect("an answer over UDP");
+        answer.addresses().first().map_or_else(|| format!("code {}", answer.code), ToString::to_string)
+    }
+
+    fn config_text(&self) -> String {
+        fs::read_to_string(self.directory.join("tipiti.toml")).unwrap()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+#[test]
+fn resolves_blocks_explains_and_pauses() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+    assert_eq!(daemon.resolve("sub.ads.example"), "0.0.0.0");
+    assert_eq!(daemon.resolve_at(daemon.dns, "example.com", true).unwrap().addresses().len(), 1);
+    assert_eq!(upstream.received.load(Ordering::Relaxed), 1);
+
+    let entries = daemon.api("GET", "/queries?outcome=blocked", None).json()["entries"].clone();
+    assert_eq!(entries[0]["domain"], "sub.ads.example");
+    assert_eq!(entries[0]["reason"], json!({ "lists": ["local"], "rule": "||ads.example^" }));
+    let check = daemon.api("POST", "/check", Some(&json!({ "domain": "ADS.example." }))).json();
+    assert_eq!((&check["blocked"], &check["policy"]), (&json!(true), &json!("default")));
+    let list = &daemon.api("GET", "/lists", None).json()[0];
+    assert_eq!((&list["domains"], &list["skipped"]), (&json!(1), &json!(1)));
+
+    assert_eq!(daemon.api("POST", "/pause", Some(&json!({ "seconds": 60 }))).status, 200);
+    assert_eq!(daemon.resolve("sub.ads.example"), "192.0.2.1");
+    assert_eq!(daemon.api("GET", "/status", None).json()["blocking"], false);
+    daemon.api("POST", "/pause", Some(&json!({ "seconds": 0 })));
+    assert_eq!(daemon.resolve("sub.ads.example"), "0.0.0.0");
+    assert_eq!(daemon.api("DELETE", "/queries", None).status, 200);
+    assert_eq!(daemon.api("GET", "/queries", None).json()["entries"], json!([]));
+}
+
+#[test]
+fn login_and_browser_protections() {
+    let upstream = FakeUpstream::start();
+    let mut daemon = Daemon::start(&upstream, "");
+    let port = daemon.panel;
+    let path = |p: &str| format!("/api/v1{p}");
+    let password = json!({ "password": "correct horse" });
+
+    assert_eq!(http(port, "GET", &path("/info"), &[], None).json()["setup_required"], true);
+    assert_eq!(http(port, "GET", &path("/status"), &[], None).status, 401);
+    let guess = json!({ "token": "guess", "password": "correct horse" });
+    assert_eq!(http(port, "POST", &path("/setup"), &[], Some(&guess)).status, 401);
+
+    // The password can also be set from the command line.
+    let _ = daemon.child.kill();
+    let _ = daemon.child.wait();
+    let data = daemon.directory.join("data");
+    let _ = fs::remove_file(data.join("local.json"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+        .args(["--data".into(), data.clone(), "set-password".into()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    command.stdin.take().unwrap().write_all(b"correct horse\n").unwrap();
+    assert!(command.wait().unwrap().success());
+    daemon.child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+        .args(["--config".into(), daemon.directory.join("tipiti.toml"), "--data".into(), data])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    daemon.wait("the restart", |d| d.directory.join("data/local.json").is_file());
+
+    let login = |headers: &[(&str, &str)]| http(port, "POST", &path("/login"), headers, Some(&password));
+    assert_eq!(login(&[("sec-fetch-site", "cross-site")]).status, 403);
+    assert_eq!(login(&[("origin", "https://evil.example")]).status, 403);
+    assert_eq!(login(&[("content-type", "text/plain")]).status, 415);
+    let session = login(&[]);
+    assert_eq!(session.status, 200);
+    let cookie = session.header("set-cookie").unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "{cookie}");
+    let cookie = cookie.split(';').next().unwrap();
+    let csrf = session.json()["csrf"].as_str().unwrap().to_owned();
+
+    let pause = json!({ "seconds": 0 });
+    let change = |headers: &[(&str, &str)]| http(port, "POST", &path("/pause"), headers, Some(&pause)).status;
+    assert_eq!(http(port, "GET", &path("/status"), &[("cookie", cookie)], None).status, 200);
+    assert_eq!(change(&[("cookie", cookie)]), 403);
+    assert_eq!(change(&[("cookie", cookie), ("x-tipiti-csrf", "0")]), 403);
+    assert_eq!(change(&[("cookie", cookie), ("x-tipiti-csrf", &csrf)]), 200);
+
+    // DNS rebinding: the attacker's name resolves to this server.
+    for host in ["evil.example", "evil.example:8053", ""] {
+        assert_eq!(http(port, "GET", &path("/info"), &[("host", host)], None).status, 421, "{host:?}");
+    }
+    let page = http(port, "GET", "/", &[("host", "localhost")], None);
+    assert_eq!(page.status, 200);
+    assert!(page.header("content-security-policy").unwrap().contains("frame-ancestors 'none'"));
+}
+
+#[test]
+fn configuration_changes_are_atomic() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let document = daemon.api("GET", "/config", None).json();
+    let before = daemon.config_text();
+    let edit = |change: &dyn Fn(&mut Value)| {
+        let mut document = daemon.api("GET", "/config", None).json();
+        change(&mut document["config"]);
+        daemon.api("PUT", "/config", Some(&document))
+    };
+
+    // Invalid values and addresses that cannot be bound change nothing.
+    let invalid = edit(&|c| c["limits"]["dns_cache"] = json!("1KiB"));
+    assert_eq!((invalid.status, &invalid.json()["issues"][0]["path"]), (422, &json!("limits.dns_cache")));
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let unbindable = edit(&|c| c["dns"]["port"] = json!(taken_port));
+    assert_eq!((unbindable.status, &unbindable.json()["issues"][0]["path"]), (422, &json!("dns.bind")));
+    let missing = edit(&|c| c["dns"]["bind"] = json!(["203.0.113.99"]));
+    assert_eq!(missing.status, 422);
+    assert_eq!(daemon.config_text(), before);
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+
+    // A new port takes over without a restart, and the file keeps its comments.
+    let moved = free_port();
+    assert_eq!(edit(&|c| c["dns"]["port"] = json!(moved)).status, 200);
+    assert_eq!(daemon.resolve_at(moved, "example.com", false).unwrap().addresses().len(), 1);
+    assert!(TcpStream::connect(("127.0.0.1", daemon.dns)).is_err());
+    assert_eq!(
+        daemon.config_text(),
+        before.replace(&format!("port = {}\n\n[[dns", daemon.dns), &format!("port = {moved}\n\n[[dns"))
+    );
+
+    // Editing from an old copy is refused.
+    assert_eq!(daemon.api("PUT", "/config", Some(&document)).status, 409);
+
+    // Custom rules and records work at once.
+    let ok = edit(&|c| {
+        c["filter"]["rules"] = json!(["custom.example", "@@||fine.ads.example^"]);
+        c["dns"]["record"] = json!([{ "name": "nas.lan", "value": "192.168.7.7", "ttl": 60 }]);
+    });
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    let resolve = |name: &str| daemon.resolve_at(moved, name, false).unwrap();
+    assert_eq!(resolve("a.custom.example").addresses(), ["0.0.0.0".parse::<IpAddr>().unwrap()]);
+    assert_eq!(resolve("fine.ads.example").addresses(), ["192.0.2.1".parse::<IpAddr>().unwrap()]);
+    assert_eq!(resolve("nas.lan").addresses(), ["192.168.7.7".parse::<IpAddr>().unwrap()]);
+    assert_eq!(resolve("other.lan").code, rcode::NXDOMAIN);
+
+    // The raw editor follows the same rules.
+    let mut raw = daemon.api("GET", "/config/raw", None).json();
+    raw["toml"] = json!("[dns]\nbogus = 1");
+    let error = daemon.api("PUT", "/config/raw", Some(&raw));
+    assert_eq!(error.status, 422);
+    assert!(error.body.contains("bogus"), "{}", error.body);
+    assert_eq!(daemon.config_text().lines().next(), Some("# keep this comment"));
+}
+
+#[test]
+fn panel_can_require_https() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let mut document = daemon.api("GET", "/config", None).json();
+    document["config"]["panel"]["tls"] = json!("required");
+    assert_eq!(daemon.api("PUT", "/config", Some(&document)).status, 200);
+    let host = format!("localhost:{}", daemon.panel);
+    let redirect = http(daemon.panel, "GET", "/x?y=1", &[("host", &host)], None);
+    assert_eq!(redirect.status, 308);
+    assert_eq!(redirect.header("location"), Some(&*format!("https://{host}/x?y=1")));
+    assert_eq!(http(daemon.panel, "GET", "/", &[("host", "evil.example")], None).status, 421);
+}
+
+#[test]
+fn starting_without_a_usable_dns_address_fails() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address: SocketAddr = taken.local_addr().unwrap();
+    let directory = std::env::temp_dir().join(format!("tipitid-e2e-taken-{}", std::process::id()));
+    fs::create_dir_all(&directory).unwrap();
+    let config = directory.join("tipiti.toml");
+    fs::write(
+        &config,
+        format!("[dns]\nbind = [\"127.0.0.1\"]\nport = {}\n[panel]\nenabled = false\n", address.port()),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+        .args(["--config".into(), config, "--data".into(), directory.join("data")])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&directory);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && error.contains(&address.to_string()), "{error}");
+}

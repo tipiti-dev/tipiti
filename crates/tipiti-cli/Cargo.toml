@@ -1,6 +1,16 @@
 [package]
 name = "tipiti-cli"
+description = "Command-line client of the Tipiti daemon"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "tipiti"
+path = "src/main.rs"
+
 [dependencies]
+serde_json.workspace = true
+tipiti-protocol.workspace = true
