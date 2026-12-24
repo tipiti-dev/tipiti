@@ -36,7 +36,9 @@ api() {
 }
 
 awk 'BEGIN { srand(7); for (n = 0; n < 500000; n++) printf "||%x-%d.ads%d.example^\n", int(rand() * 1e9), n, n % 9973 }' > "$work/list.txt"
-{ for n in $(seq 1 400); do echo "host$n.example"; done; awk 'NR % 5000 == 1 { gsub(/[|^]/, ""); print }' "$work/list.txt"; } > "$work/names.txt"
+# The size of a common browser list, for the scenario with inspection.
+awk 'BEGIN { for (n = 0; n < 60000; n++) print n % 2 ? "/ads/" n "/banner*.js$script,third-party" : "site" n ".example##.ad-" n }' >> "$work/list.txt"
+{ for n in $(seq 1 400); do echo "host$n.example"; done; awk 'NR <= 500000 && NR % 5000 == 1 { gsub(/[|^]/, ""); print }' "$work/list.txt"; } > "$work/names.txt"
 
 run() { # <name> <program> <extra configuration>
     stop

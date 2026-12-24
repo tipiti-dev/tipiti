@@ -61,7 +61,9 @@ jobs:
           sudo apt-get install -y -q nftables iproute2
           sudo crates/tipitid/tests/gateway.sh target/debug/tipitid
       - name: Tests that need root
-        run: sudo -E "$(command -v cargo)" test -p tipiti-platform --locked
+        run: cargo test -p tipiti-platform --locked
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
 
   licenses:
     runs-on: ubuntu-latest

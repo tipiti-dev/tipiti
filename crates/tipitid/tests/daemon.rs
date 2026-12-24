@@ -188,8 +188,13 @@ impl Daemon {
         } else {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            socket.send_to(&request, ("127.0.0.1", port)).unwrap();
-            socket.recv(&mut buffer).ok()?
+            // Windows loses some local datagrams, even without Tipiti. There,
+            // ask again as real clients do.
+            let attempts = if cfg!(windows) { 3 } else { 1 };
+            (0..attempts).find_map(|_| {
+                socket.send_to(&request, ("127.0.0.1", port)).unwrap();
+                socket.recv(&mut buffer).ok()
+            })?
         };
         let limits = TtlLimits { min: 0, max: u32::MAX, negative: u32::MAX };
         Some(Answer::parse(&buffer[..length], &query, limits).unwrap())
@@ -257,13 +262,7 @@ fn losing_the_active_upstream_under_load_fails_no_query() {
                 scope.spawn(move || {
                     let mut asked = 0;
                     while Instant::now() < until {
-                        // Security software on Windows drops some datagrams, even
-                        // without Tipiti. There, ask again as real clients do.
-                        let attempts = if cfg!(windows) { 3 } else { 1 };
-                        let name = format!("n{asked}.c{client}.example");
-                        let answer = (0..attempts).find_map(|_| daemon.resolve_at(daemon.dns, &name, false));
-                        let answer = answer.unwrap_or_else(|| panic!("no answer for {name}"));
-                        assert_eq!(answer.addresses(), [IpAddr::from([192, 0, 2, 1])], "{name}");
+                        assert_eq!(daemon.resolve(&format!("n{asked}.c{client}.example")), "192.0.2.1");
                         asked += 1;
                     }
                     asked
