@@ -634,6 +634,7 @@ async fn enrollment_page_and_trust_test() {
     let host = core.enroll.to_string();
     let mut fetch = async |path: &str| {
         let request = Request::builder().uri(path).header("host", &host).body(Empty::new()).unwrap();
+        sender.ready().await.unwrap();
         let response = sender.send_request(request).await.unwrap();
         (
             response.headers()["content-type"].to_str().unwrap().to_owned(),
