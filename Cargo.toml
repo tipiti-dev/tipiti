@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
-repository = "https://github.com/juliopolycarpo/tipiti"
+repository = "https://github.com/tipiti-dev/tipiti"
 
 [workspace.dependencies]
 tipiti-protocol = { path = "crates/tipiti-protocol" }

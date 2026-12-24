@@ -1,6 +1,6 @@
 # Security
 
-Report problems privately through [GitHub security advisories](https://github.com/juliopolycarpo/tipiti/security/advisories/new),
+Report problems privately through [GitHub security advisories](https://github.com/tipiti-dev/tipiti/security/advisories/new),
 not in public issues. Tipiti has no stable release yet, so only the latest version gets fixes.
 
 ## What Tipiti protects against

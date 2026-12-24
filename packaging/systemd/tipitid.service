@@ -1,6 +1,6 @@
 [Unit]
 Description=Tipiti network filter
-Documentation=https://github.com/juliopolycarpo/tipiti
+Documentation=https://github.com/tipiti-dev/tipiti
 After=network.target nss-lookup.target
 Wants=network.target
 

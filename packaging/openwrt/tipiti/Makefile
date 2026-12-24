@@ -8,7 +8,7 @@ PKG_VERSION:=0.1.0
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/juliopolycarpo/tipiti.git
+PKG_SOURCE_URL:=https://github.com/tipiti-dev/tipiti.git
 PKG_SOURCE_VERSION:=v$(PKG_VERSION)
 PKG_MIRROR_HASH:=skip
 
@@ -26,7 +26,7 @@ define Package/tipiti
   CATEGORY:=Network
   SUBMENU:=IP Addresses and Names
   TITLE:=Network-wide DNS filter (minimal build)
-  URL:=https://github.com/juliopolycarpo/tipiti
+  URL:=https://github.com/tipiti-dev/tipiti
   DEPENDS:=$(RUST_ARCH_DEPENDS)
   USERID:=tipiti=953:tipiti=953
 endef
