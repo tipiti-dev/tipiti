@@ -156,9 +156,7 @@ fn merge_item(existing: &mut Item, value: &Item, current: Option<&Item>) {
 /// Matches entries by `name`, `id` or `domains`, so that reordering or
 /// deleting one does not move comments to another.
 fn merge_tables(old: &mut ArrayOfTables, new: &ArrayOfTables, current: Option<&ArrayOfTables>) {
-    let identity = |table: &Table| {
-        ["id", "name", "domains"].iter().find_map(|key| table.get(key)).map(|item| plain(item))
-    };
+    let identity = |table: &Table| ["id", "name", "domains"].iter().find_map(|key| table.get(key)).map(plain);
     let mut previous: Vec<Option<Table>> = old.iter().cloned().map(Some).collect();
     old.clear();
     for table in new {

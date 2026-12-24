@@ -3,7 +3,7 @@
 
 use crate::{
     fetch::{self, Fetched, Lookup, Validators},
-    journal::unix_seconds,
+    journal::{unix_micros, unix_seconds},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -33,6 +33,9 @@ struct Meta {
     checked: u64,
     /// Unix seconds of the last change.
     updated: u64,
+    /// Differs for every downloaded version, even within one second.
+    #[serde(default)]
+    version: u64,
     bytes: u64,
     domains: u64,
     skipped: u64,
@@ -52,7 +55,7 @@ struct Meta {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Compiled {
     file: String,
-    /// `(id, allow list, updated)`.
+    /// `(id, allow list, version)`.
     inputs: Vec<(String, bool, u64)>,
 }
 
@@ -159,7 +162,7 @@ impl Lists {
             .filter(|l| self.file(&l.id).is_file())
             .filter_map(|l| {
                 let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url)?;
-                Some((l.id.clone(), l.kind == ListKind::Allow, meta.updated))
+                Some((l.id.clone(), l.kind == ListKind::Allow, meta.version))
             })
             .collect()
     }
@@ -324,6 +327,7 @@ impl Lists {
                     url: list.url.clone(),
                     checked: now,
                     updated: now,
+                    version: unix_micros(),
                     bytes,
                     domains: count.domains,
                     skipped: count.skipped,
@@ -482,6 +486,17 @@ mod tests {
         let reopened = Lists::open(fixture.directory.join("data")).unwrap();
         assert!(blocks(&reopened.open_compiled(), "a.com"));
         assert!(reopened.compile(&fixture.config, 3).is_none());
+    }
+
+    #[tokio::test]
+    async fn quick_successive_updates_all_take_effect() {
+        let fixture = Fixture::new("quick", &["||a0.com^\n"]);
+        fixture.update(1).await.unwrap();
+        for n in 1..6 {
+            fixture.rewrite(0, &format!("||a{n}.com^\n"));
+            let set = fixture.update(n + 1).await.expect("a new version to compile");
+            assert!(blocks(&set, &format!("a{n}.com")), "version {n}");
+        }
     }
 
     #[tokio::test]
