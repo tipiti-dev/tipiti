@@ -257,7 +257,13 @@ fn losing_the_active_upstream_under_load_fails_no_query() {
                 scope.spawn(move || {
                     let mut asked = 0;
                     while Instant::now() < until {
-                        assert_eq!(daemon.resolve(&format!("n{asked}.c{client}.example")), "192.0.2.1");
+                        // Security software on Windows drops some datagrams, even
+                        // without Tipiti. There, ask again as real clients do.
+                        let attempts = if cfg!(windows) { 3 } else { 1 };
+                        let name = format!("n{asked}.c{client}.example");
+                        let answer = (0..attempts).find_map(|_| daemon.resolve_at(daemon.dns, &name, false));
+                        let answer = answer.unwrap_or_else(|| panic!("no answer for {name}"));
+                        assert_eq!(answer.addresses(), [IpAddr::from([192, 0, 2, 1])], "{name}");
                         asked += 1;
                     }
                     asked
@@ -408,6 +414,29 @@ fn panel_can_require_https() {
 }
 
 #[test]
+fn a_missing_panel_certificate_does_not_stop_dns() {
+    let upstream = FakeUpstream::start();
+    let mut daemon = Daemon::start(&upstream, "");
+    let _ = daemon.child.kill();
+    let _ = daemon.child.wait();
+    let data = daemon.directory.join("data");
+    let _ = fs::remove_file(data.join("local.json"));
+    let config = daemon.config_text().replace("[panel]\n", "[panel]\ncert = 'gone.pem'\nkey = 'gone.key'\n");
+    fs::write(daemon.directory.join("tipiti.toml"), config).unwrap();
+    daemon.child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
+        .args(["--config".into(), daemon.directory.join("tipiti.toml"), "--data".into(), data])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    daemon.wait("the restart", |d| d.directory.join("data/local.json").is_file());
+    let access = fs::read(daemon.directory.join("data/local.json")).unwrap();
+    daemon.token = serde_json::from_slice::<Value>(&access).unwrap()["token"].as_str().unwrap().into();
+    assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
+    let warnings = daemon.api("GET", "/status", None).json()["warnings"].to_string();
+    assert!(warnings.contains("gone.pem"), "{warnings}");
+}
+
+#[test]
 fn starting_without_a_usable_dns_address_fails() {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address: SocketAddr = taken.local_addr().unwrap();
@@ -528,7 +557,8 @@ mod proxy {
         enable(&daemon, false);
         daemon.wait("the proxy to end", |d| proxy(d)["running"] == false && proxy(d)["pid"] == 0);
         for port in [port, enroll, test] {
-            assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "port {port} is still open");
+            // A supervisor ends the process a moment after it was asked to.
+            daemon.wait("the port to close", |_| TcpStream::connect(("127.0.0.1", port)).is_err());
         }
     }
 }

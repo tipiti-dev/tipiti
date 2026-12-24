@@ -70,6 +70,8 @@ pub struct App {
     /// Held while a configuration is applied, so changes never interleave.
     services: Mutex<Services>,
     listeners: RwLock<Vec<ListenerStatus>>,
+    /// Why the configured panel certificate is not in use.
+    panel_problem: RwLock<Option<String>>,
     pub resolver: Arc<Resolver>,
     pub journal: Arc<Journal>,
     pub lists: Arc<Lists>,
@@ -137,6 +139,7 @@ impl App {
             document: RwLock::new(Arc::new(document)),
             services: Mutex::default(),
             listeners: RwLock::default(),
+            panel_problem: RwLock::default(),
             resolver,
             journal,
             lists: Arc::new(lists),
@@ -152,7 +155,7 @@ impl App {
             app.clone(),
             app.auth.clone(),
             Assets::new(app.paths.panel.clone()),
-            app.access(&config)?,
+            app.access_or_fallback(&config)?,
         );
         let _ = app.panel.set(panel);
         app.slots.set_limit(config.limits.tcp_connections);
@@ -171,6 +174,18 @@ impl App {
 
     pub fn settings(&self) -> Arc<Config> {
         read(&self.document).config.clone()
+    }
+
+    /// Like [`access`](Self::access), but a certificate that cannot be used
+    /// does not keep DNS from starting.
+    fn access_or_fallback(&self, config: &Config) -> Result<Access, String> {
+        self.access(config).or_else(|error| {
+            eprintln!("tipitid: {error}; using a self-signed certificate");
+            write(&self.panel_problem, Some(format!("The panel uses a self-signed certificate: {error}")));
+            let mut fallback = config.clone();
+            (fallback.panel.cert, fallback.panel.key) = Default::default();
+            self.access(&fallback)
+        })
     }
 
     fn access(&self, config: &Config) -> Result<Access, String> {
@@ -258,6 +273,7 @@ impl App {
         }
         if let Some(panel) = self.panel.get() {
             panel.set_access(access);
+            write(&self.panel_problem, None);
         }
         let compiled = self.resolver.filter().rules.compiled().clone();
         self.resolver.set_filter(filter(config, compiled));
@@ -398,6 +414,7 @@ impl App {
 
     fn warnings(&self, config: &Config, memory: &MemoryUse) -> Vec<String> {
         let mut warnings = self.listener_warnings();
+        warnings.extend(read(&self.panel_problem));
         warnings.extend(self.lists.warnings(config));
         warnings.extend(self.proxy.warnings(config));
         let limits = &config.limits;

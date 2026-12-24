@@ -9,7 +9,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::BoxBody};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
-    body::{Frame, Incoming},
+    body::{Body as _, Frame, Incoming},
     header::{self, HeaderValue},
     server::conn::http1,
     service::service_fn,
@@ -17,12 +17,14 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
+use tipiti_platform::activity::{Watched, keep_alive};
 use tipiti_protocol::{
     API_PREFIX,
     api::*,
@@ -34,8 +36,14 @@ use tokio::{net::TcpStream, sync::Semaphore, task::JoinHandle, time::timeout};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_CONNECTIONS: usize = 64;
+/// One client must not keep the others out. This machine may, because a
+/// reverse proxy brings everyone from there.
+const MAX_PER_CLIENT: usize = 32;
+/// Live events are sent more often than this, so only stuck clients are idle.
+const IDLE: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 1 << 20;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 const COOKIE: &str = "tipiti_session";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
@@ -61,7 +69,8 @@ pub struct Panel<B> {
     access: RwLock<Arc<Access>>,
     connections: Arc<Semaphore>,
     /// Password checks are expensive on purpose, so only one runs at a time.
-    hashing: Semaphore,
+    hashing: Arc<Semaphore>,
+    per_client: Mutex<HashMap<IpAddr, usize>>,
 }
 
 /// Facts about the connection a request arrived on.
@@ -79,7 +88,8 @@ impl<B: Backend> Panel<B> {
             assets,
             access: RwLock::new(Arc::new(access)),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            hashing: Semaphore::new(1),
+            hashing: Arc::new(Semaphore::new(1)),
+            per_client: Mutex::default(),
         })
     }
 
@@ -123,6 +133,36 @@ fn host_without_port(host: &str) -> &str {
     }
 }
 
+/// One connection of a client; dropping it makes room for another.
+struct ClientShare<B> {
+    panel: Arc<Panel<B>>,
+    client: IpAddr,
+}
+
+impl<B> ClientShare<B> {
+    fn take(panel: &Arc<Panel<B>>, client: IpAddr) -> Option<Self> {
+        let mut clients = panel.per_client.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = clients.entry(client).or_default();
+        if *count >= MAX_PER_CLIENT && !client.is_loopback() {
+            return None;
+        }
+        *count += 1;
+        Some(Self { panel: panel.clone(), client })
+    }
+}
+
+impl<B> Drop for ClientShare<B> {
+    fn drop(&mut self) {
+        let mut clients = self.panel.per_client.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = clients.get_mut(&self.client) {
+            *count -= 1;
+            if *count == 0 {
+                clients.remove(&self.client);
+            }
+        }
+    }
+}
+
 /// Serves the panel on one address until the task is aborted.
 pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Result<JoinHandle<()>> {
     let listener = tipiti_platform::listen::tcp(address)?;
@@ -138,10 +178,11 @@ pub fn serve<B: Backend>(panel: Arc<Panel<B>>, address: SocketAddr) -> io::Resul
                 continue;
             }
             let Ok(slot) = panel.connections.clone().try_acquire_owned() else { continue };
+            let Some(share) = ClientShare::take(&panel, client) else { continue };
             let panel = panel.clone();
             tokio::spawn(async move {
                 let _ = serve_connection(panel, access, stream, client).await;
-                drop(slot);
+                drop((slot, share));
             });
         }
     }))
@@ -154,6 +195,7 @@ async fn serve_connection<B: Backend>(
     client: IpAddr,
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
+    keep_alive(&stream);
     let from_here =
         client.is_loopback() || stream.local_addr().is_ok_and(|local| canonical(local.ip()) == client);
     // One port serves both: a TLS connection always starts with byte 0x16.
@@ -189,13 +231,14 @@ async fn serve_http<B: Backend>(
             Ok::<_, Infallible>(response)
         }
     });
-    http1::Builder::new()
+    let (stream, activity) = Watched::new(stream);
+    let serve = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HANDSHAKE_TIMEOUT)
         .max_buf_size(32 << 10)
-        .serve_connection(TokioIo::new(stream), service)
-        .await
-        .map_err(io::Error::other)
+        .serve_connection(TokioIo::new(stream), service);
+    // A client that does not read its answers would otherwise stay forever.
+    activity.until_idle(IDLE, serve).await.unwrap_or(Ok(())).map_err(io::Error::other)
 }
 
 fn body(bytes: impl Into<Bytes>) -> Body {
@@ -253,10 +296,13 @@ async fn handle<B: Backend>(
     let mut response = if !access.accepts_host(text_header(request.headers(), "host").unwrap_or_default()) {
         plain(StatusCode::MISDIRECTED_REQUEST, "unknown host name; add it to panel.hosts")
     } else if let Some(path) = request.uri().path().strip_prefix(API_PREFIX).map(str::to_owned) {
-        let mut response = match api(panel, &access, connection, &path, request).await {
+        let (parts, mut body) = request.into_parts();
+        let request = Request::from_parts(parts, ());
+        let mut response = match api(panel, &access, connection, &path, &request, &mut body).await {
             Ok(response) => response,
             Err(error) => failure(&error),
         };
+        drain(body).await;
         response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         response
     } else {
@@ -301,12 +347,22 @@ fn asset(assets: &Assets, request: &Request<Incoming>) -> Response<Body> {
 enum Identity {
     Nobody,
     Cookie { value: String, csrf: String },
-    Token,
+    Token(String),
+}
+
+impl Identity {
+    fn is_valid(&self, auth: &Auth) -> bool {
+        match self {
+            Self::Nobody => false,
+            Self::Cookie { value, .. } => auth.session(value).is_some(),
+            Self::Token(token) => auth.is_token(token),
+        }
+    }
 }
 
 fn identify(auth: &Auth, headers: &HeaderMap) -> Identity {
     if let Some(token) = text_header(headers, "authorization").and_then(|v| v.strip_prefix("Bearer ")) {
-        return if auth.is_token(token) { Identity::Token } else { Identity::Nobody };
+        return if auth.is_token(token) { Identity::Token(token.into()) } else { Identity::Nobody };
     }
     let cookies =
         headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(';'));
@@ -334,7 +390,7 @@ fn is_cross_site(headers: &HeaderMap) -> bool {
     }
 }
 
-fn query_parameter(request: &Request<Incoming>, name: &str) -> Option<String> {
+fn query_parameter(request: &Request<()>, name: &str) -> Option<String> {
     let query = request.uri().query()?;
     let value = query.split('&').filter_map(|pair| pair.split_once('=')).find(|(key, _)| *key == name)?.1;
     let mut bytes = Vec::with_capacity(value.len());
@@ -352,12 +408,20 @@ fn query_parameter(request: &Request<Incoming>, name: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-async fn read<T: DeserializeOwned>(request: Request<Incoming>) -> ApiResult<T> {
+/// Reads what is left of a refused request. Closing a connection with unread
+/// data resets it, and the client might never see the answer.
+async fn drain(body: Incoming) {
+    if !body.is_end_stream() {
+        let _ = timeout(DRAIN_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
+    }
+}
+
+async fn read<T: DeserializeOwned>(request: &Request<()>, body: &mut Incoming) -> ApiResult<T> {
     // Forms cannot send this type, so another site cannot post it unnoticed.
     if !text_header(request.headers(), "content-type").is_some_and(|t| t.starts_with("application/json")) {
         return Err(ApiFailure::new(415, "invalid content type | expected: application/json"));
     }
-    let collected = timeout(HANDSHAKE_TIMEOUT, Limited::new(request.into_body(), MAX_BODY).collect())
+    let collected = timeout(HANDSHAKE_TIMEOUT, Limited::new(body, MAX_BODY).collect())
         .await
         .map_err(|_| ApiFailure::new(408, "request body arrived too slowly"))?
         .map_err(|_| ApiFailure::new(413, "invalid body | expected: at most 1 MiB"))?;
@@ -399,9 +463,15 @@ async fn hashing<B: Backend, T: Send + 'static>(
     panel: &Arc<Panel<B>>,
     work: impl FnOnce(&Auth) -> Result<T, AuthError> + Send + 'static,
 ) -> ApiResult<T> {
-    let _permit = panel.hashing.acquire().await.map_err(|_| ApiFailure::new(503, "shutting down"))?;
+    let permit =
+        panel.hashing.clone().acquire_owned().await.map_err(|_| ApiFailure::new(503, "shutting down"))?;
     let auth = panel.auth.clone();
-    tokio::task::spawn_blocking(move || work(&auth))
+    // The permit moves along, because the work goes on when the client leaves.
+    let work = move || {
+        let _permit = permit;
+        work(&auth)
+    };
+    tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| ApiFailure::new(500, "password check failed"))?
         .map_err(auth_failure)
@@ -412,7 +482,8 @@ async fn api<B: Backend>(
     access: &Access,
     connection: Connection,
     path: &str,
-    request: Request<Incoming>,
+    request: &Request<()>,
+    body: &mut Incoming,
 ) -> ApiResult<Response<Body>> {
     let (route, id) = match routes::find(request.method().as_str(), path) {
         Match::Route(route, id) => (route, id),
@@ -451,7 +522,7 @@ async fn api<B: Backend>(
             capabilities: backend.capabilities(),
         }),
         RouteId::Setup => {
-            let setup: SetupRequest = read(request).await?;
+            let setup: SetupRequest = read(request, body).await?;
             let (client, lifetime) = (connection.client, access.session);
             let session =
                 hashing(panel, move |auth| auth.setup(client, &setup.token, &setup.password, lifetime))
@@ -462,7 +533,7 @@ async fn api<B: Backend>(
             session_response(session, connection, lifetime)
         }
         RouteId::Login => {
-            let login: LoginRequest = read(request).await?;
+            let login: LoginRequest = read(request, body).await?;
             let (client, lifetime) = (connection.client, access.session);
             let session = hashing(panel, move |auth| auth.login(client, &login.password, lifetime)).await?;
             session_response(session, connection, lifetime)
@@ -478,7 +549,7 @@ async fn api<B: Backend>(
             empty()
         }
         RouteId::Password => {
-            let change: PasswordRequest = read(request).await?;
+            let change: PasswordRequest = read(request, body).await?;
             let (client, lifetime) = (connection.client, access.session);
             let session = hashing(panel, move |auth| {
                 auth.login(client, &change.current, lifetime)?;
@@ -490,12 +561,12 @@ async fn api<B: Backend>(
         }
         RouteId::Status => ok(backend.status()),
         RouteId::Stats => {
-            let minutes = query_parameter(&request, "minutes").and_then(|m| m.parse().ok()).unwrap_or(60);
+            let minutes = query_parameter(request, "minutes").and_then(|m| m.parse().ok()).unwrap_or(60);
             ok(backend.stats(minutes))
         }
-        RouteId::Events => events(backend.clone()),
+        RouteId::Events => events(panel.clone(), identity),
         RouteId::Queries => {
-            let parameter = |name| query_parameter(&request, name).filter(|v| !v.is_empty());
+            let parameter = |name| query_parameter(request, name).filter(|v| !v.is_empty());
             let outcome = match parameter("outcome") {
                 None => None,
                 Some(text) => {
@@ -522,23 +593,23 @@ async fn api<B: Backend>(
             empty()
         }
         RouteId::GetConfig => ok(backend.config()),
-        RouteId::PutConfig => ok(backend.put_config(read(request).await?).await?),
+        RouteId::PutConfig => ok(backend.put_config(read(request, body).await?).await?),
         RouteId::GetRawConfig => ok(backend.raw_config()),
-        RouteId::PutRawConfig => ok(backend.put_raw_config(read(request).await?).await?),
+        RouteId::PutRawConfig => ok(backend.put_raw_config(read(request, body).await?).await?),
         RouteId::ReloadConfig => ok(backend.reload_config().await?),
         RouteId::Upstreams => ok(backend.upstreams()),
-        RouteId::TestUpstream => ok(backend.test_upstream(read(request).await?).await),
+        RouteId::TestUpstream => ok(backend.test_upstream(read(request, body).await?).await),
         RouteId::Lists => ok(backend.lists()),
         RouteId::UpdateLists => {
-            let update: UpdateLists = read(request).await?;
+            let update: UpdateLists = read(request, body).await?;
             backend.update_lists(update.id)?;
             empty()
         }
-        RouteId::Check => ok(backend.check(read(request).await?)?),
+        RouteId::Check => ok(backend.check(read(request, body).await?)?),
         RouteId::Devices => ok(backend.devices()),
         RouteId::Interfaces => ok(backend.interfaces()?),
         RouteId::Pause => {
-            let pause: PauseRequest = read(request).await?;
+            let pause: PauseRequest = read(request, body).await?;
             backend.pause(pause.seconds);
             empty()
         }
@@ -548,7 +619,7 @@ async fn api<B: Backend>(
         }
         RouteId::Proxy => ok(backend.proxy().await),
         RouteId::ProxyCa => {
-            let mut response = Response::new(body(backend.proxy_ca()?));
+            let mut response = Response::new(self::body(backend.proxy_ca()?));
             let headers = response.headers_mut();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/x-pem-file"));
             headers.insert(
@@ -567,7 +638,7 @@ async fn api<B: Backend>(
         }
         RouteId::Tokens => ok(auth.tokens()),
         RouteId::CreateToken => {
-            let new: NewToken = read(request).await?;
+            let new: NewToken = read(request, body).await?;
             let created = auth.create_token(&new.name).map_err(auth_failure)?;
             ok(created.ok_or_else(|| ApiFailure::new(409, "too many API tokens; delete one first"))?)
         }
@@ -581,15 +652,20 @@ async fn api<B: Backend>(
 }
 
 /// Streams log entries as they happen and a status every few seconds. Costs
-/// nothing while no panel is open.
-fn events<B: Backend>(backend: Arc<B>) -> Response<Body> {
+/// nothing while no panel is open. Ends with the session or token.
+fn events<B: Backend>(panel: Arc<Panel<B>>, identity: Identity) -> Response<Body> {
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
     tokio::spawn(async move {
-        let mut queries = backend.subscribe();
+        let mut queries = panel.backend.subscribe();
         let mut ticks = tokio::time::interval(STATUS_INTERVAL);
         loop {
             let message = tokio::select! {
-                _ = ticks.tick() => encode_event("status", &backend.status()),
+                _ = ticks.tick() => {
+                    if !identity.is_valid(&panel.auth) {
+                        return;
+                    }
+                    encode_event("status", &panel.backend.status())
+                }
                 entry = queries.recv() => match entry {
                     Ok(entry) => encode_event("query", &*entry),
                     // A slow browser misses some entries instead of filling memory.

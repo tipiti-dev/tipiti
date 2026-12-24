@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     fs, io,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
     path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -136,6 +136,15 @@ fn verify_password(password: &str, stored: &PasswordHash) -> bool {
             .is_ok()
 }
 
+/// One device can use any address of its IPv6 network, so attempts count for
+/// the whole /64.
+fn household(client: IpAddr) -> IpAddr {
+    match client {
+        IpAddr::V4(_) => client,
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into(),
+    }
+}
+
 impl Auth {
     /// Loads credentials from `path`. Without a password, a setup token is created.
     pub fn open(path: PathBuf) -> io::Result<Self> {
@@ -170,7 +179,7 @@ impl Auth {
     }
 
     fn check_lock(state: &State, client: IpAddr) -> Result<(), AuthError> {
-        match state.attempts.get(&client) {
+        match state.attempts.get(&household(client)) {
             Some(a) if a.failures >= FREE_ATTEMPTS && a.retry_at > Instant::now() => {
                 Err(AuthError::Locked(a.retry_at.duration_since(Instant::now()).as_secs() + 1))
             }
@@ -179,11 +188,15 @@ impl Auth {
     }
 
     fn note_failure(state: &mut State, client: IpAddr) {
+        let client = household(client);
         if state.attempts.len() >= MAX_TRACKED && !state.attempts.contains_key(&client) {
             let now = Instant::now();
             state.attempts.retain(|_, a| a.retry_at > now);
-            if state.attempts.len() >= MAX_TRACKED {
-                state.attempts.clear();
+            // Forgetting everyone would free those who are locked out now.
+            if state.attempts.len() >= MAX_TRACKED
+                && let Some(first) = state.attempts.iter().min_by_key(|(_, a)| a.retry_at).map(|(ip, _)| *ip)
+            {
+                state.attempts.remove(&first);
             }
         }
         let attempts =
@@ -206,7 +219,7 @@ impl Auth {
             return Err(AuthError::Wrong);
         }
         let mut state = self.state();
-        state.attempts.remove(&client);
+        state.attempts.remove(&household(client));
         Ok(Self::start_session(&mut state, lifetime))
     }
 
@@ -369,6 +382,27 @@ mod tests {
         }
         assert!(matches!(test.auth.login(ip(1), "correct horse", WEEK), Err(AuthError::Locked(1..))));
         assert!(test.auth.login(ip(2), "correct horse", WEEK).is_ok(), "other addresses are unaffected");
+
+        let v6 = |text: &str| text.parse::<IpAddr>().unwrap();
+        for n in 0..FREE_ATTEMPTS {
+            let _ = test.auth.login(v6(&format!("2001:db8::{n}")), "wrong", WEEK);
+        }
+        let neighbor = test.auth.login(v6("2001:db8::ffff"), "correct horse", WEEK);
+        assert!(matches!(neighbor, Err(AuthError::Locked(1..))), "the same IPv6 network");
+        assert!(test.auth.login(v6("2001:db8:0:1::1"), "correct horse", WEEK).is_ok());
+    }
+
+    #[test]
+    fn a_full_table_keeps_the_longest_lockouts() {
+        let mut state = State::default();
+        for _ in 0..FREE_ATTEMPTS + 5 {
+            Auth::note_failure(&mut state, ip(1));
+        }
+        for n in 0..MAX_TRACKED as u32 + 100 {
+            Auth::note_failure(&mut state, IpAddr::from((0x0a00_0000 + n).to_be_bytes()));
+        }
+        assert_eq!(state.attempts.len(), MAX_TRACKED);
+        assert!(Auth::check_lock(&state, ip(1)).is_err());
     }
 
     #[test]
