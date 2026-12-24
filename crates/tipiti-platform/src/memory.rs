@@ -10,6 +10,16 @@ pub fn available() -> u64 {
     imp::available().unwrap_or(0)
 }
 
+/// Keeps glibc from giving each thread its own heap, which holds on to freed
+/// memory. Call it before starting threads. Other systems need nothing.
+pub fn share_heaps() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt has no preconditions.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
 /// Returns freed memory to the system after a large temporary allocation.
 pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

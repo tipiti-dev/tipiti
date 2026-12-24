@@ -53,8 +53,6 @@ pub struct Shared {
     pub totals: Totals,
     pub connections: AtomicU32,
     pub per_client: Mutex<HashMap<IpAddr, u32>>,
-    pub rules: AtomicU64,
-    pub scriptlets: AtomicU32,
     pub failures: ArcSwap<Vec<String>>,
 }
 
@@ -171,14 +169,15 @@ impl Shared {
     pub fn report(&self) -> Report {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let authority = self.authority.load();
+        let engine = self.engine.load();
         Report {
             pid: std::process::id(),
             connections: self.connections.load(Ordering::Relaxed),
             inspected: get(&self.totals.inspected),
             passed: get(&self.totals.passed),
             blocked: get(&self.totals.blocked),
-            rules: get(&self.rules),
-            scriptlets: self.scriptlets.load(Ordering::Relaxed),
+            rules: engine.as_ref().map_or(0, |e| e.rules),
+            scriptlets: engine.as_ref().map_or(0, |e| e.scriptlets as u32),
             ca: Some(CaStatus {
                 fingerprint: authority.fingerprint(),
                 expires: authority.root_expires().max(0) as u64,

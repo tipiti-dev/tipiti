@@ -65,6 +65,7 @@ pub fn bootstrap_line(bootstrap: &Bootstrap) -> String {
 pub fn run_process() -> Result<(), String> {
     tipiti_platform::privileges::name_process(c"tipitid-proxy");
     tipiti_platform::activity::raise_descriptor_limit();
+    tipiti_platform::memory::share_heaps();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the instructions: {e}"))?;
     let bootstrap: Bootstrap =

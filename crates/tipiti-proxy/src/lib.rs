@@ -14,14 +14,7 @@ use aws_lc_rs::hmac;
 use ipc::{Bootstrap, Settings, ToCore, ToProxy};
 use link::Link;
 use state::Shared;
-use std::{
-    future::Future,
-    io,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tipiti_ca::Authority;
 use tipiti_filter::url::{Scriptlet, UrlEngine};
 use tipiti_platform::{
@@ -162,8 +155,6 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         totals: state::Totals::default(),
         connections: Default::default(),
         per_client: Default::default(),
-        rules: Default::default(),
-        scriptlets: Default::default(),
         failures: Default::default(),
     });
     let mut services = Services::default();
@@ -237,22 +228,14 @@ impl PendingRules {
         let shared = shared.clone();
         // Takes seconds with large lists; the previous engine works meanwhile.
         tokio::task::spawn_blocking(move || {
-            let rules = lists.iter().map(|l| l.lines().filter(|l| is_rule(l)).count() as u64).sum();
             let scriptlets = tipiti_rewrite::scriptlets::BUILT_IN.iter().map(|s| Scriptlet {
                 name: s.name,
                 aliases: s.aliases,
                 source: s.source,
             });
-            let (engine, count) = UrlEngine::new(lists, scriptlets, resources.as_deref());
+            let engine = UrlEngine::new(lists, scriptlets, resources.as_deref());
             shared.engine.store(Some(Arc::new(engine)));
-            shared.rules.store(rules, Ordering::Relaxed);
-            shared.scriptlets.store(count as u32, Ordering::Relaxed);
             tipiti_platform::memory::trim();
         });
     }
-}
-
-fn is_rule(line: &str) -> bool {
-    let line = line.trim();
-    !line.is_empty() && !line.starts_with(['!', '[']) && (!line.starts_with('#') || line.starts_with("##"))
 }

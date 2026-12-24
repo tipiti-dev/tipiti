@@ -182,6 +182,7 @@ fn workers(config: &Path) -> usize {
 
 fn run(arguments: Arguments) -> Result<(), String> {
     tipiti_platform::activity::raise_descriptor_limit();
+    tipiti_platform::memory::share_heaps();
     tipiti_platform::privileges::name_process(c"tipitid");
     #[cfg(all(feature = "proxy", target_os = "linux"))]
     if !arguments.supervised && supervisor::should_supervise() {

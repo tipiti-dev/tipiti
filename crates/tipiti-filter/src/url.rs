@@ -43,22 +43,53 @@ pub struct Scriptlet {
 
 pub struct UrlEngine {
     engine: Engine,
+    /// Rules in use.
+    pub rules: u64,
+    /// Scriptlets and redirect bodies available to rules.
+    pub scriptlets: usize,
+}
+
+/// `||example.com^`, `example.com` or `0.0.0.0 example.com`, without options.
+fn is_domain_rule(line: &str) -> bool {
+    let line = line.trim();
+    let is_name =
+        |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b));
+    if let Some((address, _)) = line.split_once(char::is_whitespace) {
+        return address.parse::<std::net::IpAddr>().is_ok();
+    }
+    let domain = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'));
+    is_name(domain.unwrap_or(line))
+}
+
+fn is_rule(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.starts_with(['!', '[']) && (!line.starts_with('#') || line.starts_with("##"))
 }
 
 impl UrlEngine {
     /// `lists` are list texts. `extra` is a JSON array of more scriptlets and
     /// redirect bodies in the format of the `adblock` crate; its entries
-    /// replace built-in ones with the same name. Also returns how many
-    /// resources are available.
+    /// replace built-in ones with the same name.
+    ///
+    /// Rules that only name a domain are left out. The core applies them to
+    /// whole connections, and they are most of the memory of a DNS list.
     pub fn new(
         lists: impl IntoIterator<Item = String>,
         scriptlets: impl IntoIterator<Item = Scriptlet>,
         extra: Option<&str>,
-    ) -> (Self, usize) {
+    ) -> Self {
         // Debug information is what lets the panel name the rule.
         let mut set = FilterSet::new(true);
+        let mut rules = 0;
         for list in lists {
-            set.add_filter_list(list, ParseOptions::default());
+            let mut kept = String::with_capacity(list.len() / 4);
+            for line in list.lines().filter(|line| !is_domain_rule(line)) {
+                kept.push_str(line);
+                kept.push('\n');
+                rules += u64::from(is_rule(line));
+            }
+            drop(list);
+            set.add_filter_list(kept, ParseOptions::default());
         }
         let mut engine = Engine::new_with_filter_set(set);
         let mut resources: Vec<Resource> =
@@ -76,9 +107,9 @@ impl UrlEngine {
                 permission: PermissionMask::default(),
             });
         }
-        let count = resources.len();
+        let scriptlets = resources.len();
         engine.use_resources(resources);
-        (Self { engine }, count)
+        Self { engine, rules, scriptlets }
     }
 
     /// `kind` is a request type such as `script` or `document`.
@@ -124,22 +155,40 @@ impl UrlEngine {
 mod tests {
     use super::*;
 
-    const LIST: &str = "||ads.example^\n/banner/*$image\n@@||ads.example/allowed^\nshop.example##.promo\n##.generic-ad\n\
+    const LIST: &str = "||ads.example^$script\n/banner/*$image\n@@||ads.example/allowed^\nshop.example##.promo\n##.generic-ad\n\
                         shop.example##+js(mark, x)\n@@||quiet.example^$generichide\n*$removeparam=utm_source";
     const MARK: Scriptlet =
         Scriptlet { name: "mark.js", aliases: &["m.js"], source: "function mark(a) { window.mark = a; }" };
 
     fn engine() -> UrlEngine {
-        let (engine, resources) = UrlEngine::new([LIST.to_owned()], [MARK], Some("not json"));
-        assert_eq!(resources, 1);
+        let engine = UrlEngine::new([LIST.to_owned()], [MARK], Some("not json"));
+        assert_eq!(engine.scriptlets, 1);
         engine
+    }
+
+    #[test]
+    fn rules_for_whole_domains_are_left_to_the_core() {
+        let list = "! comment\n||ads.example^\nbare.example\n0.0.0.0 hosts.example\n::1 localhost\n\
+                    ||ads.example^$third-party\n@@||good.example^\n/banner.js\nsite.example##.ad\n";
+        let engine = UrlEngine::new([list.to_owned()], [], None);
+        assert_eq!(engine.rules, 4);
+        let is_blocked =
+            |url| engine.check(url, "https://site.example/", "script", "get").blocked_by.is_some();
+        assert!(is_blocked("https://ads.example/x.js"), "the rule with an option");
+        assert!(is_blocked("https://cdn.example/banner.js"));
+        assert!(!is_blocked("https://good.example/banner.js"));
+        // As a URL pattern, a bare name would match in the middle of any URL.
+        assert!(!is_blocked("https://cdn.example/?from=bare.example"));
     }
 
     #[test]
     fn network_rules() {
         let engine = engine();
         let check = |url, kind| engine.check(url, "https://shop.example/", kind, "GET");
-        assert_eq!(check("https://ads.example/a.js", "script").blocked_by.as_deref(), Some("||ads.example^"));
+        assert_eq!(
+            check("https://ads.example/a.js", "script").blocked_by.as_deref(),
+            Some("||ads.example^$script")
+        );
         assert_eq!(check("https://ads.example/allowed", "script"), Check::default());
         assert!(check("https://cdn.example/banner/1.png", "image").blocked_by.is_some());
         assert_eq!(check("https://cdn.example/banner/1.js", "script"), Check::default());
