@@ -121,7 +121,7 @@ nav li a[aria-current] {
   color: var(--text);
   font-weight: 600;
 }
-nav .logout {
+nav button.logout {
   margin-top: auto;
   text-align: left;
   padding-left: 0.75rem;
@@ -746,12 +746,12 @@ i.blocked {
   }
   nav ul {
     display: flex;
-    overflow-x: auto;
+    flex-wrap: wrap;
   }
   nav .version {
     display: none;
   }
-  nav .logout {
+  nav button.logout {
     position: absolute;
     top: 1rem;
     right: 1rem;

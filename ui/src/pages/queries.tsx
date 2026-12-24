@@ -47,6 +47,13 @@ const setRule = (domain: string, allow: boolean) =>
     filter: { ...config.filter, rules: withRule(config.filter.rules, domain, allow) },
   }));
 
+/** Leaves a site alone: no URL rules, hidden elements or scriptlets. */
+const stopInspecting = (host: string) =>
+  store.apply((config) => ({
+    ...config,
+    proxy: { ...config.proxy, exclude: [...new Set([...config.proxy.exclude, host])] },
+  }));
+
 export function Queries() {
   const [{ search, client }, setText] = useState(fromHash);
   const [outcome, setOutcome] = useState('');
@@ -246,7 +253,10 @@ function Row({ entry, open, toggle }: { entry: QueryEntry; open: boolean; toggle
             </dl>
             <Action run={() => setRule(entry.domain, blocked)}>
               {blocked ? 'Always allow' : 'Always block'} {entry.domain}
-            </Action>
+            </Action>{' '}
+            {(entry.outcome === 'inspected' || entry.url) && (
+              <Action run={() => stopInspecting(entry.domain)}>Never inspect {entry.domain}</Action>
+            )}
           </td>
         </tr>
       )}

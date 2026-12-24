@@ -57,6 +57,7 @@ export function Devices({ capabilities }: PageProps) {
                     <strong>{device.name || device.id}</strong>{' '}
                     <span class="help">
                       Policy {device.policy}
+                      {device.level && `, ${LEVELS.find(([level]) => level === device.level)?.[1]}`}
                       {seen[0] && `, last seen ${ago(seen[0].last_seen)} at ${seen[0].address}`}
                     </span>
                   </summary>
