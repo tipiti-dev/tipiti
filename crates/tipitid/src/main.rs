@@ -229,6 +229,14 @@ async fn launcher(arguments: &Arguments) -> Result<Launcher, String> {
     Ok(Launcher::direct(arguments.paths.proxy(false)))
 }
 
+/// An address that a person can open. Nobody can open a wildcard address.
+fn reachable(address: &str) -> String {
+    match address.parse::<std::net::SocketAddr>() {
+        Ok(address) if address.ip().is_unspecified() => format!("<this server>:{}", address.port()),
+        _ => address.to_owned(),
+    }
+}
+
 fn announce(app: &App) {
     use tipiti_api::Backend;
     let status = app.status();
@@ -242,7 +250,7 @@ fn announce(app: &App) {
     }
     if let Some(token) = app.auth.setup_token() {
         let panel = status.listeners.iter().find(|l| l.service == "Panel" && l.error.is_none());
-        let address = panel.map_or("<server>:8053", |l| l.address.as_str());
+        let address = reachable(panel.map_or("0.0.0.0:8053", |l| l.address.as_str()));
         eprintln!("tipitid: finish the setup at https://{address}/#setup={token}");
         eprintln!("tipitid: setup token: {token}");
     }
@@ -281,6 +289,17 @@ mod tests {
 
     fn parse(arguments: &[&str]) -> Result<Option<Arguments>, String> {
         parse_arguments(arguments.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn setup_address_can_be_opened() {
+        for (address, expected) in [
+            ("0.0.0.0:8053", "<this server>:8053"),
+            ("[::]:9000", "<this server>:9000"),
+            ("192.168.1.2:8053", "192.168.1.2:8053"),
+        ] {
+            assert_eq!(reachable(address), expected);
+        }
     }
 
     #[test]
