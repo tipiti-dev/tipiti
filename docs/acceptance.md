@@ -44,8 +44,8 @@ both):
 - [x] NXDOMAIN never triggers fallback and `fallback = "none"` never leaks: `negative_answers_never_trigger_fallback`,
   `fallback_follows_pool_route_and_never_leaks`.
 - [x] Queries from other networks are refused: `clients_outside_allowed_networks_are_refused`.
-- [ ] 24-hour soak. *Open.* A run of 30 minutes with 16 million queries for ever new names stayed at 27.9 MiB and 24
-  descriptors from the first minute to the last (`bench/soak.sh`).
+- [ ] 24-hour soak. *Open: not completed yet.* A run of 30 minutes with 16 million queries for ever new names stayed at
+  27.9 MiB and 24 descriptors from the first minute to the last (`bench/soak.sh`).
 
 ## Phase 2: filtering, API and panel
 
@@ -56,16 +56,19 @@ both):
   queue and slot counter.
 - [x] The panel works without internet access: its content policy forbids every external request, and a test compares the
   settings with the controls.
-- [ ] OpenWrt minimal installs, upgrades and uninstalls on reference hardware. *Open.* In an OpenWrt x86-64 container, the
-  service starts, reloads, restarts after a crash and stops cleanly, with 6.5 MB of memory and no list. The package itself
-  has not been built with the OpenWrt SDK.
+- [ ] OpenWrt minimal installs, upgrades and uninstalls on reference hardware. *Open: needs the router.* Without it: the
+  OpenWrt 25.12.7 SDK builds the package for `aarch64_cortex-a53` (2.4 MB). In an emulated ARM64 OpenWrt 25.12 it installs,
+  serves, upgrades with settings and data kept, and uninstalls. `packaging/openwrt/test-service.sh` checks boot, upgrade,
+  new settings, crash and stop in an OpenWrt container in CI. These trials found that the service did not start at boot and
+  that an upgrade left the old program running; both are fixed.
 - [x] All three budget scenarios pass in CI.
 
 ## Phase 3: explicit proxy and CA
 
 - [x] Killing the proxy does not affect DNS: `runs_beside_dns_and_only_when_enabled`.
-- [ ] Enrollment on Windows, macOS, Linux, Android and iOS. *Open: needs the devices.* The page, all file formats and the
-  trust test are covered by `enrollment_page_and_trust_test`.
+- [ ] Enrollment on Windows, macOS, Linux, Android and iOS. Done on Linux: in Debian and Fedora, following the page's steps
+  makes `curl` accept inspected sites, and following the removal steps undoes it. *The other systems are open: they need the
+  devices.* The page, all file formats and the trust test are covered by `enrollment_page_and_trust_test`.
 - [x] Invalid, expired and self-signed origin certificates fail for the client:
   `invalid_origin_certificates_still_fail_for_the_client`.
 - [x] The core cannot read the CA key: `tests/gateway.sh`, on Linux when started as root with both users. Not on Windows or
@@ -78,8 +81,10 @@ both):
   `repeated_failures_stop_inspection_and_survive_a_restart`. *Not tried with a real pinned app.*
 - [x] Downloads and streaming do not grow memory: `slow_clients_do_not_make_the_proxy_buffer`,
   `a_page_above_the_memory_limit_passes_unchanged`.
-- [ ] No regression against the recorded site suite. *Open:* `bench/sites.sh` is run by hand, and a recorded baseline of
-  rendered pages does not exist yet.
+- [x] No regression against the recorded site suite. `bench/render-sites.mjs` renders 50 sites in Chromium, directly and with
+  every connection inspected, and compares status, title, text and images. 41 work, none is broken, and 9 refuse the
+  headless browser with and without Tipiti. The result is recorded in `bench/sites-rendered.json`, and a second run matched
+  it. Run by hand, because it contacts the sites.
 - [x] Filtering can be turned off for one site: **Never inspect** in the query log and on the proxy page.
 
 ## Phase 5: transparent mode
@@ -91,7 +96,12 @@ both):
 - [x] Stopping removes every rule. After a crash, rules are inactive and disappear at the next start or reboot.
 - [x] Devices without the CA work at level 0 or 1.
 
+## Tests required for every phase
+
+- [x] Parsers for DNS, lists, ClientHello and HTML are fuzzed (`fuzz/`, weekly in CI). First runs of 20 minutes each: 45
+  million inputs for ClientHello, 7 for lists, 4 for compiled lists and 4 for pages without a finding. DNS messages had three
+  defects that produced broken replies; they are fixed with regression tests, and 5.6 million inputs since then found no more.
+
 ## Not done
 
-- Parsers for DNS messages, ClientHello and HTML are tested with random mutations, not with a coverage-guided fuzzer.
 - Clients (phase 6) are not part of this repository yet.
