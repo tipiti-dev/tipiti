@@ -26,7 +26,8 @@ use tipiti_filter::url::{Scriptlet, UrlEngine};
 use tipiti_platform::listen::{self, Listeners};
 use tokio::{net::TcpStream, task::JoinHandle};
 
-pub const REPORT_INTERVAL: Duration = Duration::from_secs(2);
+/// Short, because redirected traffic depends on noticing silence quickly.
+pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Listeners of the proxy process.
 #[derive(Default)]

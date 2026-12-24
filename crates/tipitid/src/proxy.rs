@@ -37,7 +37,7 @@ pub const IS_BUILT: bool = true;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 /// A proxy that is silent for this long gets no more redirected traffic ...
-const STALE: Duration = Duration::from_secs(4);
+const STALE: Duration = Duration::from_secs(3);
 /// ... and after this long it is replaced.
 const HUNG: Duration = Duration::from_secs(10);
 /// How often redirection is renewed. With `STALE` and the expiry of the rules,

@@ -93,7 +93,7 @@ pub enum ToCore {
         rule: String,
         url: Option<String>,
     },
-    /// Sent every two seconds; silence means that the proxy hangs.
+    /// Sent every second; silence means that the proxy hangs.
     Status(Box<Report>),
 }
 
