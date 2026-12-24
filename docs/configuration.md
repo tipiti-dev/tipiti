@@ -208,9 +208,9 @@ Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so th
 | `limits.dns_cache` | Names that were not used lately leave |
 | `limits.lists` | The previous lists stay, with a warning |
 | `limits.log_memory`, `limits.log_disk` | The oldest entries leave |
-| `limits.tcp_connections` | New TCP connections close at once; UDP is not affected |
-| `limits.inflight` | New queries get SERVFAIL, or an expired answer |
-| `proxy.max_connections` | `over_limit`: connect without filtering, or refuse |
+| `limits.tcp_connections` | New TCP connections close at once; UDP is not affected. One client gets a quarter |
+| `limits.inflight` | New queries get SERVFAIL |
+| `proxy.max_connections` | `over_limit`: connect without filtering, or refuse. One client gets half |
 | `proxy.body_buffer` | The rest of that page passes unchanged |
 
 `tipitid --profile minimal|standard|full` chooses initial limits on the first start.

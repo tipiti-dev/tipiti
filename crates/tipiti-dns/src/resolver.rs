@@ -225,6 +225,23 @@ pub struct Pending {
     alias: bool,
     settings: Arc<Settings>,
     filter: Arc<Filter>,
+    _waiting: Waiting,
+}
+
+/// Counts a waiting query until it is answered or given up.
+struct Waiting(Arc<Resolver>);
+
+impl Waiting {
+    fn new(resolver: &Arc<Resolver>) -> Self {
+        resolver.waiting.fetch_add(1, Ordering::Relaxed);
+        Self(resolver.clone())
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 pub enum Step {
@@ -254,6 +271,8 @@ pub struct Resolver {
     cache: Cache,
     flights: Mutex<HashMap<Key, Flight>>,
     inflight: AtomicU32,
+    /// Client queries waiting for a flight; several can wait for one.
+    waiting: AtomicU32,
     limiter: Limiter,
     /// Unix seconds until which blocking is paused; 0 when it is not.
     paused_until: AtomicU64,
@@ -290,6 +309,7 @@ impl Resolver {
             cache: Cache::new(config.limits.dns_cache.as_usize(), random()),
             flights: Mutex::default(),
             inflight: AtomicU32::new(0),
+            waiting: AtomicU32::new(0),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
             started: Instant::now(),
@@ -330,6 +350,11 @@ impl Resolver {
         self.on_link.store(Arc::new(on_link));
     }
 
+    /// Whether a client gets answers at all.
+    pub fn allows(&self, client: IpAddr) -> bool {
+        self.settings.load().allows(client, &self.on_link.load())
+    }
+
     /// Pauses blocking for some seconds; 0 resumes it.
     pub fn pause(&self, seconds: u64) {
         let until = if seconds == 0 { 0 } else { unix_seconds().saturating_add(seconds) };
@@ -352,7 +377,7 @@ impl Resolver {
     }
 
     pub fn inflight(&self) -> u32 {
-        self.inflight.load(Ordering::Relaxed)
+        self.inflight.load(Ordering::Relaxed).max(self.waiting.load(Ordering::Relaxed))
     }
 
     pub fn upstream_status(&self) -> Vec<tipiti_protocol::api::UpstreamStatus> {
@@ -501,7 +526,9 @@ impl Resolver {
             }
             stale = Some(cached);
         }
-        let Some(flight) = self.fly(settings, key, &resolved, asked.client) else {
+        let is_full = self.waiting.load(Ordering::Relaxed) >= settings.inflight_limit;
+        let flight = if is_full { None } else { self.fly(settings, key, &resolved, asked.client) };
+        let Some(flight) = flight else {
             let local = settings.destination(&resolved).is_none();
             let (outcome, code) =
                 if local { (Outcome::Local, rcode::NXDOMAIN) } else { (Outcome::Refused, rcode::SERVFAIL) };
@@ -522,6 +549,7 @@ impl Resolver {
             alias,
             settings: settings.clone(),
             filter: filter.clone(),
+            _waiting: Waiting::new(self),
         }))
     }
 
@@ -1103,7 +1131,17 @@ mod tests {
         let step = bench.resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut out);
         assert!(matches!(step, Step::Reply));
         assert_eq!(bench.last_outcome(), Outcome::Refused);
+        drop(waiting);
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert_eq!(bench.resolver.inflight(), 0);
+
+        // Many clients that wait for one name count one by one.
+        let query = Query::new("slow.example".parse().unwrap(), qtype::A).encode(1, false);
+        let mut ask = || bench.resolver.begin(&query, CLIENT.parse().unwrap(), true, &mut out);
+        let waiting: Vec<_> = (0..64).map(|_| ask()).collect();
+        assert!(waiting.iter().all(|step| matches!(step, Step::Wait(_))));
+        assert!(matches!(ask(), Step::Reply));
+        drop(waiting);
+        assert!(matches!(ask(), Step::Wait(_)));
     }
 }

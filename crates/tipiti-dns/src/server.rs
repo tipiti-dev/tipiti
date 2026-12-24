@@ -5,10 +5,11 @@ use crate::{
     wire::HEADER,
 };
 use std::{
+    collections::HashMap,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -17,6 +18,7 @@ use tipiti_platform::{
     listen,
     udp::{Batch, ServerSocket},
 };
+use tipiti_protocol::net::canonical;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -29,12 +31,15 @@ use tokio::{
 const TCP_IDLE: Duration = Duration::from_secs(10);
 /// Answers one TCP client may have outstanding.
 const TCP_PIPELINE: usize = 32;
+/// Connections every client may have, whatever the limit for all is.
+const MIN_PER_CLIENT: u32 = 8;
 
 /// Connections in use, shared by all TCP listeners.
 #[derive(Default)]
 pub struct TcpSlots {
     used: AtomicU32,
     limit: AtomicU32,
+    clients: Mutex<HashMap<IpAddr, u32>>,
 }
 
 impl TcpSlots {
@@ -46,19 +51,36 @@ impl TcpSlots {
         self.used.load(Ordering::Relaxed)
     }
 
-    fn take(self: &Arc<Self>) -> Option<TcpSlot> {
-        let slot = TcpSlot(self.clone());
+    fn take(self: &Arc<Self>, client: IpAddr) -> Option<TcpSlot> {
+        let of_client = {
+            let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = clients.entry(client).or_default();
+            *count += 1;
+            *count
+        };
+        let slot = TcpSlot(self.clone(), client);
         let before = self.used.fetch_add(1, Ordering::Relaxed);
-        (before < self.limit.load(Ordering::Relaxed)).then_some(slot)
+        let limit = self.limit.load(Ordering::Relaxed);
+        // One client must not keep the others out. A forwarder on this
+        // machine asks for everyone.
+        let share = if client.is_loopback() { limit } else { (limit / 4).max(MIN_PER_CLIENT) };
+        (before < limit && of_client <= share).then_some(slot)
     }
 }
 
-/// One used connection; dropping it frees the slot.
-struct TcpSlot(Arc<TcpSlots>);
+/// One used connection of a client; dropping it frees the slot.
+struct TcpSlot(Arc<TcpSlots>, IpAddr);
 
 impl Drop for TcpSlot {
     fn drop(&mut self) {
         self.0.used.fetch_sub(1, Ordering::Relaxed);
+        let mut clients = self.0.clients.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = clients.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                clients.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -100,8 +122,13 @@ pub fn serve_tcp(
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
-                    // Above the limit the connection closes at once.
-                    let Some(slot) = slots.take() else { continue };
+                    // Strangers would only hold a slot. Above the limit the
+                    // connection closes at once, too.
+                    let client = canonical(peer.ip());
+                    if !resolver.allows(client) {
+                        continue;
+                    }
+                    let Some(slot) = slots.take(client) else { continue };
                     let resolver = resolver.clone();
                     tokio::spawn(async move {
                         let _ = serve_stream(resolver, stream, peer).await;
@@ -164,4 +191,26 @@ async fn serve_stream(resolver: Arc<Resolver>, stream: TcpStream, peer: SocketAd
     };
     let (read, write) = tokio::join!(read, write);
     read.and(write)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_client_cannot_take_all_slots() {
+        let slots = Arc::new(TcpSlots::default());
+        slots.set_limit(64);
+        let (greedy, other) = (IpAddr::from([192, 168, 1, 2]), IpAddr::from([192, 168, 1, 3]));
+        let mut held: Vec<_> = (0..16).map(|_| slots.take(greedy).unwrap()).collect();
+        assert!(slots.take(greedy).is_none(), "a quarter of the limit");
+        assert!(slots.take(other).is_some());
+        held.pop();
+        assert!(slots.take(greedy).is_some(), "a freed slot can be used again");
+        drop(held);
+        let local: Vec<_> = (0..64).map(|_| slots.take(IpAddr::from([127, 0, 0, 1])).unwrap()).collect();
+        assert!(slots.take(other).is_none(), "the limit for all");
+        drop(local);
+        assert_eq!((slots.used(), slots.clients.lock().unwrap().len()), (0, 0));
+    }
 }
