@@ -36,6 +36,11 @@ pub fn is_root() -> bool {
 #[cfg(unix)]
 pub fn give_directory(path: &Path, user: User) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, lchown};
+    // Only the directory itself is private. With a private parent of root, such
+    // as a new /var/lib, the user could not reach it.
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() {
@@ -182,6 +187,22 @@ pub fn send_signal(pid: i32, signal: Signal) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_parents_of_a_directory_stay_open_to_its_user() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("tipiti-parents-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let own = std::fs::metadata(&root).unwrap();
+        // As /var/lib/tipiti on OpenWrt, where /var is empty after each start.
+        let path = root.join("lib/tipiti");
+        give_directory(&path, User { uid: own.uid(), gid: own.gid() }).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode(&path), 0o700);
+        assert_eq!(mode(&root.join("lib")) & 0o111, 0o111, "other users can pass through the parent");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn finds_accounts() {
