@@ -4,7 +4,10 @@
 #
 #   crates/tipitid/tests/gateway.sh target/debug/tipitid
 #
-#   client (10.9.0.2, fd09::2) -- router with tipitid -- origin (10.8.0.2, fd08::2)
+#   client (10.9.0.2, fd09::2) -- router with tipitid -- origin (198.51.100.2, 2001:db8::2)
+#
+# The origin also has local addresses (10.8.0.2, fd08::2), like another network
+# behind the same router.
 set -eu
 
 work=$(mktemp -d)
@@ -44,7 +47,7 @@ wait_until() { # <seconds> <command...>
 }
 redirects() { api /proxy | grep -q '"transparent":true'; }
 replaced() { new=$(proxy_pid); [ "$new" != "$1" ] && [ "$new" != 0 ] && redirects; }
-is_direct() { [ "$(fetch 10.8.0.2 1 blocked.example)" = "origin 200" ]; }
+is_direct() { [ "$(fetch 198.51.100.2 1 blocked.example)" = "origin 200" ]; }
 start() {
     ip netns exec router "$tipitid" --config "$work/tipiti/tipiti.toml" --data "$work/data" 2>>"$work/log" &
     supervisor=$!
@@ -74,11 +77,15 @@ link() { # <namespace> <subnet>
 }
 link client 9
 link origin 8
+on router ip addr add 198.51.100.1/24 dev lan-origin
+on origin ip addr add 198.51.100.2/24 dev eth0
+on router ip -6 addr add 2001:db8::1/64 dev lan-origin nodad
+on origin ip -6 addr add 2001:db8::2/64 dev eth0 nodad
 on router sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
 
 mkdir "$work/site" "$work/tipiti"
 printf origin > "$work/site/index.html"
-on origin python3 -m http.server 80 --bind :: --directory "$work/site" >/dev/null 2>&1 &
+for port in 80 2222; do on origin python3 -m http.server $port --bind :: --directory "$work/site" >/dev/null 2>&1 & done
 cat > "$work/tipiti/tipiti.toml" <<TOML
 [dns]
 bind = ["127.0.0.1"]
@@ -107,13 +114,18 @@ wait_until 10 is_direct || { echo "FAILED: the simulated network does not work";
 start
 
 echo "# filtering"
-check "IPv4: allowed host" "origin 200" "$(fetch 10.8.0.2 3 good.example)"
-check "IPv6: allowed host" "origin 200" "$(fetch '[fd08::2]' 3 good.example)"
-check "IPv4: blocked host" 403 "$(fetch 10.8.0.2 3 blocked.example | tail -c 3)"
-check "IPv6: blocked host" 403 "$(fetch '[fd08::2]' 3 blocked.example | tail -c 3)"
+check "IPv4: allowed host" "origin 200" "$(fetch 198.51.100.2 3 good.example)"
+check "IPv6: allowed host" "origin 200" "$(fetch '[2001:db8::2]' 3 good.example)"
+check "IPv4: blocked host" 403 "$(fetch 198.51.100.2 3 blocked.example | tail -c 3)"
+check "IPv6: blocked host" 403 "$(fetch '[2001:db8::2]' 3 blocked.example | tail -c 3)"
 on client ip addr add 10.9.0.3/24 dev eth0
+check "IPv4: other local networks are left alone" "origin 200" "$(fetch 10.8.0.2 3 blocked.example)"
+check "IPv6: other local networks are left alone" "origin 200" "$(fetch '[fd08::2]' 3 blocked.example)"
+check "IPv4: other ports work" origin "$(on client curl -s -m 3 http://198.51.100.2:2222/)"
+check "IPv6: other ports work" origin "$(on client curl -s -m 3 'http://[2001:db8::2]:2222/')"
+check "ping works" yes "$(on client ping -c 1 -W 2 198.51.100.2 >/dev/null && echo yes)"
 check "a device with level dns is not redirected" "origin 200" \
-    "$(on client curl -s -m 3 --interface 10.9.0.3 -w ' %{http_code}' --resolve blocked.example:80:10.8.0.2 http://blocked.example/)"
+    "$(on client curl -s -m 3 --interface 10.9.0.3 -w ' %{http_code}' --resolve blocked.example:80:198.51.100.2 http://blocked.example/)"
 quic() { # A rejected datagram makes the next send fail at once.
     on client python3 -c 'import socket,sys,time
 s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)
@@ -122,8 +134,8 @@ s.send(b"x"); time.sleep(0.3)
 try: s.send(b"x"); print("sent")
 except ConnectionRefusedError: print("rejected")' "$1"
 }
-check "IPv4: QUIC is rejected" rejected "$(quic 10.8.0.2)"
-check "IPv6: QUIC is rejected" rejected "$(quic fd08::2)"
+check "IPv4: QUIC is rejected" rejected "$(quic 198.51.100.2)"
+check "IPv6: QUIC is rejected" rejected "$(quic 2001:db8::2)"
 
 echo "# privileges"
 core=$(pgrep -f -- --supervised | head -1)
@@ -172,12 +184,12 @@ check "children end with the supervisor" "" "$(ip netns pids router)"
 echo "# leftovers"
 check "expired rules may remain until the next start" yes "$(on router nft list tables | grep -q tipiti && echo yes)"
 start
-check "it works again" 403 "$(fetch 10.8.0.2 3 blocked.example | tail -c 3)"
+check "it works again" 403 "$(fetch 198.51.100.2 3 blocked.example | tail -c 3)"
 kill -TERM "$supervisor"
 wait "$supervisor" || check "a clean exit" 0 $?
 check "no rule is left" "" "$(on router nft list tables)"
 check "no process is left" "" "$(ip netns pids router)"
-check "traffic flows directly" "origin 200" "$(fetch 10.8.0.2 3 blocked.example)"
+check "traffic flows directly" "origin 200" "$(fetch 198.51.100.2 3 blocked.example)"
 
 [ "$failures" -eq 0 ] || { echo "$failures checks failed"; tail -20 "$work/log"; exit 1; }
 echo "all checks passed"

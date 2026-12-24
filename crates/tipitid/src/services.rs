@@ -50,9 +50,11 @@ pub fn plan(config: &Config, addresses: &[InterfaceAddress]) -> Plan {
 
 /// Whether listeners or access rules depend on interface addresses.
 pub fn follows_interfaces(config: &Config) -> bool {
-    let proxy = [&config.proxy.bind, &config.enroll.bind].into_iter().filter(|_| config.proxy.enabled);
-    let binds = config.dns.bind.iter().chain(&config.panel.bind).chain(proxy.flatten());
-    binds.filter_map(|t| t.parse::<BindTarget>().ok()).any(|t| t.is_dynamic())
+    // The proxy must always know the addresses of this machine, which it
+    // refuses to connect to.
+    let binds = config.dns.bind.iter().chain(&config.panel.bind);
+    config.proxy.enabled
+        || binds.filter_map(|t| t.parse::<BindTarget>().ok()).any(|t| t.is_dynamic())
         || config.dns.allow.iter().chain(&config.panel.allow).any(|n| n == "onlink")
 }
 

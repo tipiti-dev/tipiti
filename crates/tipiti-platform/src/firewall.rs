@@ -15,6 +15,10 @@ use tipiti_protocol::net::{Cidr, parse_mac};
 /// How long the redirection survives without [`Firewall::renew`].
 pub const EXPIRY_SECONDS: u32 = 5;
 const TABLE: &str = "inet tipiti";
+/// Local networks are never redirected. The proxy would connect to them from
+/// the router itself, past the rules that separate them.
+const LOCAL_V4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3";
+const LOCAL_V6: &str = "::/127, fc00::/7, fe80::/10, ff00::/8";
 
 /// Which devices are redirected. Rules apply in order; the first match counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +89,8 @@ table {TABLE} {{
     type nat hook prerouting priority dstnat; policy accept;
     iifname != @active return
     fib daddr type local return
+    ip daddr {{ {LOCAL_V4} }} return
+    ip6 daddr {{ {LOCAL_V6} }} return
     tcp dport != {{ 80, 443 }} return
     meta l4proto != tcp return
 {devices}    {others}
@@ -93,6 +99,7 @@ table {TABLE} {{
   chain quic {{
     type filter hook forward priority filter; policy accept;
     iifname != @active return
+    meta l4proto != udp return
     udp dport != 443 return
 "
     );
@@ -101,6 +108,41 @@ table {TABLE} {{
     script += "  }\n}\n";
     script += &renewal(plan);
     Ok(script)
+}
+
+/// Whether only processes of `uid` listen on a TCP port, and at least one
+/// does. The files list listening sockets first.
+fn is_served_by(tables: &[String], port: u16, uid: u32) -> bool {
+    let suffix = format!(":{port:04X}");
+    let owners = tables.iter().flat_map(|table| {
+        table.lines().skip(1).map(|line| line.split_ascii_whitespace().collect::<Vec<_>>()).filter_map(|f| {
+            let is_listening = f.get(3) == Some(&"0A") && f.get(1)?.ends_with(&suffix);
+            is_listening.then(|| f.get(7)?.parse::<u32>().ok())
+        })
+    });
+    let owners: Vec<_> = owners.collect();
+    !owners.is_empty() && owners.iter().all(|owner| *owner == Some(uid))
+}
+
+/// Checks that a redirection would really end at a process of `uid`.
+pub fn check_owner(port: u16, uid: u32) -> Result<(), String> {
+    let read = |path: &str| {
+        let mut listening = String::new();
+        let file = std::fs::File::open(path).map(std::io::BufReader::new);
+        for line in file.into_iter().flat_map(std::io::BufRead::lines).map_while(Result::ok) {
+            // Established connections, possibly thousands, come after these.
+            if !listening.is_empty() && !line.contains(" 0A ") {
+                break;
+            }
+            listening += &line;
+            listening.push('\n');
+        }
+        listening
+    };
+    if is_served_by(&[read("/proc/net/tcp"), read("/proc/net/tcp6")], port, uid) {
+        return Ok(());
+    }
+    Err(format!("port {port} does not belong to the proxy, so nothing is redirected to it"))
 }
 
 fn nft(script: &str) -> io::Result<()> {
@@ -182,6 +224,9 @@ mod tests {
     #[test]
     fn rules_follow_the_plan() {
         let script = script(&plan()).unwrap();
+        // A port rule alone lets packets of other protocols fall through.
+        let quic = script.split("chain quic").nth(1).unwrap();
+        assert!(quic.find("meta l4proto != udp return") < quic.find("udp dport"), "{quic}");
         for expected in [
             "ip saddr 192.168.1.5/32 goto redirected",
             "ether saddr aa:bb:cc:00:11:22 return",
@@ -191,6 +236,22 @@ mod tests {
         ] {
             assert!(script.contains(expected), "expected: {expected} | received:\n{script}");
         }
+    }
+
+    #[test]
+    fn port_owner_is_read_from_the_socket_table() {
+        let head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let row = |port: u16, state: &str, uid: u32| {
+            format!(
+                "   0: 00000000:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 00000000 {uid:5}        0 1 1\n"
+            )
+        };
+        let table = [head, &row(8443, "0A", 954), &row(53, "0A", 953), &row(8443, "01", 1000)].concat();
+        let served = |tables: &[String], port| is_served_by(tables, port, 954);
+        assert!(served(std::slice::from_ref(&table), 8443));
+        assert!(!served(std::slice::from_ref(&table), 53), "another user's port");
+        assert!(!served(std::slice::from_ref(&table), 80), "nobody listens");
+        assert!(!served(&[table, head.to_owned() + &row(8443, "0A", 953)], 8443), "a second listener");
     }
 
     #[test]

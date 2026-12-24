@@ -23,7 +23,7 @@ use tipiti_policy::Action as PolicyAction;
 use tipiti_protocol::{
     api::{Outcome, PassthroughPair, ProxyStatus, Reason},
     config::{Config, Level},
-    net::{InterfaceAddress, canonical},
+    net::{Cidr, InterfaceAddress, canonical, is_private},
 };
 use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, Settings, ToCore, ToProxy};
 use tokio::{
@@ -64,6 +64,7 @@ pub fn bootstrap_line(bootstrap: &Bootstrap) -> String {
 /// The `proxy` command: runs the proxy process itself.
 pub fn run_process() -> Result<(), String> {
     tipiti_platform::privileges::name_process(c"tipitid-proxy");
+    tipiti_platform::activity::raise_descriptor_limit();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the instructions: {e}"))?;
     let bootstrap: Bootstrap =
@@ -232,11 +233,17 @@ pub struct ProxyModule {
     wanted: watch::Sender<Option<Wanted>>,
     state: Mutex<State>,
     pairs: Mutex<Passthrough>,
-    /// Addresses of this machine, which the proxy must not connect to.
-    own_addresses: RwLock<HashSet<IpAddr>>,
+    local: RwLock<Local>,
     pub rules_changed: Notify,
     needs_rules: AtomicBool,
     resources: PathBuf,
+}
+
+/// Addresses and networks of this machine.
+#[derive(Default)]
+struct Local {
+    addresses: HashSet<IpAddr>,
+    networks: Vec<Cidr>,
 }
 
 /// Devices and hosts that are not inspected because they refuse our certificate.
@@ -288,15 +295,25 @@ impl Passthrough {
     }
 }
 
-/// Destinations that belong to this machine or to no one in particular. A
-/// client could otherwise reach services that listen only locally.
-fn is_reachable(ip: IpAddr, own: &HashSet<IpAddr>) -> bool {
-    let ip = canonical(ip);
+impl Local {
+    /// Whether the proxy may connect to `ip` for `client`. Never to this
+    /// machine, which may have services that listen only locally, and to
+    /// private addresses only in the client's own network. Anything else would
+    /// bypass a router that separates networks.
+    fn is_reachable(&self, client: IpAddr, ip: IpAddr) -> bool {
+        let ip = canonical(ip);
+        let is_neighbor = || self.networks.iter().any(|net| net.contains(client) && net.contains(ip));
+        !is_special(ip, &self.addresses) && (!is_private(ip) || client.is_loopback() || is_neighbor())
+    }
+}
+
+/// Destinations that belong to this machine or to no one in particular.
+fn is_special(ip: IpAddr, own: &HashSet<IpAddr>) -> bool {
     let is_special = match ip {
         IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast() || v4.octets()[0] == 0,
         IpAddr::V6(v6) => v6.is_unicast_link_local(),
     };
-    !(is_special || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || own.contains(&ip))
+    is_special || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || own.contains(&ip)
 }
 
 /// The devices to redirect, in the order in which devices are identified.
@@ -370,7 +387,7 @@ impl ProxyModule {
             wanted: watch::Sender::new(None),
             state: Mutex::default(),
             pairs: Mutex::new(Passthrough::open(data.join("passthrough.json"))),
-            own_addresses: RwLock::default(),
+            local: RwLock::default(),
             rules_changed: Notify::new(),
             needs_rules: AtomicBool::new(false),
             resources: data.join("resources.json"),
@@ -383,8 +400,10 @@ impl ProxyModule {
 
     /// Moves the proxy to a configuration; returns at once.
     pub fn configure(&self, config: &Config, addresses: &[InterfaceAddress]) {
-        *self.own_addresses.write().unwrap_or_else(PoisonError::into_inner) =
-            addresses.iter().map(|a| canonical(a.address)).collect();
+        *self.local.write().unwrap_or_else(PoisonError::into_inner) = Local {
+            addresses: addresses.iter().map(|a| canonical(a.address)).collect(),
+            networks: on_link(addresses),
+        };
         // The URL engine needs much memory, so it loads only for devices that use it.
         let inspects = config.device.iter().any(|d| d.level == Some(Level::Inspect));
         self.needs_rules.store(inspects, Ordering::Relaxed);
@@ -659,8 +678,8 @@ impl ProxyModule {
         let mut addresses = Vec::new();
         if resolve && action != Action::Block {
             addresses = self.resolver.addresses(&host).await;
-            let own = self.own_addresses.read().unwrap_or_else(PoisonError::into_inner);
-            addresses.retain(|ip| is_reachable(*ip, &own));
+            let local = self.local.read().unwrap_or_else(PoisonError::into_inner);
+            addresses.retain(|ip| local.is_reachable(canonical(client), *ip));
         }
         let (outcome, reason) = match action {
             Action::Block => (Outcome::Blocked, filter.policy.reason(&filter.rules, verdict, &host)),
@@ -804,7 +823,12 @@ mod tests {
 
     #[test]
     fn local_services_are_out_of_reach() {
-        let own = HashSet::from([IpAddr::from([192, 168, 1, 1])]);
+        let local = Local {
+            addresses: HashSet::from([IpAddr::from([192, 168, 1, 1])]),
+            networks: vec!["192.168.1.0/24".parse().unwrap(), "10.9.0.0/24".parse().unwrap()],
+        };
+        let guest = IpAddr::from([10, 9, 0, 7]);
+        let resident = IpAddr::from([192, 168, 1, 9]);
         for (address, expected) in [
             ("127.0.0.1", false),
             ("::ffff:127.0.0.1", false),
@@ -817,8 +841,12 @@ mod tests {
             ("192.168.1.2", true),
             ("93.184.216.34", true),
         ] {
-            assert_eq!(is_reachable(address.parse().unwrap(), &own), expected, "{address}");
+            assert_eq!(local.is_reachable(resident, address.parse().unwrap()), expected, "{address}");
         }
+        let nas = IpAddr::from([192, 168, 1, 2]);
+        assert!(!local.is_reachable(guest, nas), "another network");
+        assert!(local.is_reachable(IpAddr::from([127, 0, 0, 1]), nas), "this machine itself");
+        assert!(local.is_reachable(guest, IpAddr::from([93, 184, 216, 34])));
     }
 
     #[test]

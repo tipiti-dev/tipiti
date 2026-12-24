@@ -66,7 +66,9 @@ interfaces = ["br-lan"]
 ```
 
 `tipitid` has to start as root. TCP ports 80 and 443 of devices above level `dns` go to the proxy, and QUIC is rejected for
-them. Devices without the certificate work at level `connection`: Tipiti reads only the server name.
+them. Devices without the certificate work at level `connection`: Tipiti reads only the server name. Traffic to private
+networks is never redirected, so your firewall rules between networks keep working. An explicit proxy, too, connects to
+private addresses only in the client's own network.
 
 All rules are in the nftables table `inet tipiti` and depend on an entry that expires after five seconds unless Tipiti
 renews it. If the proxy or the daemon dies or freezes, traffic flows directly again in less than ten seconds. Stopping the
