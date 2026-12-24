@@ -1,0 +1,16 @@
+! comment
+[Adblock Plus 2.0]
+||ads.example^
+@@||good.example^$important
+||*.sub.example^
+|exact.example^
+0.0.0.0 hosts.example second.example # note
+::1 localhost
+address=/dnsmasq.example/0.0.0.0
+server=/route.example/
+local=/local.example/
+*.wild.example
+plain.example
+site.example##.ad
+||typed.example^$third-party,script
+/banner/*

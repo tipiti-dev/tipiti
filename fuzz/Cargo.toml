@@ -1,0 +1,51 @@
+# Fuzz targets for everything that reads untrusted bytes. Needs nightly Rust
+# and cargo-fuzz, so it is a workspace of its own. See fuzz/run.sh.
+[package]
+name = "tipiti-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tipiti-dns = { path = "../crates/tipiti-dns", default-features = false }
+tipiti-filter = { path = "../crates/tipiti-filter" }
+tipiti-proxy = { path = "../crates/tipiti-proxy" }
+tipiti-rewrite = { path = "../crates/tipiti-rewrite" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "client_hello"
+path = "fuzz_targets/client_hello.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lists"
+path = "fuzz_targets/lists.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "domain_set"
+path = "fuzz_targets/domain_set.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "page"
+path = "fuzz_targets/page.rs"
+test = false
+doc = false

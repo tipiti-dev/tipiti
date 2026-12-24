@@ -32,3 +32,6 @@ futures-core.workspace = true
 rcgen.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

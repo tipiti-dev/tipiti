@@ -4,7 +4,10 @@
 mod connection;
 mod enroll;
 mod exchange;
+#[cfg(not(fuzzing))]
 mod hello;
+#[cfg(fuzzing)]
+pub mod hello;
 pub mod ipc;
 mod link;
 mod origin;
