@@ -1,0 +1,16 @@
+# dnsmasq keeps port 53 and DHCP. To send its queries here:
+#
+#   uci set dhcp.@dnsmasq[0].noresolv='1'
+#   uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5353'
+#   uci commit dhcp && /etc/init.d/dnsmasq restart
+#
+# Tipiti then sees only the router as client. For rules per device, give
+# Tipiti port 53 and move dnsmasq: uci set dhcp.@dnsmasq[0].port='54'
+
+[dns]
+bind = ["localhost"]
+port = 5353
+
+[panel]
+bind = ["localhost"]
+

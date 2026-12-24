@@ -1,0 +1,2 @@
+u tipiti - "Tipiti DNS filter" /var/lib/tipiti
+u tipiti-proxy - "Tipiti filtering proxy" /var/lib/tipiti-proxy

@@ -1,0 +1,13 @@
+# Inside a container, "all" means the container's own network. Which
+# networks reach it is decided by the published ports.
+[dns]
+bind = ["all"]
+
+[panel]
+bind = ["all"]
+
+[proxy]
+bind = ["all"]
+
+[enroll]
+bind = ["all"]
