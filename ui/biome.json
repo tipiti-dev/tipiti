@@ -1,0 +1,11 @@
+{
+  "files": { "includes": ["**", "!dist", "!src/api.gen.ts"] },
+  "formatter": { "indentStyle": "space", "lineWidth": 110 },
+  "javascript": { "formatter": { "quoteStyle": "single" } },
+  "overrides": [
+    { "includes": ["test/**"], "linter": { "rules": { "suspicious": { "noTemplateCurlyInString": "off" } } } }
+  ],
+  "linter": {
+    "rules": { "style": { "noDescendingSpecificity": "off" }, "suspicious": { "noArrayIndexKey": "off" } }
+  }
+}

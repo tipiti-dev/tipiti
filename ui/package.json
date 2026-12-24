@@ -1,0 +1,22 @@
+{
+  "name": "tipiti-panel",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "api": "bun scripts/generate-api.ts",
+    "check": "tsc --noEmit && biome check .",
+    "dev": "vite",
+    "build": "vite build",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "preact": "^11.3.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@types/bun": "^1.3.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}
