@@ -17,6 +17,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{convert::Infallible, fmt::Write as _, io, sync::Arc, time::Duration};
+use tipiti_platform::activity::Watched;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -286,11 +287,12 @@ async fn serve_http(shared: Arc<Shared>, stream: impl AsyncRead + AsyncWrite + U
         let shared = shared.clone();
         async move { Ok::<_, Infallible>(handle(&shared, &request)) }
     });
-    let _ = http1::Builder::new()
+    let (stream, activity) = Watched::new(stream);
+    let serve = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(TIMEOUT)
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
+        .serve_connection(TokioIo::new(stream), service);
+    activity.until_idle(2 * TIMEOUT, serve).await;
 }
 
 pub async fn serve(shared: Arc<Shared>, stream: TcpStream) {

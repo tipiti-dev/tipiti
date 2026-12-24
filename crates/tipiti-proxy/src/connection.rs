@@ -5,7 +5,7 @@ use crate::{
     hello::{self, ClientHello, Rewind},
     ipc::{Action, Decision, ToCore},
     origin::{self, Body, Origin, Target},
-    state::{Shared, Slot},
+    state::{Held, Shared, Slot},
 };
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
@@ -23,7 +23,8 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use tipiti_protocol::net::canonical;
+use tipiti_platform::activity::Watched;
+use tipiti_protocol::net::{canonical, is_private};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -44,12 +45,30 @@ const ACCESS_DENIED: [u8; 7] = [21, 3, 3, 0, 2, 2, 49];
 struct Context {
     shared: Arc<Shared>,
     client: IpAddr,
-    unfiltered: bool,
+    held: Held,
 }
 
 impl Context {
+    /// Prepares a new connection. The stream has to be used instead of the
+    /// original one, because it records activity.
+    fn new(
+        shared: Arc<Shared>,
+        stream: TcpStream,
+        peer: SocketAddr,
+        slot: Slot,
+    ) -> (Self, Watched<TcpStream>) {
+        let _ = stream.set_nodelay(true);
+        let (stream, activity) = Watched::new(stream);
+        let held = Held { slot: Arc::new(slot), activity };
+        (Self { shared, client: canonical(peer.ip()), held }, stream)
+    }
+
+    fn unfiltered(&self) -> bool {
+        self.held.slot.unfiltered
+    }
+
     async fn ask(&self, host: &str, resolve: bool, secure: bool) -> Decision {
-        self.shared.link.ask(self.client, host, resolve, !self.unfiltered, secure).await
+        self.shared.link.ask(self.client, host, resolve, !self.unfiltered(), secure).await
     }
 
     fn count(&self, action: Action) {
@@ -71,16 +90,15 @@ fn split_authority(authority: &str, default_port: u16) -> Option<(String, u16)> 
 
 /// Serves a client that knows about the proxy.
 pub async fn explicit(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
-    let context = Context { shared, client: canonical(peer.ip()), unfiltered: slot.unfiltered };
-    let _ = stream.set_nodelay(true);
-    let slot = Arc::new(slot);
+    let (context, stream) = Context::new(shared, stream, peer, slot);
+    let held = context.held.clone();
     // Consecutive plain requests to one host share a connection.
     let plain: Arc<Mutex<Option<PlainHost>>> = Arc::default();
     let service = service_fn(move |request: Request<Incoming>| {
-        let (context, slot, plain) = (context.clone(), slot.clone(), plain.clone());
+        let (context, plain) = (context.clone(), plain.clone());
         async move {
             let response = if request.method() == Method::CONNECT {
-                connect(context, request, slot).await
+                connect(context, request).await
             } else if request.uri().authority().is_some() {
                 let authority = request.uri().authority().map(ToString::to_string).unwrap_or_default();
                 plain_request(&context, &plain, request, &authority, None).await
@@ -90,14 +108,14 @@ pub async fn explicit(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, 
             Ok::<_, Infallible>(response)
         }
     });
-    let _ = conn::http1::Builder::new()
+    let serve = conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(IDLE)
         .preserve_header_case(true)
         .max_buf_size(128 << 10)
         .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    held.run(async { drop(serve.await) }).await;
 }
 
 /// Someone opened the proxy's address in a browser.
@@ -112,7 +130,7 @@ fn direct_visit(shared: &Shared, request: &Request<Incoming>) -> Response<Body> 
     )
 }
 
-async fn connect(context: Context, request: Request<Incoming>, slot: Arc<Slot>) -> Response<Body> {
+async fn connect(context: Context, request: Request<Incoming>) -> Response<Body> {
     let Some((host, port)) = request.uri().authority().and_then(|a| split_authority(a.as_str(), 443)) else {
         return message(StatusCode::BAD_REQUEST, "The address of the tunnel is not valid");
     };
@@ -125,10 +143,13 @@ async fn connect(context: Context, request: Request<Incoming>, slot: Arc<Slot>) 
         return message(StatusCode::BAD_GATEWAY, &format!("{host} has no address that this proxy may use"));
     }
     tokio::spawn(async move {
-        if let Ok(upgraded) = hyper::upgrade::on(request).await {
-            let _ = tunnel(&context, TokioIo::new(upgraded), &host, port, Some(decision), Vec::new()).await;
-        }
-        drop(slot);
+        let work = async {
+            if let Ok(upgraded) = hyper::upgrade::on(request).await {
+                let _ =
+                    tunnel(&context, TokioIo::new(upgraded), &host, port, Some(decision), Vec::new()).await;
+            }
+        };
+        context.held.clone().run(work).await;
     });
     Response::new(empty())
 }
@@ -136,18 +157,26 @@ async fn connect(context: Context, request: Request<Incoming>, slot: Arc<Slot>) 
 /// Serves a connection that the firewall redirected here.
 pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
     let Some(target) = tipiti_platform::redirect::original_destination(&stream) else { return };
-    let context = Context { shared, client: canonical(peer.ip()), unfiltered: slot.unfiltered };
-    let _ = stream.set_nodelay(true);
-    let addresses = vec![target.ip()];
-    if target.port() == 80 {
+    // The firewall rules leave local networks alone. Connecting to them from
+    // here would bypass what the router forbids between its networks.
+    if is_private(target.ip()) {
+        return;
+    }
+    let (context, stream) = Context::new(shared, stream, peer, slot);
+    let held = context.held.clone();
+    let work = async {
+        let addresses = vec![target.ip()];
+        if target.port() != 80 {
+            let _ = tunnel(&context, stream, &target.ip().to_string(), target.port(), None, addresses).await;
+            return;
+        }
         let Ok((stream, hello)) = hello::peek(stream).await else { return };
-        if hello.is_none() && !context.unfiltered {
+        if hello.is_none() && !context.unfiltered() {
             return serve_plain(context, stream, target.ip()).await;
         }
         let _ = pass(&context, stream, &addresses, target.port()).await;
-        return;
-    }
-    let _ = tunnel(&context, stream, &target.ip().to_string(), target.port(), None, addresses).await;
+    };
+    held.run(work).await;
 }
 
 /// Handles a tunnel to `host`. `decided` is the decision for that host, when
@@ -267,8 +296,10 @@ async fn inspect(
         client: context.client,
         scheme: "https",
         authority,
+        page_path: shared.page_path(context.client, &name),
         host: name.clone(),
         inspect: true,
+        held: context.held.clone(),
     });
     // A later connection must speak the protocol that the client already uses.
     let target = Target { addresses, port, name, alpn: Some(negotiated.into_iter().collect()) };
@@ -313,7 +344,7 @@ struct PlainHost {
     origin: Origin,
 }
 
-async fn serve_plain(context: Context, stream: Rewind<TcpStream>, destination: IpAddr) {
+async fn serve_plain(context: Context, stream: Rewind<Watched<TcpStream>>, destination: IpAddr) {
     let plain: Arc<Mutex<Option<PlainHost>>> = Arc::default();
     let service = service_fn(move |request: Request<Incoming>| {
         let (context, plain) = (context.clone(), plain.clone());
@@ -368,6 +399,8 @@ async fn plain_request(
                 client: context.client,
                 scheme: "http",
                 authority: authority(&host, port, 80),
+                page_path: context.shared.page_path(context.client, &host),
+                held: context.held.clone(),
                 host: host.clone(),
                 inspect: decision.action == Action::Inspect,
             },

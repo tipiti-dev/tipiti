@@ -1,5 +1,5 @@
 use crate::csp::{self, Allowance};
-use flate2::write::GzDecoder;
+use flate2::write::MultiGzDecoder;
 use lol_html::{
     AsciiCompatibleEncoding, MemorySettings, element,
     html_content::ContentType,
@@ -90,7 +90,12 @@ type Sink = Box<dyn FnMut(&[u8]) + Send>;
 
 /// Rewrites one HTML response as it arrives.
 pub struct PageRewriter {
-    decoder: Option<GzDecoder<Vec<u8>>>,
+    decoder: Option<MultiGzDecoder<Vec<u8>>>,
+    /// Something was decoded, so undecodable data after it is padding, which
+    /// browsers ignore too.
+    decoded: bool,
+    /// Only padding follows.
+    ended: bool,
     rewriter: Option<HtmlRewriter<'static, Sink>>,
     output: Output,
 }
@@ -148,7 +153,9 @@ impl PageRewriter {
                 Ok(())
             }));
         Self {
-            decoder: (encoding == Encoding::Gzip).then(|| GzDecoder::new(Vec::new())),
+            decoder: (encoding == Encoding::Gzip).then(|| MultiGzDecoder::new(Vec::new())),
+            decoded: false,
+            ended: false,
             rewriter: Some(HtmlRewriter::new(settings, sink)),
             output,
         }
@@ -163,9 +170,17 @@ impl PageRewriter {
     pub fn write(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
         match &mut self.decoder {
             None => self.rewrite(chunk),
+            Some(_) if self.ended => {}
             Some(decoder) => {
-                decoder.write_all(chunk).map_err(|e| format!("damaged gzip data: {e}"))?;
+                let result = decoder.write_all(chunk);
                 let plain = std::mem::take(decoder.get_mut());
+                self.decoded |= !plain.is_empty();
+                match result {
+                    Ok(()) => {}
+                    // Damaged content fails with other messages.
+                    Err(error) if self.decoded && error.to_string().contains("header") => self.ended = true,
+                    Err(error) => return Err(format!("damaged gzip data: {error}")),
+                }
                 self.rewrite(&plain);
             }
         }
@@ -187,7 +202,7 @@ impl PageRewriter {
 
     /// Ends the page and returns the rest of it.
     pub fn finish(&mut self) -> Result<Vec<u8>, String> {
-        if let Some(decoder) = self.decoder.take() {
+        if let Some(decoder) = self.decoder.take().filter(|_| !self.ended) {
             let rest = decoder.finish().map_err(|e| format!("damaged gzip data: {e}"))?;
             self.rewrite(&rest);
         }
@@ -266,6 +281,14 @@ mod tests {
             "cut data is an error"
         );
         assert!(rewrite(b"not gzip at all", Encoding::Gzip, 1 << 20).is_err());
+        // Several parts make one page, and some servers add padding.
+        let parts = [&packed[..], &packed, &[0; 32]].concat();
+        let out = String::from_utf8(rewrite(&parts, Encoding::Gzip, 1 << 20).unwrap()).unwrap();
+        assert_eq!(out.matches("hello").count(), 2);
+        let mut damaged = packed.clone();
+        let last = damaged.len() - 6;
+        damaged[last] ^= 1;
+        assert!(rewrite(&damaged, Encoding::Gzip, 1 << 20).is_err(), "the checksum is verified");
     }
 
     #[test]

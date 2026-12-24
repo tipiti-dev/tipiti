@@ -105,9 +105,10 @@ async fn origin_response(
             tokio::spawn(async move {
                 let mut stream = TokioIo::new(upgrade.await.unwrap());
                 let mut buffer = [0; 4];
-                stream.read_exact(&mut buffer).await.unwrap();
-                buffer.reverse();
-                stream.write_all(&buffer).await.unwrap();
+                while stream.read_exact(&mut buffer).await.is_ok() {
+                    buffer.reverse();
+                    stream.write_all(&buffer).await.unwrap();
+                }
             });
             builder
                 .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -502,6 +503,48 @@ async fn websockets_work_through_inspection() {
     let mut answer = [0; 4];
     socket.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"gnip");
+
+    // The upgraded connection counts until it closes, not only until the
+    // answer that upgraded it.
+    tokio::time::sleep(2 * tipiti_proxy::REPORT_INTERVAL).await;
+    assert_eq!(core.report.lock().unwrap().connections, 1);
+    drop(socket);
+    core.wait("the connection to end", |r| r.connections == 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_client_cannot_use_all_connections() {
+    let authority = FakeAuthority::new();
+    let core = FakeCore::start(&authority, &[], |s| s.max_connections = 64).await;
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        let mut stream = TcpStream::connect(core.proxy).await.unwrap();
+        stream.write_all(b"GET /proxy.pac HTTP/1.1\r\nhost: x\r\n\r\n").await.unwrap();
+        assert!(stream.read(&mut [0; 16]).await.unwrap() > 0);
+        open.push(stream);
+    }
+    let mut stream = TcpStream::connect(core.proxy).await.unwrap();
+    let _ = stream.write_all(b"GET /proxy.pac HTTP/1.1\r\nhost: x\r\n\r\n").await;
+    assert_eq!(stream.read(&mut [0; 16]).await.unwrap_or(0), 0, "connection 33 of one client");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sites_cannot_compare_the_path_of_the_page_script() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let hosts = [("one.example", Action::Inspect), ("two.example", Action::Inspect)];
+    let mut core = FakeCore::start(&authority, &hosts, |_| {}).await;
+    core.load("##.generic-ad\n").await;
+    let mut paths = Vec::new();
+    for host in ["one.example", "two.example", "one.example"] {
+        let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+        let page = sender.send_request(get(&format!("http://{host}:{port}/page"), "document")).await.unwrap();
+        let html = text(page).await;
+        let path = html.split("/.well-known/").nth(1).unwrap_or_else(|| panic!("no page script: {html}"));
+        paths.push(path[..32].to_owned());
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(paths[0], paths[2]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

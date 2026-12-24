@@ -51,6 +51,7 @@ pub async fn connect(addresses: &[IpAddr], port: u16) -> io::Result<TcpStream> {
     let stream =
         timeout(CONNECT_TIMEOUT, race).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     let _ = stream.set_nodelay(true);
+    tipiti_platform::activity::keep_alive(&stream);
     Ok(stream)
 }
 

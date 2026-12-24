@@ -3,7 +3,7 @@
 use crate::{
     ipc::ToCore,
     origin::{Body, BoxError, Origin},
-    state::Shared,
+    state::{Held, Shared},
 };
 use bytes::{Buf, Bytes};
 use http_body_util::{BodyExt, Empty, Full, Limited};
@@ -33,6 +33,9 @@ pub struct Route {
     pub host: String,
     /// Apply URL rules and rewriting.
     pub inspect: bool,
+    /// Where pages of this host reach the proxy itself.
+    pub page_path: String,
+    pub held: Held,
 }
 
 const HOP_BY_HOP: [HeaderName; 6] = [
@@ -138,7 +141,7 @@ pub async fn handle(
 
     let mut target = path;
     if let Some(engine) = &engine {
-        if request.uri().path() == shared.page_path {
+        if request.uri().path() == route.page_path {
             return generic_rules(engine, request).await;
         }
         let referer = text(request.headers(), "referer");
@@ -280,7 +283,7 @@ async fn forward(
 
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(client) = client_upgrade {
-            join_upgrade(client, hyper::upgrade::on(&mut response));
+            join_upgrade(client, hyper::upgrade::on(&mut response), route.held.clone());
         }
         let (parts, _) = response.into_parts();
         return Ok(Response::from_parts(parts, empty()));
@@ -331,7 +334,7 @@ fn prepare_rewrite(
         hide: if settings.cosmetics { rules.hide } else { Vec::new() },
         script: if settings.scriptlets { rules.script } else { String::new() },
         generic_url: if settings.cosmetics && rules.generic {
-            format!("{}://{}{}", route.scheme, route.authority, shared.page_path)
+            format!("{}://{}{}", route.scheme, route.authority, route.page_path)
         } else {
             String::new()
         },
@@ -362,12 +365,14 @@ fn prepare_rewrite(
     Some(PageRewriter::new(injection, encoding, charset, memory))
 }
 
-fn join_upgrade(client: OnUpgrade, origin: OnUpgrade) {
-    tokio::spawn(async move {
+/// Connects both sides after an upgrade. The connection's handler ends now,
+/// so the slot has to move along.
+fn join_upgrade(client: OnUpgrade, origin: OnUpgrade, held: Held) {
+    tokio::spawn(held.run(async move {
         if let (Ok(client), Ok(origin)) = tokio::join!(client, origin) {
             let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(origin)).await;
         }
-    });
+    }));
 }
 
 /// A response body that is rewritten piece by piece while it is sent.

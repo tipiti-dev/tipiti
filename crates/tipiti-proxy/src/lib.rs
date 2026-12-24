@@ -10,6 +10,7 @@ mod link;
 mod origin;
 mod state;
 
+use aws_lc_rs::hmac;
 use ipc::{Bootstrap, Settings, ToCore, ToProxy};
 use link::Link;
 use state::Shared;
@@ -23,11 +24,24 @@ use std::{
 };
 use tipiti_ca::Authority;
 use tipiti_filter::url::{Scriptlet, UrlEngine};
-use tipiti_platform::listen::{self, Listeners};
+use tipiti_platform::{
+    activity,
+    listen::{self, Listeners},
+};
 use tokio::{net::TcpStream, task::JoinHandle};
 
 /// Short, because redirected traffic depends on noticing silence quickly.
 pub const REPORT_INTERVAL: Duration = Duration::from_secs(1);
+
+impl Shared {
+    fn renew_intermediate(&self) {
+        let name = self.settings.load().name.clone();
+        match Authority::open(&self.ca_directory, &name) {
+            Ok(authority) => self.authority.store(Arc::new(authority)),
+            Err(error) => eprintln!("tipitid: cannot renew the intermediate certificate: {error}"),
+        }
+    }
+}
 
 /// Listeners of the proxy process.
 #[derive(Default)]
@@ -49,6 +63,7 @@ fn accept<F: Future<Output = ()> + Send + 'static>(
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) if shared.allows(peer.ip()) => {
+                    activity::keep_alive(&stream);
                     tokio::spawn(handle(shared.clone(), stream, peer));
                 }
                 Ok(_) => {}
@@ -62,7 +77,7 @@ impl Services {
     async fn apply(&mut self, shared: &Arc<Shared>, settings: &Settings) -> Vec<String> {
         let explicit = self.explicit.apply(&settings.explicit, |address| {
             accept(shared, address, |shared, stream, peer| async move {
-                if let Some(slot) = shared.take_slot() {
+                if let Some(slot) = shared.take_slot(peer.ip()) {
                     connection::explicit(shared, stream, peer, slot).await;
                 }
             })
@@ -70,24 +85,24 @@ impl Services {
         let explicit = explicit.await;
         let transparent = self.transparent.apply(&settings.transparent, |address| {
             accept(shared, address, |shared, stream, peer| async move {
-                if let Some(slot) = shared.take_slot() {
+                if let Some(slot) = shared.take_slot(peer.ip()) {
                     connection::transparent(shared, stream, peer, slot).await;
                 }
             })
         });
         let transparent = transparent.await;
         let enroll = self.enroll.apply(&settings.enroll, |address| {
-            accept(shared, address, |shared, stream, _| async move {
+            accept(shared, address, |shared, stream, peer| async move {
                 // The page is small, so visitors count as ordinary connections.
-                if let Some(_slot) = shared.take_slot() {
+                if let Some(_slot) = shared.take_slot(peer.ip()) {
                     enroll::serve(shared, stream).await;
                 }
             })
         });
         let enroll = enroll.await;
         let test = self.enroll_test.apply(&settings.enroll_test, |address| {
-            accept(shared, address, |shared, stream, _| async move {
-                if let Some(_slot) = shared.take_slot() {
+            accept(shared, address, |shared, stream, peer| async move {
+                if let Some(_slot) = shared.take_slot(peer.ip()) {
                     let _ = enroll::serve_test(shared, stream).await;
                 }
             })
@@ -143,9 +158,10 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         authority: arc_swap::ArcSwap::from_pointee(authority),
         ca_directory,
         origin_tls: state::origin_tls(roots),
-        page_path: format!("/.well-known/{}", state::random_token()),
+        path_key: hmac::Key::new(hmac::HMAC_SHA256, state::random_token().as_bytes()),
         totals: state::Totals::default(),
         connections: Default::default(),
+        per_client: Default::default(),
         rules: Default::default(),
         scriptlets: Default::default(),
         failures: Default::default(),
@@ -156,7 +172,15 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
 
     let reporter = shared.clone();
     tokio::spawn(async move {
-        while reporter.link.send(ToCore::Status(Box::new(reporter.report()))).await.is_ok() {
+        for count in 0u64.. {
+            if reporter.link.send(ToCore::Status(Box::new(reporter.report()))).await.is_err() {
+                return;
+            }
+            // The intermediate certificate ends once a year, and this process
+            // may run for longer than that.
+            if count % 3600 == 3599 && reporter.authority.load().needs_renewal() {
+                reporter.renew_intermediate();
+            }
             tokio::time::sleep(REPORT_INTERVAL).await;
         }
     });

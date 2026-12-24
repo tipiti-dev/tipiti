@@ -183,6 +183,11 @@ impl Authority {
         self.intermediate_expires.unix_timestamp()
     }
 
+    /// Whether reopening would create a new intermediate certificate.
+    pub fn needs_renewal(&self) -> bool {
+        self.intermediate_expires - OffsetDateTime::now_utc() <= RENEW_BEFORE && !self.root_is_offline()
+    }
+
     /// Whether the user moved the root key away from this machine.
     pub fn root_is_offline(&self) -> bool {
         !self.directory.join(ROOT_KEY).is_file()
@@ -297,7 +302,7 @@ mod tests {
     fn root_key_can_go_offline() {
         let directory = TestDirectory::new("offline");
         let authority = Authority::open(&directory.0, "Home").unwrap();
-        assert!(!authority.root_is_offline());
+        assert!(!authority.root_is_offline() && !authority.needs_renewal());
         fs::remove_file(directory.0.join(ROOT_KEY)).unwrap();
         let reopened = Authority::open(&directory.0, "Home").unwrap();
         assert!(reopened.root_is_offline());
@@ -305,6 +310,24 @@ mod tests {
         fs::remove_file(directory.0.join(INTERMEDIATE_CERT)).unwrap();
         let error = Authority::open(&directory.0, "Home").err().unwrap();
         assert!(error.contains(ROOT_KEY), "{error}");
+    }
+
+    #[test]
+    fn an_ending_intermediate_is_renewed_under_the_same_root() {
+        let directory = TestDirectory::new("renewal");
+        let mut authority = Authority::open(&directory.0, "Home").unwrap();
+        authority.intermediate_expires = OffsetDateTime::now_utc() + RENEW_BEFORE;
+        assert!(authority.needs_renewal());
+        // Reopening decides by the file, so an old one has to be there.
+        let key = KeyPair::from_pem(&fs::read_to_string(directory.0.join(ROOT_KEY)).unwrap()).unwrap();
+        let issuer = Issuer::from_ca_cert_der(&authority.root, key).unwrap();
+        let old = KeyPair::generate().unwrap();
+        let ending = ca_params("old".into(), 0, RENEW_BEFORE - DAY).signed_by(&old, &issuer).unwrap();
+        fs::write(directory.0.join(INTERMEDIATE_CERT), ending.pem()).unwrap();
+        fs::write(directory.0.join(INTERMEDIATE_KEY), old.serialize_pem()).unwrap();
+        let renewed = Authority::open(&directory.0, "Home").unwrap();
+        assert!(!renewed.needs_renewal());
+        verify(authority.root_der(), &renewed.leaf("example.com").unwrap(), "example.com").unwrap();
     }
 
     #[test]
