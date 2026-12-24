@@ -1,6 +1,16 @@
 [package]
 name = "tipiti-ca"
+description = "Local certificate authority: root, intermediate and short-lived leaves"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
+
 [dependencies]
+aws-lc-rs.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+time.workspace = true
+tipiti-platform.workspace = true
+x509-parser.workspace = true

@@ -5,8 +5,9 @@ use adblock::{
     Engine,
     lists::{FilterSet, ParseOptions},
     request::Request,
-    resources::Resource,
+    resources::{MimeType, PermissionMask, Resource, ResourceType},
 };
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use std::collections::HashSet;
 
 /// Decision for one HTTP request.
@@ -31,27 +32,52 @@ pub struct PageRules {
     pub generic: bool,
 }
 
+/// A script that `##+js()` rules can call: one function, whose parameters are
+/// the arguments of the rule.
+#[derive(Clone, Copy, Debug)]
+pub struct Scriptlet {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub source: &'static str,
+}
+
 pub struct UrlEngine {
     engine: Engine,
 }
 
 impl UrlEngine {
-    /// `lists` are list texts; `resources` are JSON arrays of scriptlets and
-    /// redirect bodies in the format of the `adblock` crate.
-    pub fn new(lists: impl IntoIterator<Item = String>, resources: &[&str]) -> (Self, usize) {
+    /// `lists` are list texts. `extra` is a JSON array of more scriptlets and
+    /// redirect bodies in the format of the `adblock` crate; its entries
+    /// replace built-in ones with the same name. Also returns how many
+    /// resources are available.
+    pub fn new(
+        lists: impl IntoIterator<Item = String>,
+        scriptlets: impl IntoIterator<Item = Scriptlet>,
+        extra: Option<&str>,
+    ) -> (Self, usize) {
         // Debug information is what lets the panel name the rule.
         let mut set = FilterSet::new(true);
         for list in lists {
             set.add_filter_list(list, ParseOptions::default());
         }
         let mut engine = Engine::new_with_filter_set(set);
-        let parsed: Vec<Resource> = resources
-            .iter()
-            .filter_map(|json| serde_json::from_str::<Vec<Resource>>(json).ok())
-            .flatten()
-            .collect();
-        let count = parsed.len();
-        engine.use_resources(parsed);
+        let mut resources: Vec<Resource> =
+            extra.and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default();
+        for scriptlet in scriptlets {
+            if resources.iter().any(|r| r.name == scriptlet.name) {
+                continue;
+            }
+            resources.push(Resource {
+                name: scriptlet.name.into(),
+                aliases: scriptlet.aliases.iter().map(ToString::to_string).collect(),
+                kind: ResourceType::Mime(MimeType::ApplicationJavascript),
+                content: BASE64_STANDARD.encode(scriptlet.source),
+                dependencies: Vec::new(),
+                permission: PermissionMask::default(),
+            });
+        }
+        let count = resources.len();
+        engine.use_resources(resources);
         (Self { engine }, count)
     }
 
@@ -100,11 +126,11 @@ mod tests {
 
     const LIST: &str = "||ads.example^\n/banner/*$image\n@@||ads.example/allowed^\nshop.example##.promo\n##.generic-ad\n\
                         shop.example##+js(mark, x)\n@@||quiet.example^$generichide\n*$removeparam=utm_source";
-    const RESOURCES: &str = r#"[{"name":"mark.js","aliases":[],"kind":{"mime":"application/javascript"},
-        "content":"ZnVuY3Rpb24gbWFyayhhKSB7IHdpbmRvdy5tYXJrID0gYTsgfQ=="}]"#;
+    const MARK: Scriptlet =
+        Scriptlet { name: "mark.js", aliases: &["m.js"], source: "function mark(a) { window.mark = a; }" };
 
     fn engine() -> UrlEngine {
-        let (engine, resources) = UrlEngine::new([LIST.to_owned()], &[RESOURCES, "not json"]);
+        let (engine, resources) = UrlEngine::new([LIST.to_owned()], [MARK], Some("not json"));
         assert_eq!(resources, 1);
         engine
     }

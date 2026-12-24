@@ -1,0 +1,405 @@
+//! Client connections: explicit proxy requests, tunnels and redirected traffic.
+
+use crate::{
+    exchange::{self, Route, empty, message},
+    hello::{self, ClientHello, Rewind},
+    ipc::{Action, Decision, ToCore},
+    origin::{self, Body, Origin, Target},
+    state::{Shared, Slot},
+};
+use hyper::{
+    Method, Request, Response, StatusCode, Uri,
+    body::Incoming,
+    header::{self, HeaderValue},
+    server::conn,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::{ServerConfig, server::ResolvesServerCert, sign::CertifiedKey};
+use std::{
+    convert::Infallible,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tipiti_protocol::net::canonical;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    sync::Mutex,
+    time::timeout,
+};
+use tokio_rustls::TlsAcceptor;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an idle keep-alive connection may stay open.
+const IDLE: Duration = Duration::from_secs(120);
+
+/// A fatal TLS alert, `access_denied`, so that a blocked client fails at once.
+const ACCESS_DENIED: [u8; 7] = [21, 3, 3, 0, 2, 2, 49];
+
+/// The client and what applies to its whole connection.
+#[derive(Clone)]
+struct Context {
+    shared: Arc<Shared>,
+    client: IpAddr,
+    unfiltered: bool,
+}
+
+impl Context {
+    async fn ask(&self, host: &str, resolve: bool, secure: bool) -> Decision {
+        self.shared.link.ask(self.client, host, resolve, !self.unfiltered, secure).await
+    }
+
+    fn count(&self, action: Action) {
+        let totals = &self.shared.totals;
+        let counter = match action {
+            Action::Block => &totals.blocked,
+            Action::Pass => &totals.passed,
+            Action::Inspect => &totals.inspected,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn split_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let uri: Uri = format!("http://{authority}/").parse().ok()?;
+    let host = uri.host()?.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then(|| (host, uri.port_u16().unwrap_or(default_port)))
+}
+
+/// Serves a client that knows about the proxy.
+pub async fn explicit(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
+    let context = Context { shared, client: canonical(peer.ip()), unfiltered: slot.unfiltered };
+    let _ = stream.set_nodelay(true);
+    let slot = Arc::new(slot);
+    // Consecutive plain requests to one host share a connection.
+    let plain: Arc<Mutex<Option<PlainHost>>> = Arc::default();
+    let service = service_fn(move |request: Request<Incoming>| {
+        let (context, slot, plain) = (context.clone(), slot.clone(), plain.clone());
+        async move {
+            let response = if request.method() == Method::CONNECT {
+                connect(context, request, slot).await
+            } else if request.uri().authority().is_some() {
+                let authority = request.uri().authority().map(ToString::to_string).unwrap_or_default();
+                plain_request(&context, &plain, request, &authority, None).await
+            } else {
+                direct_visit(&context.shared, &request)
+            };
+            Ok::<_, Infallible>(response)
+        }
+    });
+    let _ = conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(IDLE)
+        .preserve_header_case(true)
+        .max_buf_size(128 << 10)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+/// Someone opened the proxy's address in a browser.
+fn direct_visit(shared: &Shared, request: &Request<Incoming>) -> Response<Body> {
+    let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    if request.uri().path().ends_with(".pac") {
+        return crate::enroll::pac(shared, host);
+    }
+    message(
+        StatusCode::NOT_FOUND,
+        "This is a proxy. Enter its address in the network settings of your device.",
+    )
+}
+
+async fn connect(context: Context, request: Request<Incoming>, slot: Arc<Slot>) -> Response<Body> {
+    let Some((host, port)) = request.uri().authority().and_then(|a| split_authority(a.as_str(), 443)) else {
+        return message(StatusCode::BAD_REQUEST, "The address of the tunnel is not valid");
+    };
+    let decision = context.ask(&host, true, true).await;
+    if decision.action == Action::Block {
+        context.count(Action::Block);
+        return message(StatusCode::FORBIDDEN, &format!("{host} is blocked"));
+    }
+    if decision.addresses.is_empty() {
+        return message(StatusCode::BAD_GATEWAY, &format!("{host} has no address that this proxy may use"));
+    }
+    tokio::spawn(async move {
+        if let Ok(upgraded) = hyper::upgrade::on(request).await {
+            let _ = tunnel(&context, TokioIo::new(upgraded), &host, port, Some(decision), Vec::new()).await;
+        }
+        drop(slot);
+    });
+    Response::new(empty())
+}
+
+/// Serves a connection that the firewall redirected here.
+pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, slot: Slot) {
+    let Some(target) = tipiti_platform::redirect::original_destination(&stream) else { return };
+    let context = Context { shared, client: canonical(peer.ip()), unfiltered: slot.unfiltered };
+    let _ = stream.set_nodelay(true);
+    let addresses = vec![target.ip()];
+    if target.port() == 80 {
+        let Ok((stream, hello)) = hello::peek(stream).await else { return };
+        if hello.is_none() && !context.unfiltered {
+            return serve_plain(context, stream, target.ip()).await;
+        }
+        let _ = pass(&context, stream, &addresses, target.port()).await;
+        return;
+    }
+    let _ = tunnel(&context, stream, &target.ip().to_string(), target.port(), None, addresses).await;
+}
+
+/// Handles a tunnel to `host`. `decided` is the decision for that host, when
+/// it was already made. `fixed` are addresses that override name resolution.
+async fn tunnel(
+    context: &Context,
+    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    host: &str,
+    port: u16,
+    decided: Option<Decision>,
+    fixed: Vec<IpAddr>,
+) -> io::Result<()> {
+    let (mut stream, hello) = hello::peek(stream).await?;
+    let addresses = match &decided {
+        Some(decision) if fixed.is_empty() => decision.addresses.clone(),
+        _ => fixed,
+    };
+    let Some(hello) = hello else {
+        return pass(context, stream, &addresses, port).await;
+    };
+    // The name inside TLS is what the client really wants. It may differ from
+    // the tunnel's host, so it is checked as well.
+    let name = hello.server_name.clone().unwrap_or_else(|| host.to_owned());
+    let action = match &decided {
+        Some(decision) if name == host => decision.action,
+        _ => context.ask(&name, false, true).await.action,
+    };
+    match action {
+        Action::Block => {
+            context.count(Action::Block);
+            stream.write_all(&ACCESS_DENIED).await?;
+            stream.shutdown().await
+        }
+        Action::Pass => pass(context, stream, &addresses, port).await,
+        Action::Inspect => inspect(context, stream, &hello, name, addresses, port).await,
+    }
+}
+
+/// Copies bytes without looking at them.
+async fn pass(
+    context: &Context,
+    mut stream: Rewind<impl AsyncRead + AsyncWrite + Unpin>,
+    addresses: &[IpAddr],
+    port: u16,
+) -> io::Result<()> {
+    context.count(Action::Pass);
+    let mut origin = origin::connect(addresses, port).await?;
+    tokio::io::copy_bidirectional(&mut stream, &mut origin).await.map(drop)
+}
+
+/// Presents one fixed certificate, whatever name the client sends.
+#[derive(Debug)]
+struct OneCertificate(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for OneCertificate {
+    fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+pub fn server_config(
+    certificate: Arc<CertifiedKey>,
+    alpn: Vec<Vec<u8>>,
+) -> Result<Arc<ServerConfig>, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(OneCertificate(certificate)));
+    config.alpn_protocols = alpn;
+    // The configuration serves a single connection, so nothing could resume.
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    Ok(Arc::new(config))
+}
+
+async fn inspect(
+    context: &Context,
+    stream: Rewind<impl AsyncRead + AsyncWrite + Send + Unpin + 'static>,
+    hello: &ClientHello,
+    name: String,
+    addresses: Vec<IpAddr>,
+    port: u16,
+) -> io::Result<()> {
+    let shared = &context.shared;
+    // Offer the origin only what both the client and this proxy understand.
+    let mut alpn: Vec<Vec<u8>> =
+        hello.alpn.iter().filter(|p| matches!(p.as_slice(), b"h2" | b"http/1.1")).cloned().collect();
+    if alpn.is_empty() {
+        if !hello.alpn.is_empty() {
+            // Something other than HTTP, such as a mail or push protocol.
+            return pass(context, stream, &addresses, port).await;
+        }
+        alpn.push(b"http/1.1".to_vec());
+    }
+    // The origin comes first. If its certificate is not valid, the client
+    // connects to it directly and sees the problem with its own eyes.
+    let origin = match origin::connect_tls(shared, &addresses, port, &name, &alpn).await {
+        Ok(origin) => origin,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
+        Err(_) => return pass(context, stream, &addresses, port).await,
+    };
+    let negotiated = origin.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+    let http2 = negotiated.as_deref() == Some(b"h2");
+    let certificate = shared.authority.load().leaf(&name).map_err(io::Error::other)?;
+    let config =
+        server_config(certificate, negotiated.iter().cloned().collect()).map_err(io::Error::other)?;
+    let accepted = timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(config).accept(stream)).await;
+    let Ok(Ok(client)) = accepted else {
+        shared.link.tell(ToCore::HandshakeFailed { client: context.client, host: name });
+        return Ok(());
+    };
+    context.count(Action::Inspect);
+
+    let authority = authority(&name, port, 443);
+    let route = Arc::new(Route {
+        client: context.client,
+        scheme: "https",
+        authority,
+        host: name.clone(),
+        inspect: true,
+    });
+    // A later connection must speak the protocol that the client already uses.
+    let target = Target { addresses, port, name, alpn: Some(negotiated.into_iter().collect()) };
+    let origin = Arc::new(Origin::with_stream(target, origin).await.map_err(io::Error::other)?);
+    let shared = shared.clone();
+    let service = service_fn(move |request| {
+        let (shared, route, origin) = (shared.clone(), route.clone(), origin.clone());
+        async move { Ok::<_, Infallible>(exchange::handle(&shared, &route, &origin, request).await) }
+    });
+    if http2 {
+        conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .initial_stream_window_size(256 << 10)
+            .initial_connection_window_size(1 << 20)
+            .max_concurrent_streams(128)
+            .keep_alive_interval(IDLE)
+            .serve_connection(TokioIo::new(client), service)
+            .await
+    } else {
+        conn::http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(IDLE)
+            .preserve_header_case(true)
+            .max_buf_size(128 << 10)
+            .serve_connection(TokioIo::new(client), service)
+            .with_upgrades()
+            .await
+    }
+    .map_err(io::Error::other)
+}
+
+fn authority(host: &str, port: u16, default_port: u16) -> String {
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
+    if port == default_port { host } else { format!("{host}:{port}") }
+}
+
+/// The host of the latest plain HTTP request on a connection.
+struct PlainHost {
+    authority: String,
+    route: Route,
+    origin: Origin,
+}
+
+async fn serve_plain(context: Context, stream: Rewind<TcpStream>, destination: IpAddr) {
+    let plain: Arc<Mutex<Option<PlainHost>>> = Arc::default();
+    let service = service_fn(move |request: Request<Incoming>| {
+        let (context, plain) = (context.clone(), plain.clone());
+        async move {
+            let host = request.headers().get(header::HOST).and_then(|h| h.to_str().ok());
+            let host = host.map_or_else(|| authority(&destination.to_string(), 80, 80), str::to_owned);
+            Ok::<_, Infallible>(plain_request(&context, &plain, request, &host, Some(destination)).await)
+        }
+    });
+    let _ = conn::http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(IDLE)
+        .preserve_header_case(true)
+        .max_buf_size(128 << 10)
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+/// Forwards one unencrypted request. `destination` is where a redirected
+/// connection was going; the Host header cannot send it elsewhere.
+async fn plain_request(
+    context: &Context,
+    plain: &Mutex<Option<PlainHost>>,
+    mut request: Request<Incoming>,
+    requested: &str,
+    destination: Option<IpAddr>,
+) -> Response<Body> {
+    if request.uri().scheme_str().is_some_and(|s| s != "http") {
+        return message(StatusCode::BAD_REQUEST, "Only http:// addresses work without a tunnel");
+    }
+    let mut current = plain.lock().await;
+    if current.as_ref().is_none_or(|c| c.authority != requested) {
+        let Some((host, port)) = split_authority(requested, 80) else {
+            return message(StatusCode::BAD_REQUEST, "The host of the request is not valid");
+        };
+        let decision = context.ask(&host, destination.is_none(), false).await;
+        context.count(decision.action);
+        if decision.action == Action::Block {
+            return message(StatusCode::FORBIDDEN, &format!("{host} is blocked"));
+        }
+        let addresses = destination.map_or(decision.addresses, |ip| vec![ip]);
+        if addresses.is_empty() {
+            return message(
+                StatusCode::BAD_GATEWAY,
+                &format!("{host} has no address that this proxy may use"),
+            );
+        }
+        *current = Some(PlainHost {
+            authority: requested.to_owned(),
+            route: Route {
+                client: context.client,
+                scheme: "http",
+                authority: authority(&host, port, 80),
+                host: host.clone(),
+                inspect: decision.action == Action::Inspect,
+            },
+            origin: Origin::new(Target { addresses, port, name: host, alpn: None }),
+        });
+    }
+    // Origins expect a path, not the absolute URL that proxies get.
+    let path = request.uri().path_and_query().map_or("/", |p| p.as_str()).to_owned();
+    if let Ok(uri) = path.parse() {
+        *request.uri_mut() = uri;
+    }
+    let Some(host) = current.as_ref() else {
+        return message(StatusCode::BAD_GATEWAY, "The connection is gone");
+    };
+    let mut response = exchange::handle(&context.shared, &host.route, &host.origin, request).await;
+    if response.status() == StatusCode::FORBIDDEN {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorities() {
+        assert_eq!(split_authority("Example.com.:8443", 443), Some(("example.com".into(), 8443)));
+        assert_eq!(split_authority("example.com", 443), Some(("example.com".into(), 443)));
+        assert_eq!(split_authority("[::1]:80", 443), Some(("::1".into(), 80)));
+        assert_eq!(split_authority("", 443), None);
+        assert_eq!(split_authority("a b", 443), None);
+        assert_eq!(authority("::1", 443, 443), "[::1]");
+        assert_eq!(authority("a.com", 8443, 443), "a.com:8443");
+    }
+}

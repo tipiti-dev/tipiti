@@ -9,9 +9,10 @@ license.workspace = true
 
 [features]
 # URL and cosmetic rules; only the proxy needs them.
-url = ["dep:adblock", "dep:serde_json"]
+url = ["dep:adblock", "dep:serde_json", "dep:base64"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 adblock = { workspace = true, optional = true }
 memmap2.workspace = true
 serde_json = { workspace = true, optional = true }

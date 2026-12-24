@@ -1,6 +1,13 @@
 [package]
 name = "tipiti-rewrite"
+description = "Streaming HTML injection, Content-Security-Policy edits and page scripts"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 license.workspace = true
+
 [dependencies]
+encoding_rs.workspace = true
+flate2.workspace = true
+lol_html.workspace = true

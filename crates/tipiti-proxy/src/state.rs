@@ -1,0 +1,140 @@
+//! What all connections of the proxy share.
+
+use crate::{
+    ipc::{Report, Settings},
+    link::Link,
+};
+use arc_swap::{ArcSwap, ArcSwapOption};
+use rustls::{ClientConfig, RootCertStore};
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+};
+use tipiti_ca::Authority;
+use tipiti_filter::url::UrlEngine;
+use tipiti_protocol::{
+    api::CaStatus,
+    config::OverLimit,
+    net::{Cidr, Network, canonical, is_private},
+};
+
+/// Connections above the limit still pass, unfiltered, up to this many times it.
+const HARD_LIMIT_FACTOR: u32 = 4;
+
+#[derive(Default)]
+pub struct Totals {
+    pub inspected: AtomicU64,
+    pub passed: AtomicU64,
+    pub blocked: AtomicU64,
+}
+
+pub struct Shared {
+    pub settings: ArcSwap<Settings>,
+    pub link: Arc<Link>,
+    pub engine: ArcSwapOption<UrlEngine>,
+    pub authority: ArcSwap<Authority>,
+    pub ca_directory: PathBuf,
+    /// Trusts only public authorities, never our own.
+    pub origin_tls: Arc<ClientConfig>,
+    /// Path of our own requests inside inspected pages. Random, so that sites
+    /// cannot guess it.
+    pub page_path: String,
+    pub totals: Totals,
+    pub connections: AtomicU32,
+    pub rules: AtomicU64,
+    pub scriptlets: AtomicU32,
+    pub failures: ArcSwap<Vec<String>>,
+}
+
+pub fn origin_tls(roots: RootCertStore) -> Arc<ClientConfig> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap_or_else(|_| unreachable!("aws-lc-rs supports the default TLS versions"))
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::in_memory_sessions(128);
+    Arc::new(config)
+}
+
+pub fn public_roots() -> RootCertStore {
+    RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }
+}
+
+/// 128 unpredictable bits as text.
+pub fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes).expect("the system random generator must work; nonces depend on it");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A counted connection.
+pub struct Slot {
+    shared: Arc<Shared>,
+    /// Over the limit: connect, but do not spend resources on filtering.
+    pub unfiltered: bool,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.shared.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Shared {
+    /// `None` means that the connection has to be refused.
+    pub fn take_slot(self: &Arc<Self>) -> Option<Slot> {
+        let settings = self.settings.load();
+        let mut slot = Slot { shared: self.clone(), unfiltered: false };
+        let before = self.connections.fetch_add(1, Ordering::Relaxed);
+        if before < settings.max_connections {
+            return Some(slot);
+        }
+        slot.unfiltered = true;
+        let within = before < settings.max_connections.saturating_mul(HARD_LIMIT_FACTOR);
+        (settings.over_limit == OverLimit::Passthrough && within).then_some(slot)
+    }
+
+    pub fn allows(&self, client: IpAddr) -> bool {
+        let settings = self.settings.load();
+        let client = canonical(client);
+        settings.allow.iter().filter_map(|n| n.parse().ok()).any(|network| match network {
+            Network::Private => is_private(client),
+            Network::OnLink => {
+                client.is_loopback()
+                    || settings
+                        .on_link
+                        .iter()
+                        .filter_map(|n| n.parse::<Cidr>().ok())
+                        .any(|net| net.contains(client))
+            }
+            Network::Any => true,
+            Network::Cidr(net) => net.contains(client),
+        })
+    }
+
+    pub fn report(&self) -> Report {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let authority = self.authority.load();
+        Report {
+            connections: self.connections.load(Ordering::Relaxed),
+            inspected: get(&self.totals.inspected),
+            passed: get(&self.totals.passed),
+            blocked: get(&self.totals.blocked),
+            rules: get(&self.rules),
+            scriptlets: self.scriptlets.load(Ordering::Relaxed),
+            ca: Some(CaStatus {
+                fingerprint: authority.fingerprint(),
+                expires: authority.root_expires().max(0) as u64,
+                intermediate_expires: authority.intermediate_expires().max(0) as u64,
+                root_offline: authority.root_is_offline(),
+            }),
+            ca_pem: authority.root_pem(),
+            failures: self.failures.load().to_vec(),
+        }
+    }
+}

@@ -22,7 +22,9 @@ tipiti-api = { path = "crates/tipiti-api", default-features = false }
 
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 arc-swap = "1.9"
+base64 = "0.23"
 bytes = "1.12"
+encoding_rs = "0.8"
 flate2 = "1.1"
 futures-core = { version = "0.3", default-features = false }
 h2 = "0.4"
@@ -53,6 +55,7 @@ toml_edit = "0.25"
 utoipa = "6"
 webpki-roots = "1"
 windows-sys = "0.61"
+x509-parser = "0.18"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
