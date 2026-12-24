@@ -10,9 +10,15 @@ start_service() {
 	# /var is in memory, so lists and logs do not wear out the flash. Lists
 	# are downloaded again after a reboot. The password stays in /etc.
 	procd_set_param command /usr/bin/tipitid --data /etc/tipiti/data --cache /var/lib/tipiti --profile minimal
+	# An upgrade only calls "start", and procd restarts a running service only
+	# when a parameter changed. This one changes with the program.
+	procd_set_param env TIPITI_BUILD="$(md5sum < /usr/bin/tipitid)"
 	procd_set_param respawn 3600 5 0
 	procd_set_param stderr 1
-	procd_set_param reload_signal HUP
-	procd_set_param file /etc/tipiti/tipiti.toml
 	procd_close_instance
+}
+
+# Not "reload_signal": with it, procd would never restart after an upgrade.
+reload_service() {
+	procd_send_signal tipitid
 }
