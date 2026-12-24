@@ -117,10 +117,18 @@ pub async fn run(bootstrap: Bootstrap) -> Result<(), String> {
 /// Like [`run`], with other authorities for origin servers. For tests.
 pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) -> Result<(), String> {
     let ca_directory = PathBuf::from(bootstrap.ca);
-    let authority = Authority::open(&ca_directory, &bootstrap.name)?;
     let (link, mut incoming) = Link::connect(bootstrap.port, bootstrap.token)
         .await
         .map_err(|e| format!("cannot reach the core: {e}"))?;
+    let authority = match Authority::open(&ca_directory, &bootstrap.name) {
+        Ok(authority) => authority,
+        Err(error) => {
+            // The panel should show the reason, so the core has to get it first.
+            let _ = link.send(ToCore::Fatal(error.clone())).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return Err(error);
+        }
+    };
     // The first message always carries the settings.
     let settings = match link::receive(&mut incoming).await {
         Ok(ToProxy::Configure(settings)) => *settings,

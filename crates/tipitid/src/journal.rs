@@ -383,11 +383,9 @@ impl Journal {
             })
             .collect();
         let since = first * 60 * 1_000_000;
-        let (mut blocked, mut domains, mut lists): (
-            HashMap<&str, u32>,
-            HashMap<&str, u32>,
-            HashMap<&str, u32>,
-        ) = Default::default();
+        let mut blocked: HashMap<&str, u32> = HashMap::new();
+        let mut domains: HashMap<&str, u32> = HashMap::new();
+        let mut lists: HashMap<&str, u32> = HashMap::new();
         let mut clients: HashMap<(IpAddr, Option<&str>), u32> = HashMap::new();
         for entry in recent.entries.iter().rev().take_while(|e| e.id >= since) {
             *clients.entry((entry.client, entry.device.as_deref())).or_default() += 1;

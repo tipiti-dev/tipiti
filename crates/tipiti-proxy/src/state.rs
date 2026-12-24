@@ -121,6 +121,7 @@ impl Shared {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let authority = self.authority.load();
         Report {
+            pid: std::process::id(),
             connections: self.connections.load(Ordering::Relaxed),
             inspected: get(&self.totals.inspected),
             passed: get(&self.totals.passed),

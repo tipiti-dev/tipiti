@@ -385,3 +385,97 @@ fn starting_without_a_usable_dns_address_fails() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success() && error.contains(&address.to_string()), "{error}");
 }
+
+#[cfg(feature = "proxy")]
+mod proxy {
+    use super::*;
+
+    fn connect(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        stream.write_all(format!("CONNECT {target} HTTP/1.1\r\nhost: {target}\r\n\r\n").as_bytes()).unwrap();
+        let mut head = [0; 12];
+        stream.read_exact(&mut head).unwrap();
+        String::from_utf8_lossy(&head[9..]).into_owned()
+    }
+
+    fn kill(pid: u64) {
+        let pid = pid.to_string();
+        let status = if cfg!(windows) {
+            Command::new("taskkill").args(["/F", "/PID", &pid]).stdout(Stdio::null()).status()
+        } else {
+            Command::new("kill").args(["-9", &pid]).status()
+        };
+        assert!(status.unwrap().success(), "cannot kill process {pid}");
+    }
+
+    fn proxy(daemon: &Daemon) -> Value {
+        daemon.api("GET", "/proxy", None).json()
+    }
+
+    #[test]
+    fn runs_beside_dns_and_only_when_enabled() {
+        let upstream = FakeUpstream::start();
+        let mut daemon = Daemon::start(&upstream, "");
+        let (port, enroll, test) = (free_port(), free_port(), free_port());
+        assert_eq!(proxy(&daemon)["running"], false);
+        assert_eq!(daemon.api("GET", "/proxy/ca", None).status, 404);
+        assert!(!daemon.directory.join("data/proxy").exists(), "nothing is created before it is needed");
+
+        let enable = |daemon: &Daemon, enabled: bool| {
+            let mut document = daemon.api("GET", "/config", None).json();
+            let config = &mut document["config"];
+            config["proxy"]["enabled"] = json!(enabled);
+            config["proxy"]["bind"] = json!(["127.0.0.1"]);
+            config["proxy"]["port"] = json!(port);
+            config["enroll"]["bind"] = json!(["127.0.0.1"]);
+            config["enroll"]["port"] = json!(enroll);
+            config["enroll"]["test_port"] = json!(test);
+            config["device"] = json!([{ "id": "me", "name": "Me", "match": ["127.0.0.1"], "policy": "default", "level": "inspect" }]);
+            let answer = daemon.api("PUT", "/config", Some(&document));
+            assert_eq!(answer.status, 200, "{}", answer.body);
+        };
+        enable(&daemon, true);
+        // One list and one custom rule set, loaded because a device is inspected.
+        daemon.wait("the proxy", |d| proxy(d)["running"] == true && proxy(d)["rules"].as_u64() > Some(0));
+        let status = proxy(&daemon);
+        assert_eq!(status["error"], Value::Null, "{status}");
+        assert!(status["scriptlets"].as_u64() > Some(5), "{status}");
+        assert!(status["resident"].as_u64() > Some(1 << 20), "{status}");
+
+        // The name is filtered here as well, and nothing local can be reached.
+        assert_eq!(connect(port, "sub.ads.example:443"), "403");
+        assert_eq!(connect(port, &format!("127.0.0.1:{}", daemon.panel)), "502");
+        assert_eq!(connect(port, &format!("localhost:{}", daemon.panel)), "502");
+        assert_eq!(connect(port, "good.example:443"), "200");
+        let log = daemon.api("GET", "/queries?outcome=blocked", None).json();
+        assert_eq!(
+            (&log["entries"][0]["domain"], &log["entries"][0]["kind"]),
+            (&json!("sub.ads.example"), &json!("TLS"))
+        );
+
+        let pem = daemon.api("GET", "/proxy/ca", None);
+        assert!(pem.body.starts_with("-----BEGIN CERTIFICATE-----"), "{}", pem.body);
+        assert_eq!(daemon.api("POST", "/proxy/ca/rotate", None).status, 200);
+        assert_ne!(daemon.api("GET", "/proxy/ca", None).body, pem.body);
+        let page = http(enroll, "GET", "/", &[], None);
+        assert!(page.body.contains(proxy(&daemon)["ca"]["fingerprint"].as_str().unwrap()));
+
+        // DNS does not notice when the process dies, and a new one starts.
+        let old = proxy(&daemon)["pid"].as_u64().unwrap();
+        kill(old);
+        for n in 0..20 {
+            assert_eq!(daemon.resolve(&format!("host{n}.example")), "192.0.2.1");
+        }
+        daemon.wait("a new proxy", |d| {
+            let status = proxy(d);
+            status["running"] == true && status["pid"].as_u64() != Some(old)
+        });
+
+        enable(&daemon, false);
+        daemon.wait("the proxy to end", |d| proxy(d)["running"] == false && proxy(d)["pid"] == 0);
+        for port in [port, enroll, test] {
+            assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "port {port} is still open");
+        }
+    }
+}

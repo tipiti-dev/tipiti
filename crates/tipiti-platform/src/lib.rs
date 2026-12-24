@@ -2,9 +2,11 @@
 //! functions and contain no `cfg(target_os)` of their own.
 
 pub mod files;
+pub mod firewall;
 pub mod interfaces;
 pub mod listen;
 pub mod memory;
 pub mod neighbors;
+pub mod privileges;
 pub mod redirect;
 pub mod udp;

@@ -34,22 +34,24 @@ pub fn targets(list: &[String]) -> Vec<BindTarget> {
     list.iter().filter_map(|t| t.parse().ok()).collect()
 }
 
+/// Socket addresses for a `bind` setting.
+pub fn resolve(bind: &[String], port: u16, addresses: &[InterfaceAddress]) -> Vec<SocketAddr> {
+    let found = resolve_bind(&targets(bind), addresses);
+    found.into_iter().map(|e| interfaces::socket_address(e, port)).collect()
+}
+
 pub fn plan(config: &Config, addresses: &[InterfaceAddress]) -> Plan {
-    let resolve = |bind: &[String], port| {
-        resolve_bind(&targets(bind), addresses)
-            .into_iter()
-            .map(|e| interfaces::socket_address(e, port))
-            .collect()
-    };
+    let panel = &config.panel;
     Plan {
-        dns: resolve(&config.dns.bind, config.dns.port),
-        panel: if config.panel.enabled { resolve(&config.panel.bind, config.panel.port) } else { Vec::new() },
+        dns: resolve(&config.dns.bind, config.dns.port, addresses),
+        panel: if panel.enabled { resolve(&panel.bind, panel.port, addresses) } else { Vec::new() },
     }
 }
 
 /// Whether listeners or access rules depend on interface addresses.
 pub fn follows_interfaces(config: &Config) -> bool {
-    let binds = config.dns.bind.iter().chain(&config.panel.bind);
+    let proxy = [&config.proxy.bind, &config.enroll.bind].into_iter().filter(|_| config.proxy.enabled);
+    let binds = config.dns.bind.iter().chain(&config.panel.bind).chain(proxy.flatten());
     binds.filter_map(|t| t.parse::<BindTarget>().ok()).any(|t| t.is_dynamic())
         || config.dns.allow.iter().chain(&config.panel.allow).any(|n| n == "onlink")
 }

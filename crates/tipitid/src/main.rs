@@ -6,9 +6,17 @@ mod fetch;
 mod journal;
 mod lists;
 mod panel_tls;
+#[cfg(feature = "proxy")]
+mod proxy;
+#[cfg(not(feature = "proxy"))]
+#[path = "proxy_absent.rs"]
+mod proxy;
 mod services;
+#[cfg(feature = "proxy")]
+mod supervisor;
 
 use app::{App, Paths, default_paths};
+use proxy::Launcher;
 use std::{path::Path, process::ExitCode, sync::Arc};
 use tipiti_protocol::{Config, config::Profile};
 
@@ -26,6 +34,7 @@ Options:
   --config <file>     Configuration file
   --data <directory>  Lists, logs and credentials
   --panel <directory> Panel files, for builds without an embedded panel
+  --proxy-data <directory>  Files of the proxy, including the CA key
   --profile <name>    First start only: minimal, standard or full
   --version           Print the version
   --help              Print this text
@@ -35,18 +44,22 @@ struct Arguments {
     paths: Paths,
     profile: Profile,
     command: String,
+    /// Set by the supervisor for the process it starts.
+    supervised: bool,
 }
 
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Arguments>, String> {
     // Builds without the proxy target small devices, so they start small.
     let profile = if cfg!(feature = "standard") { Profile::Standard } else { Profile::Minimal };
-    let mut parsed = Arguments { paths: default_paths(), profile, command: String::new() };
+    let mut parsed = Arguments { paths: default_paths(), profile, command: String::new(), supervised: false };
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("missing value after {argument}"));
         match argument.as_str() {
             "--config" => parsed.paths.config = value()?.into(),
             "--data" => parsed.paths.data = value()?.into(),
             "--panel" => parsed.paths.panel = Some(value()?.into()),
+            "--proxy-data" => parsed.paths.proxy = Some(value()?.into()),
+            "--supervised" => parsed.supervised = true,
             "--profile" => {
                 parsed.profile = match value()?.as_str() {
                     "minimal" => Profile::Minimal,
@@ -83,6 +96,8 @@ fn main() -> ExitCode {
             "" | "run" => run(arguments),
             "check" => check(&arguments.paths.config),
             "set-password" => set_password(&arguments.paths.data),
+            #[cfg(feature = "proxy")]
+            "proxy" => proxy::run_process(),
             other => Err(format!("unknown command: {other:?}; see tipitid --help")),
         },
         Err(error) => Err(error),
@@ -103,7 +118,27 @@ fn check(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Continues as user `tipiti` when started as root and the user exists, so
+/// that no file ends up out of the daemon's reach.
+fn leave_root(paths: &[&Path], config: Option<&Path>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if tipiti_platform::privileges::is_root()
+        && let Some(user) = tipiti_platform::privileges::user("tipiti")
+    {
+        use tipiti_platform::privileges::{become_user, give_config, give_directory};
+        let prepared = paths
+            .iter()
+            .try_for_each(|path| give_directory(path, user))
+            .and_then(|()| config.map_or(Ok(()), |file| give_config(file, user)))
+            .and_then(|()| become_user(user, true));
+        prepared.map_err(|e| format!("cannot continue as user tipiti: {e}"))?;
+    }
+    let _ = (paths, config);
+    Ok(())
+}
+
 fn set_password(data: &Path) -> Result<(), String> {
+    leave_root(&[data], None)?;
     let mut password = String::new();
     std::io::stdin().read_line(&mut password).map_err(|e| e.to_string())?;
     tipiti_platform::files::create_private_directory(data).map_err(|e| e.to_string())?;
@@ -128,6 +163,14 @@ fn workers(config: &Path) -> usize {
 }
 
 fn run(arguments: Arguments) -> Result<(), String> {
+    #[cfg(all(feature = "proxy", target_os = "linux"))]
+    if !arguments.supervised && supervisor::should_supervise() {
+        let forwarded: Vec<String> = std::env::args().skip(1).collect();
+        return supervisor::run(&arguments.paths, &forwarded);
+    }
+    // Without a proxy there is nothing to supervise.
+    #[cfg(not(feature = "proxy"))]
+    leave_root(&[&arguments.paths.data], Some(&arguments.paths.config))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers(&arguments.paths.config))
         // Blocking work is rare: list compilation, password checks, log reads.
@@ -137,13 +180,22 @@ fn run(arguments: Arguments) -> Result<(), String> {
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
     runtime.block_on(async {
-        let app = App::start(arguments.paths, Config::for_profile(arguments.profile)).await?;
+        let launcher = launcher(&arguments).await?;
+        let app = App::start(arguments.paths, Config::for_profile(arguments.profile), launcher).await?;
         app.spawn_background();
         announce(&app);
         wait_for_shutdown(&app).await;
         app.shutdown();
         Ok(())
     })
+}
+
+async fn launcher(arguments: &Arguments) -> Result<Launcher, String> {
+    #[cfg(all(feature = "proxy", target_os = "linux"))]
+    if arguments.supervised {
+        return Launcher::supervised().await;
+    }
+    Ok(Launcher::direct(arguments.paths.proxy(false)))
 }
 
 fn announce(app: &App) {

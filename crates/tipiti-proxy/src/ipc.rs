@@ -70,6 +70,8 @@ pub enum ToCore {
     Hello {
         token: String,
     },
+    /// The proxy cannot work and ends.
+    Fatal(String),
     /// Asks what to do with a connection of `client` to `host`.
     Ask {
         id: u64,
@@ -111,6 +113,7 @@ pub struct Decision {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
+    pub pid: u32,
     pub connections: u32,
     pub inspected: u64,
     pub passed: u64,

@@ -1,0 +1,842 @@
+//! The core's side of the proxy: runs the process, answers its questions and
+//! records what it reports. DNS does not depend on anything here.
+
+use crate::{
+    journal::{Journal, ProxyEntry, unix_seconds},
+    lists::Lists,
+    services::{on_link, resolve},
+    supervisor::{Abilities, Request},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tipiti_dns::Resolver;
+use tipiti_platform::firewall::{DeviceRule, Plan};
+use tipiti_policy::Action as PolicyAction;
+use tipiti_protocol::{
+    api::{Outcome, PassthroughPair, ProxyStatus, Reason},
+    config::{Config, Level},
+    net::{InterfaceAddress, canonical},
+};
+use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, Settings, ToCore, ToProxy};
+use tokio::{
+    io::{AsyncWriteExt, BufReader},
+    net::{TcpListener, tcp::OwnedReadHalf},
+    sync::{Notify, mpsc, watch},
+    time::{sleep, timeout},
+};
+
+pub const IS_BUILT: bool = true;
+
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// A proxy that is silent for this long gets no more redirected traffic ...
+const STALE: Duration = Duration::from_secs(4);
+/// ... and after this long it is replaced.
+const HUNG: Duration = Duration::from_secs(10);
+/// How often redirection is renewed. With `STALE` and the expiry of the rules,
+/// a frozen proxy costs devices less than ten seconds.
+const RENEWAL: Duration = Duration::from_secs(1);
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+/// Failed handshakes before a host is no longer inspected for a device. One
+/// may be an accident, such as a page that was closed early.
+const FAILURES: u32 = 2;
+const FAILURE_WINDOW: u64 = 600;
+const MAX_PAIRS: usize = 1024;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The proxy's instructions, as the one line it reads from standard input.
+pub fn bootstrap_line(bootstrap: &Bootstrap) -> String {
+    serde_json::to_string(bootstrap).unwrap_or_default() + "\n"
+}
+
+/// The `proxy` command: runs the proxy process itself.
+pub fn run_process() -> Result<(), String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the instructions: {e}"))?;
+    let bootstrap: Bootstrap =
+        serde_json::from_str(&line).map_err(|_| "the proxy is started by tipitid, not by hand".to_owned())?;
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(2)
+        .thread_keep_alive(Duration::from_secs(5))
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the runtime: {e}"))?;
+    runtime.block_on(tipiti_proxy::run(bootstrap))
+}
+
+/// Starts and stops the process, directly or through the supervisor.
+pub enum Launcher {
+    Direct {
+        ca: PathBuf,
+        child: Mutex<Option<tokio::process::Child>>,
+    },
+    /// Only Linux has a supervisor.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "there is no supervisor here"))]
+    Supervised {
+        abilities: Abilities,
+        requests: mpsc::Sender<Request>,
+        exit: Arc<Mutex<Option<String>>>,
+        redirect: Arc<Mutex<Option<String>>>,
+    },
+}
+
+impl Launcher {
+    pub fn direct(ca: PathBuf) -> Self {
+        Self::Direct { ca, child: Mutex::default() }
+    }
+
+    /// Talks to the supervisor over standard input.
+    #[cfg(target_os = "linux")]
+    pub async fn supervised() -> Result<Self, String> {
+        use std::os::{fd::AsFd, unix::net::UnixStream as StdStream};
+        let failed = |e: std::io::Error| format!("cannot reach the supervisor: {e}");
+        let stream = StdStream::from(std::io::stdin().as_fd().try_clone_to_owned().map_err(failed)?);
+        stream.set_nonblocking(true).map_err(failed)?;
+        let (mut reader, mut writer) = tokio::net::UnixStream::from_std(stream).map_err(failed)?.into_split();
+        use crate::supervisor::Event;
+        let Event::Ready(abilities) =
+            ipc::read(&mut reader, crate::supervisor::MAX_MESSAGE).await.map_err(failed)?
+        else {
+            return Err("the supervisor did not introduce itself".into());
+        };
+        let (requests, mut queue) = mpsc::channel::<Request>(16);
+        tokio::spawn(async move {
+            while let Some(request) = queue.recv().await {
+                if ipc::write(&mut writer, &request).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let (exit, redirect) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let (last_exit, last_redirect) = (exit.clone(), redirect.clone());
+        tokio::spawn(async move {
+            while let Ok(event) = ipc::read(&mut reader, crate::supervisor::MAX_MESSAGE).await {
+                match event {
+                    Event::ProxyExited(status) => *lock(&last_exit) = Some(status),
+                    Event::Redirect(error) => *lock(&last_redirect) = error,
+                    Event::Ready(_) => {}
+                }
+            }
+        });
+        Ok(Self::Supervised { abilities, requests, exit, redirect })
+    }
+
+    pub fn abilities(&self) -> Abilities {
+        match self {
+            Self::Direct { .. } => Abilities::default(),
+            Self::Supervised { abilities, .. } => abilities.clone(),
+        }
+    }
+
+    async fn start(&self, port: u16, token: String, name: String) -> Result<(), String> {
+        match self {
+            Self::Supervised { requests, exit, .. } => {
+                *lock(exit) = None;
+                let request = Request::StartProxy { port, token, name };
+                requests.send(request).await.map_err(|_| "the supervisor is gone".to_owned())
+            }
+            Self::Direct { ca, child } => {
+                let failed = |e: std::io::Error| format!("cannot start the proxy process: {e}");
+                let mut command = tokio::process::Command::new(std::env::current_exe().map_err(failed)?);
+                command.arg("proxy").stdin(std::process::Stdio::piped()).kill_on_drop(true);
+                let mut process = command.spawn().map_err(failed)?;
+                let ca = ca.to_string_lossy().into_owned();
+                let line = bootstrap_line(&Bootstrap { port, token, ca, name });
+                if let Some(mut stdin) = process.stdin.take() {
+                    stdin.write_all(line.as_bytes()).await.map_err(failed)?;
+                }
+                *lock(child) = Some(process);
+                Ok(())
+            }
+        }
+    }
+
+    async fn stop(&self) {
+        match self {
+            Self::Supervised { requests, .. } => {
+                let _ = requests.send(Request::StopRedirect).await;
+                let _ = requests.send(Request::StopProxy).await;
+            }
+            Self::Direct { child, .. } => {
+                let process = lock(child).take();
+                if let Some(mut process) = process {
+                    let _ = process.kill().await;
+                }
+            }
+        }
+    }
+
+    /// How the process ended, if it did.
+    fn exit(&self) -> Option<String> {
+        match self {
+            Self::Supervised { exit, .. } => lock(exit).clone(),
+            Self::Direct { child, .. } => {
+                lock(child).as_mut().and_then(|c| c.try_wait().ok().flatten()).map(|s| s.to_string())
+            }
+        }
+    }
+
+    /// Installs or renews the redirection.
+    fn redirect(&self, plan: Option<&Plan>) {
+        if let Self::Supervised { requests, .. } = self {
+            let request = plan.map_or(Request::StopRedirect, |p| Request::Redirect(p.clone()));
+            // When the supervisor is that far behind, expiry is the right result.
+            let _ = requests.try_send(request);
+        }
+    }
+
+    fn redirect_error(&self) -> Option<String> {
+        match self {
+            Self::Supervised { redirect, .. } => lock(redirect).clone(),
+            Self::Direct { .. } => None,
+        }
+    }
+}
+
+/// What the running proxy should look like.
+#[derive(Clone, Debug, PartialEq)]
+struct Wanted {
+    settings: Settings,
+    redirect: Option<Plan>,
+}
+
+#[derive(Default)]
+struct State {
+    connected: bool,
+    error: Option<String>,
+    report: Report,
+    outgoing: Option<mpsc::Sender<ToProxy>>,
+    redirecting: bool,
+}
+
+pub struct ProxyModule {
+    launcher: Launcher,
+    resolver: Arc<Resolver>,
+    journal: Arc<Journal>,
+    wanted: watch::Sender<Option<Wanted>>,
+    state: Mutex<State>,
+    pairs: Mutex<Passthrough>,
+    /// Addresses of this machine, which the proxy must not connect to.
+    own_addresses: RwLock<HashSet<IpAddr>>,
+    pub rules_changed: Notify,
+    needs_rules: AtomicBool,
+    resources: PathBuf,
+}
+
+/// Devices and hosts that are not inspected because they refuse our certificate.
+struct Passthrough {
+    file: PathBuf,
+    pairs: Vec<PassthroughPair>,
+    failures: HashMap<(String, String), (u32, u64)>,
+}
+
+impl Passthrough {
+    fn open(file: PathBuf) -> Self {
+        let pairs =
+            std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { file, pairs, failures: HashMap::new() }
+    }
+
+    fn contains(&self, device: &str, host: &str) -> bool {
+        self.pairs.iter().any(|p| p.host == host && p.device == device)
+    }
+
+    fn save(&self) {
+        let bytes = serde_json::to_vec(&self.pairs).unwrap_or_default();
+        if let Err(error) = tipiti_platform::files::write_atomic(&self.file, &bytes) {
+            eprintln!("tipitid: cannot write {}: {error}", self.file.display());
+        }
+    }
+
+    fn failed(&mut self, device: String, host: String, now: u64) {
+        if self.contains(&device, &host) {
+            return;
+        }
+        if self.failures.len() >= MAX_PAIRS {
+            self.failures.clear();
+        }
+        let (count, since) = self.failures.entry((device.clone(), host.clone())).or_insert((0, now));
+        if now.saturating_sub(*since) > FAILURE_WINDOW {
+            (*count, *since) = (0, now);
+        }
+        *count += 1;
+        if *count < FAILURES {
+            return;
+        }
+        self.failures.remove(&(device.clone(), host.clone()));
+        if self.pairs.len() >= MAX_PAIRS {
+            self.pairs.remove(0);
+        }
+        self.pairs.push(PassthroughPair { device, host, since: now });
+        self.save();
+    }
+}
+
+/// Destinations that belong to this machine or to no one in particular. A
+/// client could otherwise reach services that listen only locally.
+fn is_reachable(ip: IpAddr, own: &HashSet<IpAddr>) -> bool {
+    let ip = canonical(ip);
+    let is_special = match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast() || v4.octets()[0] == 0,
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    !(is_special || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || own.contains(&ip))
+}
+
+/// The devices to redirect, in the order in which devices are identified.
+fn redirect_plan(config: &Config) -> Option<Plan> {
+    if !config.transparent.enabled {
+        return None;
+    }
+    let is_mac = |text: &str| tipiti_protocol::net::parse_mac(text).is_some();
+    let prefix = |text: &str| text.split_once('/').and_then(|(_, p)| p.parse::<u8>().ok());
+    let mut rules = Vec::new();
+    for device in &config.device {
+        let redirect = device.level.unwrap_or(config.proxy.default_level) != Level::Dns;
+        for matches in &device.matches {
+            let order = match prefix(matches) {
+                _ if is_mac(matches) => 1,
+                None => 0,
+                Some(prefix) => 200 - u16::from(prefix),
+            };
+            rules.push((order, DeviceRule { matches: matches.clone(), redirect }));
+        }
+    }
+    rules.sort_by_key(|(order, _)| *order);
+    Some(Plan {
+        interfaces: config.transparent.interfaces.clone(),
+        port: config.transparent.port,
+        rules: rules.into_iter().map(|(_, rule)| rule).collect(),
+        others: config.proxy.default_level != Level::Dns,
+    })
+}
+
+fn wanted(config: &Config, addresses: &[InterfaceAddress], can_redirect: bool) -> Option<Wanted> {
+    let proxy = &config.proxy;
+    if !proxy.enabled {
+        return None;
+    }
+    let enroll =
+        |port| if config.enroll.enabled { resolve(&config.enroll.bind, port, addresses) } else { Vec::new() };
+    let redirect = redirect_plan(config).filter(|_| can_redirect);
+    // The kernel redirects to whatever address the interface has.
+    let any = |port| vec![SocketAddr::from(([0, 0, 0, 0], port)), SocketAddr::from(([0u16; 8], port))];
+    let settings = Settings {
+        name: config.server.name.clone(),
+        explicit: resolve(&proxy.bind, proxy.port, addresses),
+        transparent: redirect.as_ref().map_or_else(Vec::new, |plan| any(plan.port)),
+        enroll: enroll(config.enroll.port),
+        enroll_test: enroll(config.enroll.test_port),
+        proxy_port: proxy.port,
+        enroll_test_port: config.enroll.test_port,
+        allow: config.dns.allow.clone(),
+        on_link: on_link(addresses).iter().map(ToString::to_string).collect(),
+        max_connections: proxy.max_connections,
+        over_limit: proxy.over_limit,
+        body_buffer: proxy.body_buffer.bytes(),
+        cosmetics: proxy.cosmetics,
+        scriptlets: proxy.scriptlets,
+        full_urls: config.log.full_urls,
+    };
+    Some(Wanted { settings, redirect })
+}
+
+fn random_token() -> String {
+    (0..4).map(|_| format!("{:016x}", tipiti_dns::transport::random())).collect()
+}
+
+impl ProxyModule {
+    pub fn new(launcher: Launcher, resolver: Arc<Resolver>, journal: Arc<Journal>, data: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            launcher,
+            resolver,
+            journal,
+            wanted: watch::Sender::new(None),
+            state: Mutex::default(),
+            pairs: Mutex::new(Passthrough::open(data.join("passthrough.json"))),
+            own_addresses: RwLock::default(),
+            rules_changed: Notify::new(),
+            needs_rules: AtomicBool::new(false),
+            resources: data.join("resources.json"),
+        })
+    }
+
+    pub fn abilities(&self) -> Abilities {
+        self.launcher.abilities()
+    }
+
+    /// Moves the proxy to a configuration; returns at once.
+    pub fn configure(&self, config: &Config, addresses: &[InterfaceAddress]) {
+        *self.own_addresses.write().unwrap_or_else(PoisonError::into_inner) =
+            addresses.iter().map(|a| canonical(a.address)).collect();
+        // The URL engine needs much memory, so it loads only for devices that use it.
+        let inspects = config.device.iter().any(|d| d.level == Some(Level::Inspect));
+        self.needs_rules.store(inspects, Ordering::Relaxed);
+        let new = wanted(config, addresses, self.launcher.abilities().firewall);
+        self.wanted.send_if_modified(|current| {
+            let is_changed = *current != new;
+            *current = new;
+            is_changed
+        });
+        self.rules_changed.notify_one();
+    }
+
+    pub fn status(&self) -> ProxyStatus {
+        let state = lock(&self.state);
+        let report = &state.report;
+        let mut error = state.error.clone();
+        if error.is_none() && !report.failures.is_empty() {
+            error = Some(report.failures.join("; "));
+        }
+        if state.redirecting && error.is_none() {
+            error = self.launcher.redirect_error();
+        }
+        ProxyStatus {
+            running: state.connected,
+            error,
+            pid: report.pid,
+            resident: if state.connected { tipiti_platform::memory::resident(Some(report.pid)) } else { 0 },
+            connections: report.connections,
+            inspected: report.inspected,
+            passed: report.passed,
+            blocked: report.blocked,
+            rules: report.rules,
+            scriptlets: report.scriptlets,
+            ca: report.ca.clone(),
+            passthrough: lock(&self.pairs).pairs.clone(),
+            transparent: state.redirecting && self.launcher.redirect_error().is_none(),
+        }
+    }
+
+    /// Problems for the overview page.
+    pub fn warnings(&self, config: &Config) -> Vec<String> {
+        if !config.proxy.enabled {
+            return Vec::new();
+        }
+        let status = self.status();
+        let mut warnings = Vec::new();
+        if config.transparent.enabled && !self.abilities().firewall {
+            warnings.push(
+                "Transparent mode is off: it needs Linux, nftables and a daemon started as root".to_owned(),
+            );
+        }
+        if let Some(error) = status.error {
+            warnings.push(format!("Proxy: {error}"));
+        }
+        warnings
+    }
+
+    pub fn ca_pem(&self) -> Option<String> {
+        Some(lock(&self.state).report.ca_pem.clone()).filter(|pem| !pem.is_empty())
+    }
+
+    pub async fn rotate_ca(&self) -> Result<(), String> {
+        let outgoing = lock(&self.state).outgoing.clone().ok_or("the proxy is not running")?;
+        let old = self.ca_pem();
+        outgoing.send(ToProxy::RotateCa).await.map_err(|_| "the proxy is not running")?;
+        // The new certificate arrives with the next report.
+        for _ in 0..50 {
+            if self.ca_pem() != old {
+                lock(&self.pairs).failures.clear();
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        Err("the proxy did not confirm the new certificate in time".into())
+    }
+
+    pub fn clear_passthrough(&self) {
+        let mut pairs = lock(&self.pairs);
+        pairs.pairs.clear();
+        pairs.failures.clear();
+        pairs.save();
+    }
+
+    /// Keeps the process as configured, forever.
+    pub async fn run(
+        self: Arc<Self>,
+        lists: Arc<Lists>,
+        settings: impl Fn() -> Arc<Config> + Send + Sync + 'static,
+    ) {
+        let settings: Arc<dyn Fn() -> Arc<Config> + Send + Sync> = Arc::new(settings);
+        let mut changes = self.wanted.subscribe();
+        let mut retry = FIRST_RETRY;
+        loop {
+            if changes.wait_for(Option::is_some).await.is_err() {
+                return;
+            }
+            let started = Instant::now();
+            let result = self.session(&mut changes, &lists, &settings).await;
+            self.launcher.stop().await;
+            let was_healthy = started.elapsed() > Duration::from_secs(60);
+            let is_wanted = changes.borrow().is_some();
+            {
+                let mut state = lock(&self.state);
+                let error = result.err().filter(|_| is_wanted);
+                if let Some(error) = &error {
+                    eprintln!("tipitid: {error}");
+                }
+                *state = State { error, ..State::default() };
+            }
+            if is_wanted {
+                retry = if was_healthy { FIRST_RETRY } else { (retry * 2).min(MAX_RETRY) };
+                let _ = timeout(retry, changes.wait_for(Option::is_none)).await;
+            }
+        }
+    }
+
+    /// One life of the process. Ends without error when it is no longer wanted.
+    async fn session(
+        self: &Arc<Self>,
+        changes: &mut watch::Receiver<Option<Wanted>>,
+        lists: &Arc<Lists>,
+        settings: &Arc<dyn Fn() -> Arc<Config> + Send + Sync>,
+    ) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("cannot listen for the proxy process: {e}");
+        let Some(mut current) = changes.borrow_and_update().clone() else { return Ok(()) };
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(failed)?;
+        let port = listener.local_addr().map_err(failed)?.port();
+        let token = random_token();
+        self.launcher.start(port, token.clone(), current.settings.name.clone()).await?;
+        let accepted = timeout(START_TIMEOUT, accept(&listener, &token)).await;
+        let Ok((reader, mut writer)) = accepted else {
+            let reason = self.launcher.exit().unwrap_or_else(|| "no connection within 10 seconds".into());
+            return Err(format!("the proxy process did not start: {reason}"));
+        };
+        drop(listener);
+
+        let (outgoing, mut queue) = mpsc::channel::<ToProxy>(256);
+        let writing = tokio::spawn(async move {
+            while let Some(message) = queue.recv().await {
+                if ipc::write(&mut writer, &message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let _stop_writing = AbortOnDrop(writing);
+        let (sender, mut incoming) = mpsc::channel::<ToCore>(256);
+        let reading = tokio::spawn(async move {
+            let mut reader = BufReader::new(reader);
+            while let Ok(message) = ipc::read(&mut reader, ipc::MAX_TO_CORE).await {
+                if sender.send(message).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let _stop_reading = AbortOnDrop(reading);
+
+        let ended = "the proxy process ended unexpectedly";
+        let send = async |message| outgoing.send(message).await.map_err(|_| ended.to_owned());
+        send(ToProxy::Configure(Box::new(current.settings.clone()))).await?;
+        lock(&self.state).outgoing = Some(outgoing.clone());
+        let mut sent_rules = None;
+        self.rules_changed.notify_one();
+        let mut last_report = Instant::now();
+        let mut ticks = tokio::time::interval(RENEWAL);
+        loop {
+            tokio::select! {
+                message = incoming.recv() => match message {
+                    Some(ToCore::Status(report)) => {
+                        last_report = Instant::now();
+                        let mut state = lock(&self.state);
+                        (state.report, state.connected, state.error) = (*report, true, None);
+                    }
+                    Some(ToCore::Fatal(error)) => return Err(format!("the proxy cannot work: {error}")),
+                    Some(message) => self.handle(message, &outgoing),
+                    None => {
+                        // The exit status takes a moment to arrive.
+                        sleep(Duration::from_millis(100)).await;
+                        let status = self.launcher.exit().map_or(String::new(), |s| format!(": {s}"));
+                        return Err(format!("{ended}{status}"));
+                    }
+                },
+                changed = changes.changed() => {
+                    let new = changes.borrow_and_update().clone();
+                    let Some(new) = new.filter(|_| changed.is_ok()) else { return Ok(()) };
+                    if new.settings != current.settings {
+                        send(ToProxy::Configure(Box::new(new.settings.clone()))).await?;
+                    }
+                    if new.redirect.is_none() && current.redirect.is_some() {
+                        self.launcher.redirect(None);
+                    }
+                    current = new;
+                }
+                () = self.rules_changed.notified() => {
+                    let new = self.rules(lists, &settings());
+                    if sent_rules.as_ref() != Some(&new) {
+                        tokio::spawn(send_rules(new.clone(), outgoing.clone()));
+                        sent_rules = Some(new);
+                    }
+                }
+                _ = ticks.tick() => {
+                    let silence = last_report.elapsed();
+                    if silence > HUNG {
+                        return Err("the proxy process stopped responding".into());
+                    }
+                    let is_ready = lock(&self.state).connected && silence < STALE;
+                    let plan = current.redirect.as_ref().filter(|_| is_ready);
+                    if let Some(plan) = plan {
+                        self.launcher.redirect(Some(plan));
+                    }
+                    lock(&self.state).redirecting = plan.is_some();
+                }
+            }
+        }
+    }
+
+    fn handle(self: &Arc<Self>, message: ToCore, outgoing: &mpsc::Sender<ToProxy>) {
+        match message {
+            ToCore::Ask { id, client, host, resolve, filter, secure } => {
+                let (module, outgoing) = (self.clone(), outgoing.clone());
+                tokio::spawn(async move {
+                    let decision = module.decide(client, &host, resolve, filter, secure).await;
+                    let _ = outgoing.send(ToProxy::Decision { id, decision }).await;
+                });
+            }
+            ToCore::HandshakeFailed { client, host } => {
+                let device = self.device(client);
+                lock(&self.pairs).failed(device, host, unix_seconds());
+            }
+            ToCore::Blocked { client, host, rule, url } => {
+                let reason = Some(Reason { lists: vec!["url".into()], rule });
+                self.log(client, host, "HTTP", Outcome::Blocked, 0, reason, url);
+            }
+            ToCore::Hello { .. } | ToCore::Status(_) | ToCore::Fatal(_) => {}
+        }
+    }
+
+    /// The device id, or the address of a client without one.
+    fn device(&self, client: IpAddr) -> String {
+        let who = self.resolver.identify(client);
+        let filter = self.resolver.filter();
+        filter.policy.device_id(who).map_or_else(|| canonical(client).to_string(), str::to_owned)
+    }
+
+    async fn decide(
+        &self,
+        client: IpAddr,
+        host: &str,
+        resolve: bool,
+        filtered: bool,
+        secure: bool,
+    ) -> Decision {
+        let started = Instant::now();
+        let host = tipiti_policy::normalize_host(host);
+        let filter = self.resolver.filter();
+        let who = self.resolver.identify(client);
+        let verdict = self.resolver.decide(&filter, who, host.as_bytes());
+        let failed_before = lock(&self.pairs).contains(&self.device(client), &host);
+        let is_off = !filter.enabled || self.resolver.paused_seconds() > 0;
+        let action = if resolve && verdict.is_blocked() {
+            // The proxy resolves names for its clients, so it must not be a
+            // way around the DNS filter, whatever the level of the device.
+            Action::Block
+        } else if !filtered || is_off {
+            Action::Pass
+        } else {
+            match filter.policy.connection(who, verdict, host.as_bytes(), failed_before) {
+                PolicyAction::Block => Action::Block,
+                PolicyAction::Passthrough => Action::Pass,
+                PolicyAction::Inspect => Action::Inspect,
+            }
+        };
+        let mut addresses = Vec::new();
+        if resolve && action != Action::Block {
+            addresses = self.resolver.addresses(&host).await;
+            let own = self.own_addresses.read().unwrap_or_else(PoisonError::into_inner);
+            addresses.retain(|ip| is_reachable(*ip, &own));
+        }
+        let (outcome, reason) = match action {
+            Action::Block => (Outcome::Blocked, filter.policy.reason(&filter.rules, verdict, &host)),
+            Action::Pass => (Outcome::Passed, None),
+            Action::Inspect => (Outcome::Inspected, None),
+        };
+        let duration = started.elapsed().as_micros() as u32;
+        self.log(client, host, if secure { "TLS" } else { "HTTP" }, outcome, duration, reason, None);
+        Decision { action, addresses }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one call per field of the entry reads best")]
+    fn log(
+        &self,
+        client: IpAddr,
+        host: String,
+        kind: &'static str,
+        outcome: Outcome,
+        duration_us: u32,
+        reason: Option<Reason>,
+        url: Option<String>,
+    ) {
+        let who = self.resolver.identify(client);
+        let device = self.resolver.filter().policy.device_id(who).map(str::to_owned);
+        self.journal.proxy(ProxyEntry { client, device, host, kind, outcome, duration_us, reason, url });
+    }
+
+    fn rules(&self, lists: &Lists, config: &Config) -> Rules {
+        if !self.needs_rules.load(Ordering::Relaxed) || !config.filter.enabled {
+            return Rules::default();
+        }
+        let stamp = |path: PathBuf| {
+            let metadata = std::fs::metadata(&path).ok()?;
+            Some((path, metadata.len(), metadata.modified().ok()))
+        };
+        Rules {
+            files: lists.files(config).into_iter().filter_map(stamp).collect(),
+            custom: config.filter.rules.join("\n"),
+            resources: stamp(self.resources.clone()),
+        }
+    }
+}
+
+type Stamp = (PathBuf, u64, Option<std::time::SystemTime>);
+
+/// Identifies a set of rules without holding the lists in memory.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Rules {
+    files: Vec<Stamp>,
+    custom: String,
+    resources: Option<Stamp>,
+}
+
+/// Sends the lists one at a time, so only one is in memory here.
+async fn send_rules(rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
+    async fn read(path: PathBuf) -> String {
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
+        String::from_utf8_lossy(&bytes.ok().and_then(Result::ok).unwrap_or_default()).into_owned()
+    }
+    let resources = match rules.resources {
+        Some((path, ..)) => Some(read(path).await),
+        None => None,
+    };
+    let begin = ToProxy::BeginRules { lists: rules.files.len() + 1, resources };
+    if outgoing.send(begin).await.is_err() || outgoing.send(ToProxy::List(rules.custom)).await.is_err() {
+        return;
+    }
+    for (path, ..) in rules.files {
+        if outgoing.send(ToProxy::List(read(path).await)).await.is_err() {
+            return;
+        }
+    }
+    tipiti_platform::memory::trim();
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Waits for the process that knows the token. Other local programs can reach
+/// the port as well, so everyone else is turned away.
+async fn accept(listener: &TcpListener, token: &str) -> (OwnedReadHalf, tokio::net::tcp::OwnedWriteHalf) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let (mut reader, writer) = stream.into_split();
+        let hello = timeout(Duration::from_secs(2), ipc::read::<ToCore>(&mut reader, 1024)).await;
+        if matches!(hello, Ok(Ok(ToCore::Hello { token: given })) if tipiti_api::auth::same(&given, token)) {
+            return (reader, writer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tipiti_protocol::config::DeviceConfig;
+
+    fn device(matches: &[&str], level: Option<Level>) -> DeviceConfig {
+        let matches = matches.iter().map(ToString::to_string).collect();
+        DeviceConfig { id: "a".into(), matches, level, ..DeviceConfig::default() }
+    }
+
+    #[test]
+    fn redirection_follows_device_identification() {
+        let mut config = Config::default();
+        assert_eq!(redirect_plan(&config), None);
+        config.transparent.enabled = true;
+        config.transparent.interfaces = vec!["br-lan".into()];
+        config.proxy.default_level = Level::Dns;
+        config.device = vec![
+            device(&["192.168.0.0/16", "192.168.1.0/24"], Some(Level::Connection)),
+            device(&["aa:bb:cc:dd:ee:ff"], None),
+            device(&["192.168.1.7"], Some(Level::Inspect)),
+        ];
+        let plan = redirect_plan(&config).unwrap();
+        let rules: Vec<_> = plan.rules.iter().map(|r| (r.matches.as_str(), r.redirect)).collect();
+        assert_eq!(
+            rules,
+            [
+                ("192.168.1.7", true),
+                ("aa:bb:cc:dd:ee:ff", false),
+                ("192.168.1.0/24", true),
+                ("192.168.0.0/16", true)
+            ]
+        );
+        assert!(!plan.others);
+        config.proxy.enabled = true;
+        assert!(wanted(&config, &[], false).unwrap().settings.transparent.is_empty());
+        assert_eq!(wanted(&config, &[], true).unwrap().settings.transparent.len(), 2);
+        config.proxy.enabled = false;
+        assert_eq!(wanted(&config, &[], true), None);
+    }
+
+    #[test]
+    fn local_services_are_out_of_reach() {
+        let own = HashSet::from([IpAddr::from([192, 168, 1, 1])]);
+        for (address, expected) in [
+            ("127.0.0.1", false),
+            ("::ffff:127.0.0.1", false),
+            ("0.0.0.0", false),
+            ("169.254.169.254", false),
+            ("192.168.1.1", false),
+            ("::1", false),
+            ("fe80::1", false),
+            ("ff02::1", false),
+            ("192.168.1.2", true),
+            ("93.184.216.34", true),
+        ] {
+            assert_eq!(is_reachable(address.parse().unwrap(), &own), expected, "{address}");
+        }
+    }
+
+    #[test]
+    fn repeated_failures_stop_inspection_and_survive_a_restart() {
+        let file = std::env::temp_dir().join(format!("tipitid-pairs-{}.json", std::process::id()));
+        let mut pairs = Passthrough::open(file.clone());
+        let fail = |pairs: &mut Passthrough, now| pairs.failed("tv".into(), "pinned.example".into(), now);
+        fail(&mut pairs, 0);
+        fail(&mut pairs, FAILURE_WINDOW + 1);
+        assert!(!pairs.contains("tv", "pinned.example"), "old failures do not count");
+        fail(&mut pairs, FAILURE_WINDOW + 2);
+        assert!(pairs.contains("tv", "pinned.example"));
+        assert!(!pairs.contains("phone", "pinned.example"));
+        assert!(Passthrough::open(file.clone()).contains("tv", "pinned.example"));
+        for n in 0..MAX_PAIRS + 5 {
+            for now in [0, 1] {
+                pairs.failed("tv".into(), format!("{n}.example"), now);
+            }
+        }
+        assert_eq!(pairs.pairs.len(), MAX_PAIRS);
+        std::fs::remove_file(file).unwrap();
+    }
+}

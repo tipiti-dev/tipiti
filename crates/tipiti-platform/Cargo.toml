@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 if-addrs.workspace = true
 quinn-udp.workspace = true
+serde.workspace = true
 socket2.workspace = true
 tipiti-protocol.workspace = true
 tokio.workspace = true

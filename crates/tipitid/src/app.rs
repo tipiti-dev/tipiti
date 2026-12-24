@@ -6,6 +6,7 @@ use crate::{
     journal::Journal,
     lists::Lists,
     panel_tls,
+    proxy::{self, Launcher, ProxyModule},
     services::{self, Services},
 };
 use std::{
@@ -38,6 +39,21 @@ pub struct Paths {
     pub data: PathBuf,
     /// Panel files of a separate package, for builds without an embedded panel.
     pub panel: Option<PathBuf>,
+    /// Files of the proxy process, above all the CA key.
+    pub proxy: Option<PathBuf>,
+}
+
+impl Paths {
+    /// When the proxy has its own user, its directory cannot be inside the
+    /// data directory: whoever owns the parent can replace what is in it.
+    pub fn proxy(&self, is_isolated: bool) -> PathBuf {
+        let beside = || {
+            let mut path = self.data.clone().into_os_string();
+            path.push("-proxy");
+            path.into()
+        };
+        self.proxy.clone().unwrap_or_else(|| if is_isolated { beside() } else { self.data.join("proxy") })
+    }
 }
 
 pub struct App {
@@ -49,7 +65,8 @@ pub struct App {
     listeners: RwLock<Vec<ListenerStatus>>,
     pub resolver: Arc<Resolver>,
     pub journal: Arc<Journal>,
-    pub lists: Lists,
+    pub lists: Arc<Lists>,
+    proxy: Arc<ProxyModule>,
     pub auth: Arc<Auth>,
     panel: OnceLock<Arc<Panel<App>>>,
     slots: Arc<TcpSlots>,
@@ -88,7 +105,7 @@ impl From<ConfigError> for ApiFailure {
 
 impl App {
     /// Loads everything and binds the listeners. `initial` is written on first start.
-    pub async fn start(paths: Paths, initial: Config) -> Result<Arc<Self>, String> {
+    pub async fn start(paths: Paths, initial: Config, launcher: Launcher) -> Result<Arc<Self>, String> {
         tipiti_platform::files::create_private_directory(&paths.data)
             .map_err(|e| format!("cannot create {}: {e}", paths.data.display()))?;
         let file = ConfigFile::new(&paths.config);
@@ -105,6 +122,7 @@ impl App {
         )?;
         let auth =
             Auth::open(paths.data.join("auth.json")).map_err(|e| format!("cannot read auth.json: {e}"))?;
+        let proxy = ProxyModule::new(launcher, resolver.clone(), journal.clone(), &paths.data);
         let app = Arc::new(Self {
             file,
             document: RwLock::new(Arc::new(document)),
@@ -112,7 +130,8 @@ impl App {
             listeners: RwLock::default(),
             resolver,
             journal,
-            lists,
+            lists: Arc::new(lists),
+            proxy,
             auth: Arc::new(auth),
             panel: OnceLock::new(),
             slots: Arc::default(),
@@ -170,6 +189,7 @@ impl App {
         let plan = services::plan(config, &addresses);
         let (statuses, issues) = services.apply(&plan, &self.resolver, &self.slots, panel).await;
         write(&self.listeners, statuses);
+        self.proxy.configure(config, &addresses);
         self.write_local_access(services.local_panel());
         Ok(issues)
     }
@@ -288,6 +308,10 @@ impl App {
         });
 
         let app = self.clone();
+        let (module, lists) = (self.proxy.clone(), self.lists.clone());
+        tokio::spawn(module.run(lists, move || app.settings()));
+
+        let app = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(PROBE_INTERVAL).await;
@@ -327,6 +351,7 @@ impl App {
             // The configuration may have changed while the lists compiled.
             let _services = self.services.lock().await;
             self.resolver.set_filter(filter(&self.settings(), set));
+            self.proxy.rules_changed.notify_one();
         }
     }
 
@@ -352,6 +377,10 @@ impl App {
             ("limits.tcp_connections", self.slots.used().into(), limits.tcp_connections.into()),
             ("limits.inflight", self.resolver.inflight().into(), limits.inflight.into()),
         ];
+        if config.proxy.enabled {
+            let used = self.proxy.status().connections;
+            uses.push(("proxy.max_connections", used.into(), config.proxy.max_connections.into()));
+        }
         if limits.log_disk.bytes() > 0 {
             uses.push(("limits.log_disk", self.journal.disk_used(), limits.log_disk.bytes()));
         }
@@ -361,6 +390,7 @@ impl App {
     fn warnings(&self, config: &Config, memory: &MemoryUse) -> Vec<String> {
         let mut warnings = self.listener_warnings();
         warnings.extend(self.lists.warnings(config));
+        warnings.extend(self.proxy.warnings(config));
         let limits = &config.limits;
         let total = limits.dns_cache.bytes() + limits.lists.bytes() + limits.log_memory.bytes();
         // Part of the limits is already in use and counted as unavailable.
@@ -402,11 +432,12 @@ impl Backend for App {
     }
 
     fn capabilities(&self) -> Capabilities {
+        let abilities = self.proxy.abilities();
         Capabilities {
-            proxy: false,
+            proxy: proxy::IS_BUILT,
             quic: cfg!(feature = "quic"),
-            transparent: false,
-            isolated_ca: false,
+            transparent: abilities.firewall,
+            isolated_ca: abilities.isolated_ca,
             mac_matching: neighbors::SUPPORTED,
             platform: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
         }
@@ -601,19 +632,20 @@ impl Backend for App {
     }
 
     async fn proxy(&self) -> ProxyStatus {
-        ProxyStatus::default()
+        self.proxy.status()
     }
 
     fn proxy_ca(&self) -> ApiResult<String> {
-        Err(ApiFailure::new(404, "this build has no proxy"))
+        self.proxy.ca_pem().ok_or_else(|| ApiFailure::new(404, "the CA is created when the proxy first runs"))
     }
 
     async fn rotate_ca(&self) -> ApiResult<()> {
-        Err(ApiFailure::new(404, "this build has no proxy"))
+        self.proxy.rotate_ca().await.map_err(|e| ApiFailure::new(503, e))
     }
 
     async fn clear_passthrough(&self) -> ApiResult<()> {
-        Err(ApiFailure::new(404, "this build has no proxy"))
+        self.proxy.clear_passthrough();
+        Ok(())
     }
 }
 
@@ -630,5 +662,6 @@ pub fn default_paths() -> Paths {
         config: from_env("TIPITI_CONFIG").unwrap_or(config),
         data: from_env("TIPITI_DATA").unwrap_or(data),
         panel: from_env("TIPITI_PANEL").or_else(|| cfg!(unix).then(|| "/usr/share/tipiti/panel".into())),
+        proxy: from_env("TIPITI_PROXY_DATA"),
     }
 }

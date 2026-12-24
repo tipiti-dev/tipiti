@@ -290,7 +290,10 @@ impl PolicyEngine {
         if verdict.is_blocked() {
             return Action::Block;
         }
-        if client.level == Level::Inspect && !failed_before && self.exclusions.lookup(host, 1).is_none() {
+        // A policy that blocks nothing has no use for reading traffic either.
+        let is_filtered = self.policies[client.policy].blocking;
+        let is_excluded = failed_before || self.exclusions.lookup(host, 1).is_some();
+        if client.level == Level::Inspect && is_filtered && !is_excluded {
             return Action::Inspect;
         }
         Action::Passthrough

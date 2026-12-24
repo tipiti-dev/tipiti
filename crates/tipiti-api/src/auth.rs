@@ -117,7 +117,8 @@ fn sha256(text: &str) -> String {
     hex(digest::digest(&digest::SHA256, text.as_bytes()).as_ref())
 }
 
-fn same(a: &str, b: &str) -> bool {
+/// Compares secrets without revealing where they differ.
+pub fn same(a: &str, b: &str) -> bool {
     verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
