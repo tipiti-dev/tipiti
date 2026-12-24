@@ -84,6 +84,8 @@ pub enum WireError {
     Unsupported,
     /// The answer does not belong to the question.
     Mismatch,
+    /// EDNS data outside the additional section.
+    MisplacedEdns,
 }
 
 impl fmt::Display for WireError {
@@ -93,6 +95,7 @@ impl fmt::Display for WireError {
             Self::BadName => "malformed name",
             Self::Unsupported => "not a standard query with one question",
             Self::Mismatch => "answer does not match the question",
+            Self::MisplacedEdns => "EDNS record outside the additional section",
         })
     }
 }
@@ -458,16 +461,22 @@ impl Answer {
         let mut negative = None;
         let (mut ttl, mut has_cname, mut bogus) = (u32::MAX, false, false);
         let mut additional = 0u16;
+        // Anything after the last record would corrupt records added later.
+        let mut end = at + 4;
         for record in Records::new(message)? {
             let record = record?;
             if record.rtype == qtype::OPT {
+                if record.section != Section::Additional {
+                    return Err(WireError::MisplacedEdns);
+                }
                 bogus = has_bogus_error(&message[record.data..record.end]);
                 // OPT describes one hop, so it is not stored. Anything after
                 // it is optional and goes with it, which keeps offsets valid.
-                out.truncate(record.start);
+                end = record.start;
                 out[10..12].copy_from_slice(&additional.to_be_bytes());
                 break;
             }
+            end = record.end;
             additional += u16::from(record.section == Section::Additional);
             if record.section == Section::Answer {
                 has_cname |= record.rtype == qtype::CNAME;
@@ -483,6 +492,7 @@ impl Answer {
             out[record.ttl_at..record.ttl_at + 4].copy_from_slice(&clamped.to_be_bytes());
             ttl = ttl.min(clamped);
         }
+        out.truncate(end);
         let ttl = match code {
             rcode::NOERROR if answered => ttl,
             // Without an SOA record a negative answer must not be cached.
@@ -557,13 +567,13 @@ fn finish_reply(out: &mut Vec<u8>, request: &[u8], query: &Query, age: Option<Ag
     out[2] = 0x80 | u8::from(query.recursion_desired);
     out[3] = 0x80 | (out[3] & if keep_ad { 0x2f } else { 0x0f }) | u8::from(query.checking_disabled) << 4;
     // Some clients compare the question byte by byte, including letter case.
-    let question_end = skip_name(request, HEADER).unwrap_or(HEADER);
-    if question_end <= out.len()
-        && out
-            .get(HEADER..question_end)
-            .is_some_and(|q| q.eq_ignore_ascii_case(&request[HEADER..question_end]))
+    // A name may be compressed in only one of the two messages, so the end
+    // comes from the reply.
+    let question_end = skip_name(out, HEADER).unwrap_or(HEADER);
+    if let (Some(own), Some(asked)) = (out.get_mut(HEADER..question_end), request.get(HEADER..question_end))
+        && own.eq_ignore_ascii_case(asked)
     {
-        out[HEADER..question_end].copy_from_slice(&request[HEADER..question_end]);
+        own.copy_from_slice(asked);
     }
     if let Some(age) = age {
         let count: u32 = [6, 8, 10].map(|at| u32::from(u16_at(out, at).unwrap_or(0))).iter().sum();
@@ -819,6 +829,50 @@ mod tests {
             .filter(|r| r.rtype != qtype::OPT)
             .map(|r| r.ttl)
             .collect()
+    }
+
+    #[test]
+    fn an_edns_record_in_the_wrong_section_is_refused() {
+        let query = query("example.com", qtype::A);
+        // The response ends with an EDNS record; count it as an answer.
+        let mut message = response(&query, rcode::NOERROR, &[], &[]);
+        (message[7], message[11]) = (1, 0);
+        assert_eq!(Answer::parse(&message, &query, LIMITS), Err(WireError::MisplacedEdns));
+    }
+
+    #[test]
+    fn bytes_after_the_last_record_are_dropped() {
+        let query = query("example.com", qtype::A);
+        let clean = Answer::parse(
+            &response(&query, rcode::NOERROR, &[(qtype::A, 60, vec![192, 0, 2, 1])], &[]),
+            &query,
+            LIMITS,
+        )
+        .unwrap();
+        // The stored form has no EDNS record that would end it.
+        let mut message = clean.message.to_vec();
+        message.extend_from_slice(b"junk");
+        let answer = Answer::parse(&message, &query, LIMITS).unwrap();
+        assert_eq!(answer.message, clean.message);
+        let mut out = Vec::new();
+        write_reply(&mut out, &answer.message, &query.encode(1, false), &query, Age::Fresh(0), 512);
+        assert!(Records::new(&out).unwrap().all(|r| r.is_ok()), "{out:?}");
+    }
+
+    #[test]
+    fn a_question_that_points_into_the_header_gets_an_intact_reply() {
+        // The id doubles as the name "a": a label of one byte, ended by the flags.
+        let request = [1, b'a', 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 1, 0, 1];
+        let query = Query::parse(&request).unwrap();
+        assert_eq!(query.name.as_str(), "a");
+        let message = response(&query, rcode::NOERROR, &[(qtype::A, 60, vec![192, 0, 2, 1])], &[]);
+        let answer = Answer::parse(&message, &query, LIMITS).unwrap();
+        let mut out = Vec::new();
+        write_reply(&mut out, &answer.message, &request, &query, Age::Fresh(10), 512);
+        assert_eq!(ttls(&out), [50]);
+        write_reply(&mut out, &answer.message, &request, &query, Age::Fresh(10), 20);
+        assert_eq!(Name::read(&out, HEADER).unwrap(), (query.name, 15), "{out:?}");
+        assert_eq!(out.len(), 19, "a truncated reply keeps the whole question");
     }
 
     #[test]
