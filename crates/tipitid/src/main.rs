@@ -29,10 +29,13 @@ Commands:
   run             Run the daemon (default)
   check           Validate the configuration file and exit
   set-password    Read a new panel password from standard input
+  export-ca-key   Print the private key of the root certificate, to keep it offline
+  remove-ca-key   Delete that key here; replacing the intermediate then needs it back
 
 Options:
   --config <file>     Configuration file
-  --data <directory>  Lists, logs and credentials
+  --data <directory>  Credentials, lists and logs
+  --cache <directory> Another place for lists and logs, such as a RAM disk
   --panel <directory> Panel files, for builds without an embedded panel
   --proxy-data <directory>  Files of the proxy, including the CA key
   --profile <name>    First start only: minimal, standard or full
@@ -58,6 +61,7 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
             "--config" => parsed.paths.config = value()?.into(),
             "--data" => parsed.paths.data = value()?.into(),
             "--panel" => parsed.paths.panel = Some(value()?.into()),
+            "--cache" => parsed.paths.cache = Some(value()?.into()),
             "--proxy-data" => parsed.paths.proxy = Some(value()?.into()),
             "--supervised" => parsed.supervised = true,
             "--profile" => {
@@ -98,6 +102,20 @@ fn main() -> ExitCode {
             "set-password" => set_password(&arguments.paths.data),
             #[cfg(feature = "proxy")]
             "proxy" => proxy::run_process(),
+            #[cfg(feature = "proxy")]
+            "export-ca-key" => root_key(&arguments.paths).and_then(|path| {
+                let key = std::fs::read_to_string(&path);
+                key.map(|key| print!("{key}")).map_err(|e| format!("cannot read {}: {e}", path.display()))
+            }),
+            #[cfg(feature = "proxy")]
+            "remove-ca-key" => root_key(&arguments.paths).and_then(|path| {
+                std::fs::remove_file(&path).map_err(|e| format!("cannot delete {}: {e}", path.display()))?;
+                println!(
+                    "Deleted {}. Keep your copy: a new intermediate certificate needs it.",
+                    path.display()
+                );
+                Ok(())
+            }),
             other => Err(format!("unknown command: {other:?}; see tipitid --help")),
         },
         Err(error) => Err(error),
@@ -170,7 +188,7 @@ fn run(arguments: Arguments) -> Result<(), String> {
     }
     // Without a proxy there is nothing to supervise.
     #[cfg(not(feature = "proxy"))]
-    leave_root(&[&arguments.paths.data], Some(&arguments.paths.config))?;
+    leave_root(&[&arguments.paths.data, arguments.paths.cache()], Some(&arguments.paths.config))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers(&arguments.paths.config))
         // Blocking work is rare: list compilation, password checks, log reads.
@@ -187,6 +205,19 @@ fn run(arguments: Arguments) -> Result<(), String> {
         wait_for_shutdown(&app).await;
         app.shutdown();
         Ok(())
+    })
+}
+
+/// The root key of the CA, wherever this installation keeps it.
+#[cfg(feature = "proxy")]
+fn root_key(paths: &Paths) -> Result<std::path::PathBuf, String> {
+    let candidates = [true, false].map(|is_isolated| paths.proxy(is_isolated).join("root-key.pem"));
+    let found = candidates.iter().find(|path| path.is_file());
+    found.cloned().ok_or_else(|| {
+        format!(
+            "there is no root key at {} | expected: a CA, and permission to read it",
+            candidates[0].display()
+        )
     })
 }
 

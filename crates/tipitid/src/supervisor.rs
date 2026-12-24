@@ -105,8 +105,10 @@ mod linux {
         match core_user {
             None => eprintln!("tipitid: running as root, because the user \"tipiti\" does not exist"),
             Some(user) => {
-                let data = give_directory(&paths.data, user);
-                data.map_err(|e| format!("cannot prepare {}: {e}", paths.data.display()))?;
+                for directory in [&paths.data, paths.cache()] {
+                    give_directory(directory, user)
+                        .map_err(|e| format!("cannot prepare {}: {e}", directory.display()))?;
+                }
                 give_config(&paths.config, user)
                     .map_err(|e| format!("cannot prepare {}: {e}", paths.config.display()))?;
             }

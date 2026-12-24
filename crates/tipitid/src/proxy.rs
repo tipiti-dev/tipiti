@@ -82,7 +82,7 @@ pub fn run_process() -> Result<(), String> {
 pub enum Launcher {
     Direct {
         ca: PathBuf,
-        child: Mutex<Option<tokio::process::Child>>,
+        child: Mutex<Option<Box<tokio::process::Child>>>,
     },
     /// Only Linux has a supervisor.
     #[cfg_attr(not(target_os = "linux"), expect(dead_code, reason = "there is no supervisor here"))]
@@ -159,7 +159,7 @@ impl Launcher {
                 if let Some(mut stdin) = process.stdin.take() {
                     stdin.write_all(line.as_bytes()).await.map_err(failed)?;
                 }
-                *lock(child) = Some(process);
+                *lock(child) = Some(Box::new(process));
                 Ok(())
             }
         }

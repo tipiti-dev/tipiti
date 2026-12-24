@@ -461,6 +461,16 @@ mod proxy {
         let page = http(enroll, "GET", "/", &[], None);
         assert!(page.body.contains(proxy(&daemon)["ca"]["fingerprint"].as_str().unwrap()));
 
+        // The root key can move offline without stopping inspection.
+        let command = |name: &str| {
+            let data = daemon.directory.join("data");
+            Command::new(env!("CARGO_BIN_EXE_tipitid")).arg(name).arg("--data").arg(data).output().unwrap()
+        };
+        let key = command("export-ca-key");
+        assert!(String::from_utf8_lossy(&key.stdout).starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(command("remove-ca-key").status.success());
+        assert!(!command("export-ca-key").status.success());
+
         // DNS does not notice when the process dies, and a new one starts.
         let old = proxy(&daemon)["pid"].as_u64().unwrap();
         kill(old);
@@ -471,6 +481,7 @@ mod proxy {
             let status = proxy(d);
             status["running"] == true && status["pid"].as_u64() != Some(old)
         });
+        assert_eq!(proxy(&daemon)["ca"]["root_offline"], true);
 
         enable(&daemon, false);
         daemon.wait("the proxy to end", |d| proxy(d)["running"] == false && proxy(d)["pid"] == 0);

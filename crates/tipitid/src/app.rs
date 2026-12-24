@@ -41,9 +41,16 @@ pub struct Paths {
     pub panel: Option<PathBuf>,
     /// Files of the proxy process, above all the CA key.
     pub proxy: Option<PathBuf>,
+    /// Lists and logs, when they should not be with the rest of the data.
+    pub cache: Option<PathBuf>,
 }
 
 impl Paths {
+    /// Lists and logs. Everything here can be lost without harm.
+    pub fn cache(&self) -> &Path {
+        self.cache.as_deref().unwrap_or(&self.data)
+    }
+
     /// When the proxy has its own user, its directory cannot be inside the
     /// data directory: whoever owns the parent can replace what is in it.
     pub fn proxy(&self, is_isolated: bool) -> PathBuf {
@@ -108,11 +115,13 @@ impl App {
     pub async fn start(paths: Paths, initial: Config, launcher: Launcher) -> Result<Arc<Self>, String> {
         tipiti_platform::files::create_private_directory(&paths.data)
             .map_err(|e| format!("cannot create {}: {e}", paths.data.display()))?;
+        tipiti_platform::files::create_private_directory(paths.cache())
+            .map_err(|e| format!("cannot create {}: {e}", paths.cache().display()))?;
         let file = ConfigFile::new(&paths.config);
         let document = file.load(&initial).map_err(|e| format!("{}:\n{e}", paths.config.display()))?;
         let config = &*document.config;
-        let journal = Journal::new(paths.data.join("log"), config);
-        let lists = Lists::open(paths.data.join("lists"))
+        let journal = Journal::new(paths.cache().join("log"), config);
+        let lists = Lists::open(paths.cache().join("lists"))
             .map_err(|e| format!("cannot open the list directory: {e}"))?;
         let resolver = Resolver::new(
             config,
@@ -663,5 +672,6 @@ pub fn default_paths() -> Paths {
         data: from_env("TIPITI_DATA").unwrap_or(data),
         panel: from_env("TIPITI_PANEL").or_else(|| cfg!(unix).then(|| "/usr/share/tipiti/panel".into())),
         proxy: from_env("TIPITI_PROXY_DATA"),
+        cache: from_env("TIPITI_CACHE"),
     }
 }
