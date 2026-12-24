@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -34,6 +34,8 @@ fn free_port() -> u16 {
 struct FakeUpstream {
     port: u16,
     received: Arc<AtomicU32>,
+    /// Set to make it end, which closes its port.
+    stop: Arc<AtomicBool>,
 }
 
 impl FakeUpstream {
@@ -42,9 +44,13 @@ impl FakeUpstream {
         let port = socket.local_addr().unwrap().port();
         let received = Arc::new(AtomicU32::new(0));
         let counter = received.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         std::thread::spawn(move || {
             let mut buffer = [0; 1500];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer) {
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((length, peer)) = socket.recv_from(&mut buffer) else { continue };
                 let query = Query::parse(&buffer[..length]).unwrap();
                 counter.fetch_add(1, Ordering::Relaxed);
                 let mut out = Vec::new();
@@ -61,7 +67,7 @@ impl FakeUpstream {
                 let _ = socket.send_to(&out, peer);
             }
         });
-        Self { port, received }
+        Self { port, received, stop }
     }
 }
 
@@ -231,6 +237,42 @@ fn resolves_blocks_explains_and_pauses() {
     assert_eq!(daemon.resolve("sub.ads.example"), "0.0.0.0");
     assert_eq!(daemon.api("DELETE", "/queries", None).status, 200);
     assert_eq!(daemon.api("GET", "/queries", None).json()["entries"], json!([]));
+}
+
+#[test]
+fn losing_the_active_upstream_under_load_fails_no_query() {
+    let (first, second) = (FakeUpstream::start(), FakeUpstream::start());
+    let daemon = Daemon::start(&first, "");
+    let mut document = daemon.api("GET", "/config", None).json();
+    let upstreams = [&first, &second].map(|u| format!("udp://127.0.0.1:{}", u.port));
+    document["config"]["dns"]["pool"][0]["upstreams"] = json!(upstreams);
+    document["config"]["dns"]["rate_limit"] = json!(0);
+    assert_eq!(daemon.api("PUT", "/config", Some(&document)).status, 200);
+
+    let until = Instant::now() + Duration::from_secs(4);
+    let asked = std::thread::scope(|scope| {
+        let clients: Vec<_> = (0..8)
+            .map(|client| {
+                let daemon = &daemon;
+                scope.spawn(move || {
+                    let mut asked = 0;
+                    while Instant::now() < until {
+                        assert_eq!(daemon.resolve(&format!("n{asked}.c{client}.example")), "192.0.2.1");
+                        asked += 1;
+                    }
+                    asked
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(1));
+        // Whichever is in use ends; the other one has to take over.
+        let counts = [&first, &second].map(|u| u.received.load(Ordering::Relaxed));
+        let active = if counts[0] >= counts[1] { &first } else { &second };
+        assert!(active.received.load(Ordering::Relaxed) > 0);
+        active.stop.store(true, Ordering::Relaxed);
+        clients.into_iter().map(|c| c.join().unwrap()).sum::<u32>()
+    });
+    assert!(asked > 100, "only {asked} queries were asked");
 }
 
 #[test]
