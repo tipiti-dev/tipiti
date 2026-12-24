@@ -36,7 +36,7 @@ api() {
 }
 
 awk 'BEGIN { srand(7); for (n = 0; n < 500000; n++) printf "||%x-%d.ads%d.example^\n", int(rand() * 1e9), n, n % 9973 }' > "$work/list.txt"
-{ for n in $(seq 1 400); do echo "host$n.example"; done; sed -n '1~5000s/[|^]//gp' "$work/list.txt"; } > "$work/names.txt"
+{ for n in $(seq 1 400); do echo "host$n.example"; done; awk 'NR % 5000 == 1 { gsub(/[|^]/, ""); print }' "$work/list.txt"; } > "$work/names.txt"
 
 run() { # <name> <program> <extra configuration>
     stop
