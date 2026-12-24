@@ -59,7 +59,9 @@ mod linux {
     };
     use tipiti_platform::{
         firewall::Firewall,
-        privileges::{User, become_user, die_with_parent, give_config, give_directory, is_root, user},
+        privileges::{
+            User, become_user, die_with_parent, give_config, give_directory, is_root, own_program, user,
+        },
     };
     use tipiti_proxy::ipc;
     use tokio::{
@@ -83,8 +85,8 @@ mod linux {
 
     /// Prepares a child: another user, and no life without the supervisor.
     fn command(arguments: &[String], user: Option<User>, bind_low_ports: bool) -> std::io::Result<Command> {
-        let mut command = Command::new(std::env::current_exe()?);
-        command.args(arguments).kill_on_drop(true);
+        let mut command = Command::new(own_program()?);
+        command.arg0("tipitid").args(arguments).kill_on_drop(true);
         // SAFETY: the closure only makes system calls, which is allowed
         // between fork and exec.
         unsafe {

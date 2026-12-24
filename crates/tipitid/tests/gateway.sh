@@ -7,9 +7,12 @@
 #   client (10.9.0.2, fd09::2) -- router with tipitid -- origin (10.8.0.2, fd08::2)
 set -eu
 
-tipitid=$(realpath "$1")
 work=$(mktemp -d)
 chmod 755 "$work"
+# In a directory that the daemon's users cannot enter.
+mkdir -m 700 "$work/private"
+cp "$1" "$work/private/tipitid"
+tipitid=$work/private/tipitid
 failures=0
 supervisor=
 
@@ -40,6 +43,7 @@ wait_until() { # <seconds> <command...>
     done
 }
 redirects() { api /proxy | grep -q '"transparent":true'; }
+replaced() { new=$(proxy_pid); [ "$new" != "$1" ] && [ "$new" != 0 ] && redirects; }
 is_direct() { [ "$(fetch 10.8.0.2 1 blocked.example)" = "origin 200" ]; }
 start() {
     ip netns exec router "$tipitid" --config "$work/tipiti/tipiti.toml" --data "$work/data" 2>>"$work/log" &
@@ -140,6 +144,13 @@ check "the proxy cannot read the core's files" denied "$(as tipiti-proxy "$work/
 check "the panel reports the isolation" yes "$(api /info | grep -q '"isolated_ca":true' && echo yes)"
 
 echo "# failures"
+# As an upgrade does: the file is replaced while the daemon runs.
+rm "$tipitid"
+cp "$1" "$tipitid"
+kill -KILL "$proxy"
+wait_until 20 replaced "$proxy" || true
+proxy=$(proxy_pid)
+check "the proxy restarts after the program was replaced" tipitid-proxy "$(cat "/proc/$proxy/comm")"
 measure() { # <description> <seconds>
     started=$(date +%s)
     wait_until 30 is_direct || true
@@ -148,9 +159,7 @@ measure() { # <description> <seconds>
 }
 kill -STOP "$proxy"
 measure "frozen proxy"
-wait_until 40 redirects || true
-check "the frozen proxy was replaced" yes "$([ "$(proxy_pid)" != "$proxy" ] && echo yes)"
-wait_until 10 redirects
+check "the frozen proxy is replaced" yes "$(wait_until 40 replaced "$proxy" && echo yes)"
 kill -STOP "$core"
 measure "frozen core"
 kill -CONT "$core"

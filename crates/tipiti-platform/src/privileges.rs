@@ -75,6 +75,24 @@ pub fn give_config(file: &Path, user: User) -> io::Result<()> {
     }
 }
 
+/// How to start this program again. On Linux this is a link to the running
+/// file itself, so it works after an upgrade replaced the file, and for users
+/// who cannot enter the directory it is in.
+pub fn own_program() -> std::io::Result<std::path::PathBuf> {
+    if cfg!(target_os = "linux") { Ok("/proc/self/exe".into()) } else { std::env::current_exe() }
+}
+
+/// Sets the name that `ps` and `top` show for this process.
+pub fn name_process(name: &std::ffi::CStr) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: the name is a valid C string; the kernel cuts it to 15 bytes.
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = name;
+}
+
 /// Gives up root for good. With `bind_low_ports`, ports below 1024 stay
 /// available, also after `exec`. Only makes system calls, so it may run
 /// between `fork` and `exec`; in place, call it before starting threads.

@@ -63,6 +63,7 @@ pub fn bootstrap_line(bootstrap: &Bootstrap) -> String {
 
 /// The `proxy` command: runs the proxy process itself.
 pub fn run_process() -> Result<(), String> {
+    tipiti_platform::privileges::name_process(c"tipitid-proxy");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the instructions: {e}"))?;
     let bootstrap: Bootstrap =
@@ -151,7 +152,8 @@ impl Launcher {
             }
             Self::Direct { ca, child } => {
                 let failed = |e: std::io::Error| format!("cannot start the proxy process: {e}");
-                let mut command = tokio::process::Command::new(std::env::current_exe().map_err(failed)?);
+                let mut command =
+                    tokio::process::Command::new(tipiti_platform::privileges::own_program().map_err(failed)?);
                 command.arg("proxy").stdin(std::process::Stdio::piped()).kill_on_drop(true);
                 let mut process = command.spawn().map_err(failed)?;
                 let ca = ca.to_string_lossy().into_owned();

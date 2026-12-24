@@ -181,6 +181,7 @@ fn workers(config: &Path) -> usize {
 }
 
 fn run(arguments: Arguments) -> Result<(), String> {
+    tipiti_platform::privileges::name_process(c"tipitid");
     #[cfg(all(feature = "proxy", target_os = "linux"))]
     if !arguments.supervised && supervisor::should_supervise() {
         let forwarded: Vec<String> = std::env::args().skip(1).collect();
