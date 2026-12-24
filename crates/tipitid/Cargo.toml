@@ -1,0 +1,43 @@
+[package]
+name = "tipitid"
+description = "Tipiti daemon: network-wide DNS filter with a control panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[features]
+default = ["standard"]
+# Everything. OpenWrt minimal builds use `--no-default-features`.
+standard = ["panel", "quic"]
+panel = ["tipiti-api/panel"]
+quic = ["tipiti-dns/quic"]
+# HTTP proxy with optional inspection.
+proxy = []
+
+[dependencies]
+bytes.workspace = true
+flate2.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tipiti-api.workspace = true
+tipiti-dns.workspace = true
+tipiti-filter.workspace = true
+tipiti-platform.workspace = true
+tipiti-policy.workspace = true
+tipiti-protocol.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

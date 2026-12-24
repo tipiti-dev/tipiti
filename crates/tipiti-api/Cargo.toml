@@ -1,0 +1,36 @@
+[package]
+name = "tipiti-api"
+description = "HTTP API, event stream, login and embedded panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+default = ["panel"]
+# Embeds the built panel from `ui/dist`.
+panel = []
+
+[dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+futures-core.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tipiti-platform.workspace = true
+tipiti-protocol.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

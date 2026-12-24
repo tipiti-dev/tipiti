@@ -1,0 +1,555 @@
+//! Keeps list files current and compiles them into one domain set. A failed or
+//! oversized update never replaces a working one.
+
+use crate::{
+    fetch::{self, Fetched, Lookup, Validators},
+    journal::unix_seconds,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::BufReader,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use tipiti_filter::{Compiler, DomainSet, ListCount};
+use tipiti_protocol::{
+    api::ListStatus,
+    config::{Config, ListConfig, ListKind},
+};
+use tokio::sync::Notify;
+use tokio_rustls::TlsConnector;
+
+const FIRST_RETRY: u64 = 60;
+const MAX_RETRY: u64 = 6 * 3600;
+
+/// What is known about a downloaded list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Meta {
+    url: String,
+    /// Unix seconds of the last successful check.
+    checked: u64,
+    /// Unix seconds of the last change.
+    updated: u64,
+    bytes: u64,
+    domains: u64,
+    skipped: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip)]
+    failures: u32,
+    #[serde(skip)]
+    retry_at: u64,
+}
+
+/// Identifies the inputs of the compiled set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Compiled {
+    file: String,
+    /// `(id, allow list, updated)`.
+    inputs: Vec<(String, bool, u64)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Index {
+    #[serde(default)]
+    lists: BTreeMap<String, Meta>,
+    #[serde(default)]
+    compiled: Compiled,
+}
+
+#[derive(Default)]
+struct State {
+    index: Index,
+    /// Why the last compilation did not take effect.
+    compile_error: Option<String>,
+    /// Lists the user asked to update now; `None` in the list means all.
+    requested: Vec<Option<String>>,
+}
+
+pub struct Lists {
+    directory: PathBuf,
+    state: Mutex<State>,
+    wake: Notify,
+}
+
+impl Lists {
+    pub fn open(directory: PathBuf) -> std::io::Result<Self> {
+        tipiti_platform::files::create_private_directory(&directory)?;
+        // A damaged index only costs another download.
+        let index = fs::read(directory.join("index.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Ok(Self { directory, state: Mutex::new(State { index, ..State::default() }), wake: Notify::new() })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn file(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.txt"))
+    }
+
+    fn save_index(&self) {
+        let bytes = serde_json::to_vec(&self.state().index).unwrap_or_default();
+        let _ = tipiti_platform::files::write_atomic(&self.directory.join("index.json"), &bytes);
+    }
+
+    /// Paths of downloaded lists that are enabled, for the URL engine.
+    #[cfg(feature = "proxy")]
+    pub fn files(&self, config: &Config) -> Vec<PathBuf> {
+        let lists = config.filter.list.iter().filter(|l| l.enabled && l.kind == ListKind::Block);
+        lists.map(|l| self.file(&l.id)).filter(|p| p.is_file()).collect()
+    }
+
+    /// Asks the update task to download one list, or all of them.
+    pub fn request_update(&self, id: Option<String>) {
+        self.state().requested.push(id);
+        self.wake.notify_one();
+    }
+
+    /// Tells the update task that the configuration changed.
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    pub fn status(&self, config: &Config) -> Vec<ListStatus> {
+        let state = self.state();
+        let status = |list: &ListConfig| {
+            let meta =
+                state.index.lists.get(&list.id).filter(|m| m.url == list.url).cloned().unwrap_or_default();
+            ListStatus {
+                id: list.id.clone(),
+                name: if list.name.is_empty() { list.id.clone() } else { list.name.clone() },
+                url: list.url.clone(),
+                enabled: list.enabled,
+                kind: list.kind,
+                domains: meta.domains,
+                skipped: meta.skipped,
+                updated: meta.updated,
+                bytes: meta.bytes,
+                error: meta.error,
+            }
+        };
+        config.filter.list.iter().map(status).collect()
+    }
+
+    pub fn warnings(&self, config: &Config) -> Vec<String> {
+        let mut warnings: Vec<_> = self.state().compile_error.iter().cloned().collect();
+        for list in self.status(config).into_iter().filter(|l| l.enabled) {
+            if let Some(error) = list.error {
+                warnings.push(format!("List \"{}\" was not updated: {error}", list.name));
+            }
+        }
+        warnings
+    }
+
+    fn inputs(&self, config: &Config) -> Vec<(String, bool, u64)> {
+        let state = self.state();
+        let enabled = config.filter.list.iter().filter(|l| l.enabled);
+        enabled
+            .filter(|l| self.file(&l.id).is_file())
+            .filter_map(|l| {
+                let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url)?;
+                Some((l.id.clone(), l.kind == ListKind::Allow, meta.updated))
+            })
+            .collect()
+    }
+
+    /// The last compiled set, whatever its age. Lists removed since then are
+    /// ignored through the policy masks until the next compilation.
+    pub fn open_compiled(&self) -> Arc<DomainSet> {
+        let file = self.state().index.compiled.file.clone();
+        if file.is_empty() {
+            return Arc::default();
+        }
+        DomainSet::open(&self.directory.join(file)).map(Arc::new).unwrap_or_default()
+    }
+
+    /// Compiles the enabled lists if their content changed. `None` means that
+    /// the set in use is still right, or that the new one was rejected.
+    /// Reads and sorts whole lists, so call it off the async threads.
+    pub fn compile(&self, config: &Config, seed: u64) -> Option<Arc<DomainSet>> {
+        let inputs = self.inputs(config);
+        let previous = self.state().index.compiled.clone();
+        if previous.inputs == inputs && self.directory.join(&previous.file).is_file() {
+            self.state().compile_error = None;
+            return None;
+        }
+        // The old file may still be mapped, so each set gets its own name.
+        let file = format!("domains-{seed:016x}.bin");
+        let result = self.compile_to(&self.directory.join(&file), &inputs, config.limits.lists.bytes(), seed);
+        tipiti_platform::memory::trim();
+        let mut state = self.state();
+        match result {
+            Ok((set, counts)) => {
+                for ((id, ..), count) in inputs.iter().zip(counts) {
+                    if let Some(meta) = state.index.lists.get_mut(id) {
+                        (meta.domains, meta.skipped) = (count.domains, count.skipped);
+                    }
+                }
+                state.compile_error = None;
+                state.index.compiled = Compiled { file: file.clone(), inputs };
+                drop(state);
+                self.save_index();
+                self.remove_old_sets(&file);
+                Some(Arc::new(set))
+            }
+            Err(error) => {
+                state.compile_error = Some(format!("The previous lists stay active: {error}"));
+                None
+            }
+        }
+    }
+
+    fn compile_to(
+        &self,
+        path: &Path,
+        inputs: &[(String, bool, u64)],
+        limit: u64,
+        seed: u64,
+    ) -> Result<(DomainSet, Vec<ListCount>), String> {
+        let mut compiler =
+            Compiler::new(seed, inputs.iter().map(|(id, ..)| id.clone()).collect()).limit(limit);
+        let mut counts = Vec::new();
+        for (index, (id, allow, _)) in inputs.iter().enumerate() {
+            let read = |error| format!("cannot read list {id:?}: {error}");
+            let file = File::open(self.file(id)).map_err(read)?;
+            counts.push(compiler.add_list(index as u8, *allow, BufReader::new(file)).map_err(read)?);
+        }
+        Ok((compiler.write(path).map_err(|e| e.to_string())?, counts))
+    }
+
+    /// Windows cannot delete a mapped file; the next compilation tries again.
+    fn remove_old_sets(&self, current: &str) {
+        for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|n| n.starts_with("domains-") && n != current) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Lists to download now.
+    fn due(&self, config: &Config, now: u64) -> Vec<ListConfig> {
+        let mut state = self.state();
+        let requested = std::mem::take(&mut state.requested);
+        let interval = u64::from(config.filter.update_hours) * 3600;
+        let is_due = |list: &&ListConfig| {
+            if !list.enabled {
+                return false;
+            }
+            if requested.iter().any(|r| r.as_deref().is_none_or(|id| id == list.id)) {
+                return true;
+            }
+            match state.index.lists.get(&list.id).filter(|m| m.url == list.url) {
+                None => true,
+                Some(meta) if meta.failures > 0 => now >= meta.retry_at,
+                Some(meta) => meta.checked == 0 || interval > 0 && now >= meta.checked + interval,
+            }
+        };
+        config.filter.list.iter().filter(is_due).cloned().collect()
+    }
+
+    /// Seconds until some list needs attention.
+    fn next_due(&self, config: &Config, now: u64) -> u64 {
+        let state = self.state();
+        let interval = u64::from(config.filter.update_hours) * 3600;
+        let enabled = config.filter.list.iter().filter(|l| l.enabled);
+        let next = enabled.filter_map(|list| match state.index.lists.get(&list.id) {
+            Some(meta) if meta.failures > 0 => Some(meta.retry_at),
+            Some(meta) if interval > 0 => Some(meta.checked + interval),
+            _ => None,
+        });
+        next.min().unwrap_or(now + 24 * 3600).saturating_sub(now).max(1)
+    }
+
+    /// Downloads everything that is due. Returns after one pass.
+    pub async fn update_due(&self, config: &Config, lookup: &impl Lookup, tls: &TlsConnector) {
+        let due = self.due(config, unix_seconds());
+        if due.is_empty() {
+            return;
+        }
+        for list in due {
+            let result = self.update_one(&list, config.limits.list_download.bytes(), lookup, tls).await;
+            let now = unix_seconds();
+            let mut state = self.state();
+            let meta = state.index.lists.entry(list.id.clone()).or_default();
+            match result {
+                Ok(Some(new)) => *meta = new,
+                Ok(None) => (meta.checked, meta.error, meta.failures) = (now, None, 0),
+                Err(error) => {
+                    // The previous file stays, and so do its numbers.
+                    if meta.url != list.url {
+                        *meta = Meta { url: list.url.clone(), ..Meta::default() };
+                    }
+                    meta.failures = meta.failures.saturating_add(1);
+                    meta.retry_at = now + (FIRST_RETRY << (meta.failures - 1).min(10)).min(MAX_RETRY);
+                    meta.error = Some(error);
+                }
+            }
+        }
+        self.save_index();
+    }
+
+    /// `None` means that the list did not change.
+    async fn update_one(
+        &self,
+        list: &ListConfig,
+        limit: u64,
+        lookup: &impl Lookup,
+        tls: &TlsConnector,
+    ) -> Result<Option<Meta>, String> {
+        let path = self.file(&list.id);
+        let previous =
+            self.state().index.lists.get(&list.id).filter(|m| m.url == list.url && path.is_file()).cloned();
+        let validators = previous
+            .as_ref()
+            .map(|m| Validators { etag: m.etag.clone(), modified: m.modified.clone() })
+            .unwrap_or_default();
+        let temporary = path.with_extension("tmp");
+        let result = self.download(list, limit, lookup, tls, &validators, &temporary).await;
+        let outcome = match result {
+            Ok(Some(validators)) => accept(&temporary, &path).map(|(bytes, count)| {
+                let now = unix_seconds();
+                Some(Meta {
+                    url: list.url.clone(),
+                    checked: now,
+                    updated: now,
+                    bytes,
+                    domains: count.domains,
+                    skipped: count.skipped,
+                    etag: validators.etag,
+                    modified: validators.modified,
+                    ..Meta::default()
+                })
+            }),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let _ = fs::remove_file(&temporary);
+        outcome
+    }
+
+    async fn download(
+        &self,
+        list: &ListConfig,
+        limit: u64,
+        lookup: &impl Lookup,
+        tls: &TlsConnector,
+        validators: &Validators,
+        temporary: &Path,
+    ) -> Result<Option<Validators>, String> {
+        if list.url.starts_with("http://") || list.url.starts_with("https://") {
+            return Ok(match fetch::fetch(lookup, tls, &list.url, validators, limit, temporary).await? {
+                Fetched::NotModified => None,
+                Fetched::Saved(validators) => Some(validators),
+            });
+        }
+        let read = |error| format!("cannot read {}: {error}", list.url);
+        let metadata = fs::metadata(&list.url).map_err(read)?;
+        if metadata.len() > limit {
+            return Err(format!(
+                "the list has {} bytes | expected: at most {limit} (limits.list_download)",
+                metadata.len()
+            ));
+        }
+        // The modification time works like an ETag.
+        let stamp = metadata.modified().ok().map(|t| format!("{t:?}"));
+        if stamp.is_some() && stamp == validators.modified {
+            return Ok(None);
+        }
+        fs::copy(&list.url, temporary).map_err(read)?;
+        Ok(Some(Validators { etag: None, modified: stamp }))
+    }
+
+    /// Waits until a list is due, an update is requested or `wake` is called.
+    pub async fn wait(&self, config: &Config) {
+        let seconds = self.next_due(config, unix_seconds());
+        let _ = tokio::time::timeout(Duration::from_secs(seconds), self.wake.notified()).await;
+    }
+}
+
+/// Checks that a download is a list at all, then puts it in place. Servers
+/// like to answer errors with a friendly page and status 200.
+fn accept(temporary: &Path, path: &Path) -> Result<(u64, ListCount), String> {
+    let file = File::open(temporary).map_err(|e| e.to_string())?;
+    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut counter = Compiler::new(0, vec![String::new()]);
+    let count = counter.add_list(0, false, BufReader::new(file)).map_err(|e| e.to_string())?;
+    if count.domains == 0 && !looks_like_rules(temporary) {
+        return Err("the download has no usable rules; the previous version stays active".into());
+    }
+    fs::rename(temporary, path).map_err(|e| format!("cannot save the list: {e}"))?;
+    Ok((bytes, count))
+}
+
+/// Lists made only of cosmetic or URL rules have no domains but are fine.
+fn looks_like_rules(path: &Path) -> bool {
+    let text = fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let is_page = text.trim_start().get(..1).is_some_and(|c| c == "<");
+    !is_page
+        && text.lines().any(|line| line.contains("##") || line.starts_with("||") || line.starts_with("@@"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+    use tipiti_protocol::ByteSize;
+
+    struct NoLookup;
+    impl Lookup for NoLookup {
+        async fn addresses(&self, _: &str) -> Vec<IpAddr> {
+            Vec::new()
+        }
+    }
+
+    struct Fixture {
+        directory: PathBuf,
+        lists: Lists,
+        config: Config,
+        tls: TlsConnector,
+    }
+
+    impl Fixture {
+        /// Lists are local files, which take the same path as downloads.
+        fn new(name: &str, contents: &[&str]) -> Self {
+            let directory = std::env::temp_dir().join(format!("tipiti-lists-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&directory);
+            fs::create_dir_all(&directory).unwrap();
+            let mut config = Config::default();
+            config.filter.list.clear();
+            for (n, content) in contents.iter().enumerate() {
+                let source = directory.join(format!("source{n}.txt"));
+                fs::write(&source, content).unwrap();
+                config.filter.list.push(ListConfig {
+                    id: format!("list{n}"),
+                    name: String::new(),
+                    url: source.display().to_string(),
+                    enabled: true,
+                    kind: ListKind::Block,
+                });
+            }
+            Self {
+                lists: Lists::open(directory.join("data")).unwrap(),
+                directory,
+                config,
+                tls: fetch::tls_connector(),
+            }
+        }
+
+        async fn update(&self, seed: u64) -> Option<Arc<DomainSet>> {
+            self.lists.request_update(None);
+            self.lists.update_due(&self.config, &NoLookup, &self.tls).await;
+            self.lists.compile(&self.config, seed)
+        }
+
+        fn rewrite(&self, n: usize, content: &str) {
+            // Some file systems have coarse timestamps.
+            std::thread::sleep(Duration::from_millis(20));
+            fs::write(&self.config.filter.list[n].url, content).unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    fn blocks(set: &DomainSet, name: &str) -> bool {
+        set.lookup(name.as_bytes(), u64::MAX).is_some()
+    }
+
+    #[tokio::test]
+    async fn updates_compile_once_and_survive_a_restart() {
+        let fixture = Fixture::new("restart", &["||a.com^\n", "||b.com^\nx.com##.ad\n"]);
+        let set = fixture.update(1).await.unwrap();
+        assert!(blocks(&set, "a.com") && blocks(&set, "b.com"));
+        assert!(fixture.update(2).await.is_none(), "nothing changed");
+        let status = fixture.lists.status(&fixture.config);
+        assert_eq!((status[1].domains, status[1].skipped), (1, 1));
+        let reopened = Lists::open(fixture.directory.join("data")).unwrap();
+        assert!(blocks(&reopened.open_compiled(), "a.com"));
+        assert!(reopened.compile(&fixture.config, 3).is_none());
+    }
+
+    #[tokio::test]
+    async fn bad_updates_keep_the_previous_version() {
+        let fixture = Fixture::new("bad", &["||a.com^\n"]);
+        fixture.update(1).await.unwrap();
+        for bad in ["<!doctype html><p>Service unavailable ||x^", ""] {
+            fixture.rewrite(0, bad);
+            assert!(fixture.update(2).await.is_none());
+            let status = &fixture.lists.status(&fixture.config)[0];
+            assert!(status.error.as_ref().unwrap().contains("no usable rules"), "{:?}", status.error);
+            assert_eq!(status.domains, 1);
+        }
+        assert!(blocks(&fixture.lists.open_compiled(), "a.com"));
+        assert_eq!(fixture.lists.warnings(&fixture.config).len(), 1);
+        fixture.rewrite(0, "||c.com^\n");
+        let set = fixture.update(3).await.unwrap();
+        assert!(blocks(&set, "c.com") && !blocks(&set, "a.com"));
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn oversized_sets_and_downloads_are_rejected_with_a_warning() {
+        let mut fixture = Fixture::new("size", &["||a.com^\n"]);
+        fixture.update(1).await.unwrap();
+        let big: String = (0..200_000).map(|n| format!("||host{n}.example^\n")).collect();
+        fixture.rewrite(0, &big);
+        fixture.config.limits.lists = ByteSize::mib(1);
+        assert!(fixture.update(2).await.is_none());
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            warnings[0].contains("previous lists stay active") && warnings[0].contains("limits.lists"),
+            "{warnings:?}"
+        );
+        assert!(blocks(&fixture.lists.open_compiled(), "a.com"));
+        fixture.config.limits.lists = ByteSize::mib(4);
+        assert_eq!(fixture.lists.compile(&fixture.config, 3).unwrap().len(), 200_000);
+
+        fixture.rewrite(0, &(big + "||more.example^\n"));
+        fixture.config.limits.list_download = ByteSize::mib(1);
+        assert!(fixture.update(4).await.is_none());
+        assert!(fixture.lists.warnings(&fixture.config)[0].contains("limits.list_download"));
+    }
+
+    #[tokio::test]
+    async fn disabling_a_list_recompiles_without_it() {
+        let mut fixture = Fixture::new("disable", &["||a.com^\n", "||b.com^\n"]);
+        fixture.update(1).await.unwrap();
+        fixture.config.filter.list[0].enabled = false;
+        let set = fixture.lists.compile(&fixture.config, 2).unwrap();
+        assert!(!blocks(&set, "a.com") && blocks(&set, "b.com"));
+    }
+
+    #[tokio::test]
+    async fn failures_back_off() {
+        let mut fixture = Fixture::new("backoff", &[]);
+        fixture.config.filter.list.push(ListConfig {
+            id: "net".into(),
+            name: String::new(),
+            url: "https://lists.example/x".into(),
+            enabled: true,
+            kind: ListKind::Block,
+        });
+        let now = unix_seconds();
+        assert_eq!(fixture.lists.due(&fixture.config, now).len(), 1);
+        fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+        assert_eq!(fixture.lists.due(&fixture.config, now + 5).len(), 0);
+        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5).len(), 1);
+        assert!((1..=FIRST_RETRY + 5).contains(&fixture.lists.next_due(&fixture.config, now)));
+    }
+}
