@@ -10,13 +10,18 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 use tipiti_protocol::{api::CaStatus, config::OverLimit};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 /// Largest message from the proxy, which handles untrusted traffic.
 pub const MAX_TO_CORE: usize = 1 << 20;
 /// Largest message from the core; it has to fit the user's own rules and
 /// resources, and the longest line of a list.
 pub const MAX_TO_PROXY: usize = 1 << 30;
+
+/// Bytes of the length before each message.
+const LENGTH: usize = size_of::<u32>();
+/// Buffer for the messages of a connection. Longer ones are read directly.
+const READ_BUFFER: usize = 1 << 10;
 
 /// The first line on the proxy's standard input.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,11 +157,19 @@ pub struct Report {
 }
 
 pub async fn write<T: Serialize>(writer: &mut (impl AsyncWrite + Unpin), message: &T) -> io::Result<()> {
-    let body = serde_json::to_vec(message).map_err(io::Error::other)?;
-    let length = u32::try_from(body.len()).map_err(io::Error::other)?;
-    writer.write_all(&length.to_be_bytes()).await?;
-    writer.write_all(&body).await?;
+    // In one piece: a length on its own would wake the reader for nothing.
+    let mut frame = Vec::with_capacity(256);
+    frame.extend_from_slice(&[0; LENGTH]);
+    serde_json::to_writer(&mut frame, message).map_err(io::Error::other)?;
+    let length = u32::try_from(frame.len() - LENGTH).map_err(io::Error::other)?;
+    frame[..LENGTH].copy_from_slice(&length.to_be_bytes());
+    writer.write_all(&frame).await?;
     writer.flush().await
+}
+
+/// Lets [`read`] take a short message, or several, in one system call.
+pub fn buffered<R: AsyncRead>(reader: R) -> BufReader<R> {
+    BufReader::with_capacity(READ_BUFFER, reader)
 }
 
 pub async fn read<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> io::Result<T> {
@@ -172,6 +185,89 @@ pub async fn read<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unpin), li
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll, ready},
+    };
+    use tokio::io::{DuplexStream, ReadBuf};
+
+    /// Counts the reads and writes that moved bytes.
+    struct CountingCalls {
+        stream: DuplexStream,
+        calls: usize,
+    }
+
+    impl AsyncRead for CountingCalls {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            ready!(Pin::new(&mut self.stream).poll_read(context, buffer))?;
+            self.calls += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for CountingCalls {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            context: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let count = ready!(Pin::new(&mut self.stream).poll_write(context, bytes))?;
+            self.calls += 1;
+            Poll::Ready(Ok(count))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(context)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(context)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_takes_one_write_and_waiting_messages_one_read() {
+        let (near, far) = tokio::io::duplex(1 << 20);
+        let mut writer = CountingCalls { stream: near, calls: 0 };
+        let mut reader = buffered(CountingCalls { stream: far, calls: 0 });
+        for generation in 0..5 {
+            write(&mut writer, &ToCore::SendRules { generation }).await.unwrap();
+        }
+        assert_eq!(writer.calls, 5, "writes for 5 messages");
+        for expected in 0..5 {
+            let message = read(&mut reader, 100).await.unwrap();
+            assert!(
+                matches!(message, ToCore::SendRules { generation } if generation == expected),
+                "{message:?} | expected: generation {expected}"
+            );
+        }
+        assert_eq!(reader.get_ref().calls, 1, "reads for 5 short messages");
+    }
+
+    #[tokio::test]
+    async fn messages_around_the_size_of_the_buffer_arrive_in_order() {
+        // A short pipe also splits lengths and texts at every position.
+        let (mut near, far) = tokio::io::duplex(7);
+        let mut reader = buffered(far);
+        let around = READ_BUFFER - 60..READ_BUFFER + 60;
+        let lengths = move || around.clone().chain([0, 100_000, 1]);
+        let writing = tokio::spawn({
+            let lengths = lengths.clone();
+            async move {
+                for length in lengths() {
+                    write(&mut near, &ToCore::Fatal("x".repeat(length))).await.unwrap();
+                }
+            }
+        });
+        for length in lengths() {
+            let message = read(&mut reader, MAX_TO_CORE).await.unwrap();
+            let ToCore::Fatal(text) = message else { panic!("{message:?} | expected: Fatal") };
+            assert_eq!(text.len(), length);
+        }
+        writing.await.unwrap();
+    }
 
     #[tokio::test]
     async fn frames_round_trip_and_respect_the_limit() {
