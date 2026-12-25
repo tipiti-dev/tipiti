@@ -115,6 +115,33 @@ struct Pool {
     last_used: AtomicU64,
 }
 
+impl Pool {
+    /// Whether no upstream is expected to answer.
+    fn is_down(&self) -> bool {
+        self.members.iter().all(|(upstream, _)| upstream.health(|health| health.is_down()))
+    }
+
+    /// Tests upstreams that failed before. Trials run beside the client's
+    /// query, so they never slow it down.
+    fn start_trials(&self) {
+        let time = now();
+        self.last_used.store(time, Ordering::Relaxed);
+        for (upstream, _) in &self.members {
+            let is_due = upstream.health(|health| {
+                let is_due = health.trial_due(time);
+                if is_due {
+                    health.begin_trial(time);
+                }
+                is_due
+            });
+            if is_due {
+                let upstream = upstream.clone();
+                tokio::spawn(async move { upstream.probe().await });
+            }
+        }
+    }
+}
+
 /// Where a query may go when its pool fails.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Fallback {
@@ -221,6 +248,27 @@ impl Upstreams {
         self.pools.iter().position(|p| p.name == name)
     }
 
+    /// The pool and its fallbacks in the order to ask them. Those in which every
+    /// upstream is down come last, or each query would wait for them first.
+    fn route(&self, pool: usize, fallback: Fallback) -> Vec<usize> {
+        let mut route = Vec::with_capacity(2);
+        let mut next = Some(pool);
+        while let Some(index) = next.filter(|i| *i < self.pools.len() && !route.contains(i)) {
+            route.push(index);
+            next = match fallback {
+                Fallback::Never => None,
+                Fallback::To(target) if index == pool => Some(target),
+                _ => self.pools[index].fallback,
+            };
+        }
+        if route.len() > 1 {
+            // Trials notice when a pool that is passed over works again.
+            route.iter().map(|&i| &self.pools[i]).take_while(|p| p.is_down()).for_each(Pool::start_trials);
+            route.sort_by_key(|&index| self.pools[index].is_down());
+        }
+        route
+    }
+
     /// Asks the pool, then its fallbacks. Penalties are applied only when some
     /// upstream answered: if all fail together, the local link is the suspect.
     pub async fn resolve(
@@ -234,25 +282,20 @@ impl Upstreams {
         let deadline = Instant::now() + self.timeout;
         let mut blamed = Vec::new();
         let mut servfail = None;
-        let mut visited = vec![false; self.pools.len()];
-        let mut next = Some(pool);
         let mut result = Err(ResolveError::Exhausted);
-        while let Some(index) = next.filter(|&i| i < self.pools.len() && !visited[i]) {
-            visited[index] = true;
+        let mut route = self.route(pool, fallback).into_iter();
+        while let Some(index) = route.next() {
+            // A pool that stays silent must leave time for the next one.
+            let left = deadline.saturating_duration_since(Instant::now());
+            let share = if route.len() > 0 { left / 2 } else { left };
+            let give_up = Instant::now() + share;
             match self
-                .ask_pool(&self.pools[index], query, client, limits, deadline, &mut blamed, &mut servfail)
+                .ask_pool(&self.pools[index], query, client, limits, give_up, &mut blamed, &mut servfail)
                 .await
             {
                 PoolResult::Done(resolved) => result = Ok(resolved),
                 PoolResult::Bogus => result = Err(ResolveError::Bogus),
-                PoolResult::Exhausted => {
-                    next = match fallback {
-                        Fallback::Never => None,
-                        Fallback::To(target) if index == pool => Some(target),
-                        _ => self.pools[index].fallback,
-                    };
-                    continue;
-                }
+                PoolResult::Exhausted => continue,
             }
             break;
         }
@@ -279,20 +322,11 @@ impl Upstreams {
         blamed: &mut Vec<(Arc<Upstream>, Outcome)>,
         servfail: &mut Option<Resolved>,
     ) -> PoolResult {
-        let time = now();
-        pool.last_used.store(time, Ordering::Relaxed);
-        let mut candidates = Vec::with_capacity(pool.members.len());
-        for (upstream, weight) in &pool.members {
-            candidates.push(upstream.health(|health| {
-                if health.trial_due(time) {
-                    health.begin_trial(time);
-                    // Trials run beside the client's query, so they never slow it down.
-                    let upstream = upstream.clone();
-                    tokio::spawn(async move { upstream.probe().await });
-                }
-                Candidate::new(health, *weight)
-            }));
-        }
+        pool.start_trials();
+        let candidate = |(upstream, weight): &(Arc<Upstream>, u16)| {
+            upstream.health(|health| Candidate::new(health, *weight))
+        };
+        let candidates: Vec<_> = pool.members.iter().map(candidate).collect();
         let mut waiting = order(pool.strategy, &candidates, mix(client), random()).into_iter();
         let mut attempts: Vec<Attempt> = Vec::with_capacity(2);
         let mut launch_at = Instant::now();
@@ -346,7 +380,8 @@ impl Upstreams {
             let error = match result.map(|raw| judge(&raw, query, limits)) {
                 Ok(Judgement::Accept(answer)) => {
                     upstream.record(Outcome::Success { latency_us: micros(started) });
-                    finish_in_background(attempts, *query, deadline);
+                    // A slow handshake gets the whole time, not the share of this pool.
+                    finish_in_background(attempts, *query, Instant::now() + self.timeout);
                     return PoolResult::Done(Resolved { answer, upstream: upstream.url.clone() });
                 }
                 // An unvalidated answer from someone else would defeat the check.
@@ -700,6 +735,62 @@ mod tests {
         let before = (b.received(), c.received());
         assert_eq!(to(Fallback::Never).await.unwrap_err(), ResolveError::Exhausted);
         assert_eq!((b.received(), c.received()), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_pool_leaves_time_for_its_fallback() {
+        let (a, b) = (FakeServer::new(1, FAST), FakeServer::new(2, FAST));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a], Some(1)), (Strategy::Hedged, &[&b], None)]);
+        let timed = async || {
+            let started = Instant::now();
+            let upstream = ask(&upstreams).await.map(|resolved| resolved.upstream.to_string());
+            (upstream, started.elapsed().as_millis())
+        };
+        assert_eq!(timed().await, (Ok("fake1".into()), 10));
+        a.set(Silent);
+        // Half of the 5 seconds, until it is known that the pool is down.
+        for n in 0..5 {
+            assert_eq!(timed().await, (Ok("fake2".into()), 2_510), "query {n} of the outage");
+        }
+        for n in 0..100 {
+            assert_eq!(timed().await, (Ok("fake2".into()), 10), "query {n} after that");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // The pool that is down is asked again when there is nothing else.
+        b.set(Refuse);
+        a.set(FAST);
+        assert_eq!(timed().await, (Ok("fake1".into()), 10), "the fallback fails before a trial");
+        assert_eq!(timed().await, (Ok("fake1".into()), 10), "the pool answers again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_that_was_down_returns_after_a_trial() {
+        let (a, b) = (FakeServer::new(1, Silent), FakeServer::new(2, FAST));
+        let upstreams = pools(&[(Strategy::Strict, &[&a], Some(1)), (Strategy::Strict, &[&b], None)]);
+        for _ in 0..10 {
+            assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+        }
+        assert_eq!(state(&upstreams, "fake1"), HealthState::Open);
+        a.set(FAST);
+        // The longest pause between trials is 75 seconds.
+        for _ in 0..80 {
+            ask(&upstreams).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn names_that_must_not_leave_a_silent_pool_get_the_whole_time() {
+        let (a, b) = (FakeServer::new(1, Reply { after_ms: 4_000 }), FakeServer::new(2, FAST));
+        let upstreams = pools(&[(Strategy::Strict, &[&a], Some(1)), (Strategy::Strict, &[&b], None)]);
+        let never = async || upstreams.resolve(0, Fallback::Never, &query(), 1, LIMITS).await;
+        assert_eq!(&*never().await.unwrap().upstream, "fake1");
+        a.set(Silent);
+        for _ in 0..10 {
+            assert_eq!(never().await.unwrap_err(), ResolveError::Exhausted);
+        }
+        assert_eq!(b.received(), 0, "queries that left the pool");
     }
 
     #[tokio::test(start_paused = true)]
