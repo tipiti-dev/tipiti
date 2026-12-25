@@ -95,7 +95,8 @@ impl Connector {
                 None => Vec::new(),
             }
         };
-        match self.bootstrap().await {
+        // Rare, and large: every waiting query would reserve the space.
+        match Box::pin(self.bootstrap()).await {
             Ok((addresses, ttl)) => {
                 let found = with_port(&addresses);
                 let expires = Instant::now() + Duration::from_secs(ttl.clamp(300, 86_400).into());

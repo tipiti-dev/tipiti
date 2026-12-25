@@ -591,7 +591,7 @@ impl Resolver {
         let generation = self.cache.generation();
         let is_current = Arc::ptr_eq(settings, &self.settings.load());
         let guard = FlightGuard { resolver: self.clone(), key };
-        let (settings, query) = (settings.clone(), *query);
+        let (settings, query) = (settings.clone(), Arc::new(*query));
         let client_hash = client_hash(client);
         tokio::spawn(async move {
             let result =

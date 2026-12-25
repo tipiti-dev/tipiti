@@ -137,9 +137,9 @@ pub async fn exchange(
                 Some(connection) => (connection.clone(), true),
                 None => {
                     let connection = if padded {
-                        Connection::start(connector.tls(&[b"dot"]).await?)
+                        Connection::start(Box::pin(connector.tls(&[b"dot"])).await?)
                     } else {
-                        Connection::start(connector.tcp().await?)
+                        Connection::start(Box::pin(connector.tcp()).await?)
                     };
                     *current = Some(connection.clone());
                     (connection, false)

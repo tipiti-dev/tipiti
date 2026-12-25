@@ -72,7 +72,7 @@ pub async fn exchange(
             match current.as_ref().filter(|(_, c)| c.close_reason().is_none()) {
                 Some((_, connection)) => (connection.clone(), true),
                 None => {
-                    let (endpoint, connection) = connect(connector).await?;
+                    let (endpoint, connection) = Box::pin(connect(connector)).await?;
                     *current = Some((endpoint, connection.clone()));
                     (connection, false)
                 }
