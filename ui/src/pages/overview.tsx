@@ -25,7 +25,9 @@ export function useStatus() {
 export function Overview() {
   const { status, reload } = useStatus();
   const [minutes, setMinutes] = useState(60);
-  const { data: stats } = usePolling<Stats>(`/stats?minutes=${minutes}`, 10);
+  // The daemon reads its whole log for this. A column of the chart covers one
+  // minute, or 6 and 24 for the longer ranges.
+  const { data: stats } = usePolling<Stats>(`/stats?minutes=${minutes}`, minutes > 60 ? 60 : 30);
   // The status changes every two seconds. The same elements as before let
   // Preact skip the chart and its table until new statistics arrive.
   const chart = useMemo(
