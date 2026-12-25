@@ -362,6 +362,32 @@ impl Recent {
         (start > 0).then(|| self.dropped + start as u64)
     }
 
+    /// Adds the matching ones of the newest entries before a number, as many as
+    /// one step may read. Sets `oldest` to the id of the last entry it read.
+    /// Returns the number to go on from, or `None` at the end of the log or
+    /// when the page is full.
+    fn search(
+        &self,
+        before: u64,
+        filter: &QueryFilter,
+        oldest: &mut u64,
+        found: &mut Vec<QueryEntry>,
+    ) -> Option<u64> {
+        let end = before.saturating_sub(self.dropped).min(self.entries.len() as u64) as usize;
+        let start = end.saturating_sub(SCAN_STEP);
+        for stored in self.entries.range(start..end).rev() {
+            if found.len() >= filter.limit {
+                return None;
+            }
+            *oldest = stored.id;
+            let client = if filter.client.is_empty() { String::new() } else { stored.client.to_string() };
+            if matches(filter, &stored.domain, &client, self.name(stored.device), stored.outcome) {
+                found.push(self.entry(stored));
+            }
+        }
+        (start > 0).then(|| self.dropped + start as u64)
+    }
+
     fn entry(&self, stored: &Stored) -> QueryEntry {
         let detail = stored.detail.as_deref();
         QueryEntry {
@@ -615,24 +641,23 @@ impl Journal {
 
     /// Reads the log, newest first. May read files, so call it off the async threads.
     pub fn queries(&self, filter: &QueryFilter) -> QueryPage {
+        self.queries_with(filter, || self.waiting.let_them_go())
+    }
+
+    /// `pause` runs before each step in memory, while the log is not locked.
+    /// Entries that leave the memory before their step are read from the disk.
+    fn queries_with(&self, filter: &QueryFilter, mut pause: impl FnMut()) -> QueryPage {
         let before = filter.before.unwrap_or(u64::MAX);
         let mut entries = Vec::new();
-        let mut oldest_in_memory = u64::MAX;
-        {
-            let recent = self.recent();
-            for stored in recent.entries.iter().rev() {
-                oldest_in_memory = stored.id;
-                if stored.id >= before {
-                    continue;
-                }
-                let client = stored.client.to_string();
-                if matches(filter, &stored.domain, &client, recent.name(stored.device), stored.outcome) {
-                    entries.push(recent.entry(stored));
-                    if entries.len() == filter.limit {
-                        break;
-                    }
-                }
-            }
+        // The disk continues where the memory ended.
+        let mut oldest = before;
+        let mut next = {
+            let recent = lock(&self.recent);
+            Some(recent.dropped + recent.entries.partition_point(|entry| entry.id < before) as u64)
+        };
+        while let Some(number) = next {
+            pause();
+            next = lock(&self.recent).search(number, filter, &mut oldest, &mut entries);
         }
         if entries.len() < filter.limit {
             let segments = {
@@ -640,7 +665,7 @@ impl Journal {
                 disk.flush();
                 disk.segments()
             };
-            read_segments(&segments, filter, before.min(oldest_in_memory), &mut entries);
+            read_segments(&segments, filter, oldest, &mut entries);
         }
         let next = if entries.len() == filter.limit { entries.last().map(|e| e.id) } else { None };
         QueryPage { entries, next }
@@ -2114,6 +2139,56 @@ mod tests {
             assert!(test.journal.recent.try_lock().is_ok(), "the log is locked during pause {pauses}");
         });
         assert_eq!(pauses, 20, "pauses | expected: 10 to read the entries and 10 to compare the names");
+    }
+
+    #[test]
+    fn a_search_locks_the_log_for_one_step_at_a_time() {
+        let visits = (0..10 * SCAN_STEP).map(|n| Visit::to(format!("{n}.example")));
+        let test = log_of("search-steps", visits);
+        let filter = QueryFilter { search: "nowhere".into(), limit: 100, ..Default::default() };
+        let mut pauses = 0;
+        let page = test.journal.queries_with(&filter, || {
+            pauses += 1;
+            assert!(test.journal.recent.try_lock().is_ok(), "the log is locked during pause {pauses}");
+        });
+        assert!(page.entries.is_empty() && page.next.is_none());
+        assert_eq!(pauses, 10, "pauses | expected: one for each step");
+    }
+
+    #[test]
+    fn entries_that_leave_the_memory_during_a_search_come_from_the_disk() {
+        let count = 5 * SCAN_STEP;
+        // The numbers of entries that leave: none, a part of a step, more than
+        // was read, and all.
+        for leaving in [0, SCAN_STEP / 2, 4 * SCAN_STEP + 1, count] {
+            let test = TestJournal::new(&format!("search-leaving-{leaving}"), |c| {
+                c.limits.log_disk = ByteSize(1 << 20)
+            });
+            for n in 0..count {
+                test.add(&format!("{n}.example"), Outcome::Forwarded);
+            }
+            let filter = QueryFilter { limit: 2 * count, ..Default::default() };
+            let mut pauses = 0;
+            let page = test.journal.queries_with(&filter, || {
+                pauses += 1;
+                if pauses == 2 {
+                    for _ in 0..leaving {
+                        assert!(test.journal.recent().drop_oldest());
+                    }
+                    test.add("later.example", Outcome::Forwarded);
+                }
+            });
+            let received: Vec<_> = page.entries.into_iter().map(|entry| entry.domain).collect();
+            let expected: Vec<_> = (0..count).rev().map(|n| format!("{n}.example")).collect();
+            // Not `assert_eq`, which would print all names.
+            let same = received.iter().zip(&expected).take_while(|(a, b)| a == b).count();
+            assert!(
+                received == expected,
+                "{leaving} entries left the memory | received: {} entries, of which the first {same} are right \
+                 | expected: {count}",
+                received.len()
+            );
+        }
     }
 
     #[test]
