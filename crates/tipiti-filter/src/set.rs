@@ -1,17 +1,24 @@
 //! The compiled domain set: sorted 64-bit hashes plus, for each one, which
 //! lists it came from. The whole set is one byte buffer, usually a mapped file.
 //!
-//! Layout, little-endian:
+//! Layout, little-endian and without padding:
 //!
 //! ```text
 //! magic[8] version:u32 list_count:u32 seed:u64 checksum:u64
-//! section[4]: { count:u64 hashes_at:u64 combos_at:u64 }
-//! combo_count:u64 combos_at:u64 names_at:u64 names_len:u64
-//! ...hashes: u64 | combo indexes: u16 | combo masks: u64 | list ids, one per line
+//! section[4]: { count:u64 bits:u64 at:u64 }
+//! combo_count:u64 masks_at:u64 names_at:u64 names_len:u64
+//! for each section that is not empty, at `at`:
+//!     count entries: { rest of the hash: 4 to 8 bytes, combo index: 0 to 2 bytes }
+//!     directory: u32 for each bucket, and one more for the end
+//! combo masks: u64 | list ids, one per line
 //! ```
 //!
-//! A combo is a distinct group of lists. Real lists overlap in few
-//! ways, so two bytes per domain keep full attribution.
+//! The first `bits` bits of a hash choose its bucket, and the directory tells
+//! which entries the bucket has. An entry keeps only the whole bytes that hold
+//! the other bits, so bucket and entry together give back the full hash.
+//!
+//! A combo is a distinct group of lists. Real lists overlap in few ways, so one
+//! byte is usually enough for full attribution, and a single list needs none.
 
 use crate::parse::{Rule, Scope};
 use memmap2::Mmap;
@@ -19,7 +26,7 @@ use std::{fmt, fs::File, io, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub(crate) const MAGIC: [u8; 8] = *b"TIPITISD";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 pub(crate) const SECTIONS: usize = 4;
 pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 32;
 /// The checksum covers everything after itself.
@@ -29,8 +36,38 @@ pub(crate) const CHECKSUM_AT: usize = 24;
 pub(crate) const PRECEDENCE: [(bool, bool); SECTIONS] =
     [(true, true), (false, true), (true, false), (false, false)];
 
+/// Buckets are numbered with at most this many bits.
+const MAX_BITS: u32 = 32;
+
 /// DNS names have at most 127 labels.
 const MAX_LABELS: usize = 128;
+/// Nearly all names have fewer labels than this.
+const USUAL_LABELS: usize = 16;
+
+/// The bucket of a key when there are `1 << bits` of them.
+pub(crate) fn bucket(key: u64, bits: u32) -> usize {
+    // Two steps, because no bits at all would shift by 64 at once.
+    (key >> 32 >> (32 - bits)) as usize
+}
+
+/// Bytes that hold the bits of a key that its bucket does not give.
+pub(crate) fn rest_size(bits: u32) -> usize {
+    (64 - bits).div_ceil(8) as usize
+}
+
+/// Bytes of the directory: one offset for each bucket, and the end.
+pub(crate) fn directory_size(bits: u32) -> u64 {
+    ((1 << bits) + 1) * 4
+}
+
+/// Bytes of a combo index.
+pub(crate) fn combo_size(combos: usize) -> usize {
+    match combos {
+        0 | 1 => 0,
+        2..=256 => 1,
+        _ => 2,
+    }
+}
 
 // Rules with different scopes share the hash of their domain; these constants
 // keep their keys apart.
@@ -45,32 +82,25 @@ pub(crate) fn scope_key(hash: u64, scope: Scope) -> u64 {
     }
 }
 
-/// Hashes of a name and all its parents, computed in one pass from the right.
-/// The seed makes collisions impossible to prepare in advance.
-pub struct NameHashes {
-    /// `(hash, offset of the suffix)`, top-level domain first.
-    suffixes: [(u64, u8); MAX_LABELS],
-    len: usize,
+/// `(hash, offset)` of a name and all its parents, top-level domain first, in
+/// one pass from the right. The seed makes collisions impossible to prepare in
+/// advance. `name` must be lowercase, without a trailing dot.
+fn suffix_hashes(name: &[u8], seed: u64) -> impl Iterator<Item = (u64, u8)> {
+    let (mut hash, mut end) = (seed, name.len().min(255));
+    let next = move || {
+        if end == 0 {
+            return None;
+        }
+        let start = name[..end].iter().rposition(|&b| b == b'.').map_or(0, |dot| dot + 1);
+        hash = xxh3_64_with_seed(&name[start..end], hash);
+        end = start.saturating_sub(1);
+        Some((hash, start as u8))
+    };
+    std::iter::from_fn(next).take(MAX_LABELS)
 }
 
-impl NameHashes {
-    /// `name` must be lowercase, without a trailing dot.
-    pub fn new(name: &[u8], seed: u64) -> Self {
-        let mut hashes = Self { suffixes: [(0, 0); MAX_LABELS], len: 0 };
-        let (mut hash, mut end) = (seed, name.len().min(255));
-        while end > 0 && hashes.len < MAX_LABELS {
-            let start = name[..end].iter().rposition(|&b| b == b'.').map_or(0, |dot| dot + 1);
-            hash = xxh3_64_with_seed(&name[start..end], hash);
-            hashes.suffixes[hashes.len] = (hash, start as u8);
-            hashes.len += 1;
-            end = start.saturating_sub(1);
-        }
-        hashes
-    }
-
-    pub(crate) fn full(&self) -> Option<u64> {
-        self.suffixes[..self.len].last().map(|s| s.0)
-    }
+pub(crate) fn name_hash(name: &[u8], seed: u64) -> Option<u64> {
+    suffix_hashes(name, seed).last().map(|(hash, _)| hash)
 }
 
 /// A rule that matched a name.
@@ -130,14 +160,16 @@ impl std::ops::Deref for Bytes {
 #[derive(Clone, Copy, Default)]
 struct Section {
     count: usize,
-    hashes_at: usize,
-    combos_at: usize,
+    bits: u32,
+    entries_at: usize,
+    directory_at: usize,
 }
 
 pub struct DomainSet {
     bytes: Bytes,
     seed: u64,
     sections: [Section; SECTIONS],
+    combo_size: usize,
     combo_masks_at: usize,
     lists: Vec<String>,
 }
@@ -160,6 +192,11 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
     let mut word = [0; 8];
     word.copy_from_slice(&bytes[at..at + 8]);
     u64::from_le_bytes(word)
+}
+
+/// A combo index of 0 to 2 bytes.
+fn read_combo(bytes: &[u8]) -> usize {
+    bytes.iter().rev().fold(0, |index, byte| index << 8 | usize::from(*byte))
 }
 
 impl DomainSet {
@@ -194,33 +231,46 @@ impl DomainSet {
         let word =
             |at: usize| usize::try_from(read_u64(&bytes, at)).map_err(|_| invalid("offset out of range"));
         // Offsets are checked once here, so lookups can index without failing.
-        let fits = |at: usize, count: usize, size: usize| {
-            count.checked_mul(size).and_then(|len| at.checked_add(len)).is_some_and(|end| end <= bytes.len())
+        let part = |at: usize, count: usize, size: usize| {
+            count.checked_mul(size).and_then(|len| bytes.get(at..at.checked_add(len)?))
         };
-        let mut sections = [Section::default(); SECTIONS];
-        for (n, section) in sections.iter_mut().enumerate() {
-            let at = 32 + n * 24;
-            *section = Section { count: word(at)?, hashes_at: word(at + 8)?, combos_at: word(at + 16)? };
-            if !fits(section.hashes_at, section.count, 8) || !fits(section.combos_at, section.count, 2) {
-                return Err(invalid("section out of range"));
-            }
-        }
         let tail = 32 + SECTIONS * 24;
         let (combo_count, combo_masks_at) = (word(tail)?, word(tail + 8)?);
         let (names_at, names_len) = (word(tail + 16)?, word(tail + 24)?);
-        if !fits(combo_masks_at, combo_count, 8) || !fits(names_at, names_len, 1) {
+        let (Some(_), Some(names)) = (part(combo_masks_at, combo_count, 8), part(names_at, names_len, 1))
+        else {
             return Err(invalid("tables out of range"));
-        }
-        for section in &sections {
-            let combos = &bytes[section.combos_at..section.combos_at + section.count * 2];
-            if combos.as_chunks().0.iter().any(|c| usize::from(u16::from_le_bytes(*c)) >= combo_count) {
+        };
+        let combo_size = combo_size(combo_count);
+        let mut sections = [Section::default(); SECTIONS];
+        for (n, section) in sections.iter_mut().enumerate() {
+            let at = 32 + n * 24;
+            let (count, bits, entries_at) = (word(at)?, word(at + 8)?, word(at + 16)?);
+            if count == 0 {
+                continue;
+            }
+            let bits = u32::try_from(bits).ok().filter(|bits| *bits <= MAX_BITS);
+            let bits = bits.ok_or(invalid("too many buckets"))?;
+            let (rest, directory_size) = (rest_size(bits), usize::try_from(directory_size(bits)));
+            let stride = rest + combo_size;
+            let entries = part(entries_at, count, stride).ok_or(invalid("section out of range"))?;
+            let directory_at = entries_at + entries.len();
+            let directory = directory_size.ok().and_then(|size| part(directory_at, size, 1));
+            let directory = directory.ok_or(invalid("directory out of range"))?.as_chunks().0;
+            let offsets = || directory.iter().map(|offset| u32::from_le_bytes(*offset) as usize);
+            // From 0 to `count` without a step back: no bucket leaves the entries.
+            let ends = (offsets().next(), offsets().next_back());
+            if ends != (Some(0), Some(count)) || !offsets().is_sorted() {
+                return Err(invalid("directory out of order"));
+            }
+            if entries.chunks_exact(stride).any(|entry| read_combo(&entry[rest..]) >= combo_count) {
                 return Err(invalid("combo out of range"));
             }
+            *section = Section { count, bits, entries_at, directory_at };
         }
-        let names =
-            std::str::from_utf8(&bytes[names_at..names_at + names_len]).map_err(|_| invalid("list names"))?;
+        let names = std::str::from_utf8(names).map_err(|_| invalid("list names"))?;
         let lists = names.lines().map(str::to_owned).collect();
-        Ok(Self { seed: read_u64(&bytes, 16), sections, combo_masks_at, lists, bytes })
+        Ok(Self { seed: read_u64(&bytes, 16), sections, combo_size, combo_masks_at, lists, bytes })
     }
 
     /// Ids of the lists, in bit order.
@@ -251,13 +301,26 @@ impl DomainSet {
         if self.is_empty() || enabled == 0 {
             return None;
         }
-        let hashes = NameHashes::new(name, self.seed);
+        // Room for the longest names is 2 KB, too much to clear for each lookup.
+        let (mut usual, mut long);
+        let hashes: &mut [(u64, u8)] = if name.iter().filter(|b| **b == b'.').count() < USUAL_LABELS {
+            usual = [(0, 0); USUAL_LABELS];
+            &mut usual
+        } else {
+            long = [(0, 0); MAX_LABELS];
+            &mut long
+        };
+        let mut labels = 0;
+        for (slot, suffix) in hashes.iter_mut().zip(suffix_hashes(name, self.seed)) {
+            *slot = suffix;
+            labels += 1;
+        }
         for (section, (allow, important)) in self.sections.iter().zip(PRECEDENCE) {
             if section.count == 0 {
                 continue;
             }
-            for (depth, &(hash, offset)) in hashes.suffixes[..hashes.len].iter().enumerate().rev() {
-                let own = if depth + 1 == hashes.len { Scope::Exact } else { Scope::Subdomains };
+            for (depth, &(hash, offset)) in hashes[..labels].iter().enumerate().rev() {
+                let own = if depth + 1 == labels { Scope::Exact } else { Scope::Subdomains };
                 for scope in [own, Scope::Suffix] {
                     let lists = self.find(section, scope_key(hash, scope)) & enabled;
                     if lists != 0 {
@@ -269,36 +332,96 @@ impl DomainSet {
         None
     }
 
-    /// Lists containing the key; 0 when absent.
-    ///
-    /// Hashes are uniform, so interpolation lands within a few entries of the
-    /// target and touches far fewer pages than a binary search.
+    /// Lists containing the key; 0 when absent. Hashes are uniform, so a bucket
+    /// has few entries and they are next to each other.
     fn find(&self, section: &Section, key: u64) -> u64 {
-        let hash_at = |index: usize| read_u64(&self.bytes, section.hashes_at + index * 8);
-        let (mut low, mut high) = (0, section.count);
-        let (mut low_value, mut high_value) = (0u64, u64::MAX);
-        let mut steps = 0;
+        let rest = rest_size(section.bits);
+        let kept = u64::MAX >> (64 - rest * 8);
+        // The start of the bucket and, right after it, the start of the next one.
+        let range = read_u64(&self.bytes, section.directory_at + bucket(key, section.bits) * 4);
+        let (mut low, mut high) = (range as u32 as usize, (range >> 32) as usize);
         while low < high {
-            // Bounded steps keep a badly distributed file at binary search cost.
-            let middle = if steps < 6 && high - low > 8 {
-                let span = u128::from(high_value - low_value).max(1);
-                let guess = u128::from(key - low_value) * (high - low - 1) as u128 / span;
-                low + guess as usize
-            } else {
-                low + (high - low) / 2
-            };
-            steps += 1;
-            let value = hash_at(middle);
-            match value.cmp(&key) {
+            let middle = low + (high - low) / 2;
+            let at = section.entries_at + middle * (rest + self.combo_size);
+            // Reads more than the rest, but never past the file: the directory
+            // comes after the last entry and has at least 8 bytes.
+            match (read_u64(&self.bytes, at) & kept).cmp(&(key & kept)) {
                 std::cmp::Ordering::Equal => {
-                    let at = section.combos_at + middle * 2;
-                    let combo = u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]);
-                    return read_u64(&self.bytes, self.combo_masks_at + usize::from(combo) * 8);
+                    let combo = read_combo(&self.bytes[at + rest..][..self.combo_size]);
+                    return read_u64(&self.bytes, self.combo_masks_at + combo * 8);
                 }
-                std::cmp::Ordering::Less => (low, low_value) = (middle + 1, value),
-                std::cmp::Ordering::Greater => (high, high_value) = (middle, value),
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
             }
         }
         0
+    }
+}
+
+/// What tests of the compiler look at.
+#[cfg(test)]
+impl DomainSet {
+    /// Every key of each section with its lists, in the order of the file.
+    pub(crate) fn rules(&self) -> [Vec<(u64, u64)>; SECTIONS] {
+        self.sections.map(|section| {
+            let (rest, stride) = (rest_size(section.bits), rest_size(section.bits) + self.combo_size);
+            let start = |bucket| read_u64(&self.bytes, section.directory_at + bucket * 4) as u32 as usize;
+            let mut rules = Vec::new();
+            let buckets = if section.count == 0 { 0 } else { 1usize << section.bits };
+            for bucket in 0..buckets {
+                let end = if bucket + 1 == buckets { section.count } else { start(bucket + 1) };
+                for n in start(bucket)..end {
+                    let entry = &self.bytes[section.entries_at + n * stride..][..stride];
+                    let low = entry[..rest].iter().rev().fold(0, |key, byte| key << 8 | u64::from(*byte));
+                    let key = (bucket as u64) << (32 - section.bits) << 32 | low;
+                    let mask = read_u64(&self.bytes, self.combo_masks_at + read_combo(&entry[rest..]) * 8);
+                    rules.push((key, mask));
+                }
+            }
+            rules
+        })
+    }
+
+    pub(crate) fn lists_with(&self, section: usize, key: u64) -> u64 {
+        self.find(&self.sections[section], key)
+    }
+
+    /// Bytes of an entry.
+    pub(crate) fn stride(&self, section: usize) -> usize {
+        rest_size(self.sections[section].bits) + self.combo_size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_split_at_every_number_of_bits() {
+        let key = 0x89ab_cdef_0123_4567;
+        for (bits, expected_bucket, expected_rest) in
+            [(0, 0, 8), (1, 1, 8), (7, 0x44, 8), (8, 0x89, 7), (16, 0x89ab, 6), (32, 0x89ab_cdef, 4)]
+        {
+            assert_eq!(bucket(key, bits), expected_bucket, "bucket with {bits} bits");
+            assert_eq!(rest_size(bits), expected_rest, "bytes left with {bits} bits");
+        }
+        assert_eq!([0, 8, 32].map(directory_size), [8, 1028, 17_179_869_188]);
+    }
+
+    #[test]
+    fn combo_indexes_take_the_bytes_they_need() {
+        for (combos, size) in [(0, 0), (1, 0), (2, 1), (256, 1), (257, 2), (65_536, 2)] {
+            assert_eq!(combo_size(combos), size, "bytes for {combos} combos");
+        }
+        assert_eq!([&[][..], &[7], &[7, 1]].map(read_combo), [0, 7, 263]);
+    }
+
+    #[test]
+    fn a_parent_has_the_same_hash_as_a_name_and_as_a_suffix() {
+        let suffixes: Vec<_> = suffix_hashes(b"a.b.example", 5).collect();
+        assert_eq!(suffixes.iter().map(|s| s.1).collect::<Vec<_>>(), [4, 2, 0]);
+        assert_eq!(name_hash(b"b.example", 5), Some(suffixes[1].0));
+        assert_ne!(name_hash(b"b.example", 6), Some(suffixes[1].0));
+        assert_eq!(name_hash(b"", 5), None);
     }
 }

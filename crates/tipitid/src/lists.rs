@@ -174,7 +174,12 @@ impl Lists {
         if file.is_empty() {
             return Arc::default();
         }
-        DomainSet::open(&self.directory.join(file)).map(Arc::new).unwrap_or_default()
+        DomainSet::open(&self.directory.join(file)).map(Arc::new).unwrap_or_else(|_| {
+            // Damaged, or written by another version of Tipiti. Forget it, or
+            // `compile` would find the same inputs and leave the set empty.
+            self.state().index.compiled = Compiled::default();
+            Arc::default()
+        })
     }
 
     /// Compiles the enabled lists if their content changed. `None` means that
@@ -207,7 +212,13 @@ impl Lists {
                 Some(Arc::new(set))
             }
             Err(error) => {
-                state.compile_error = Some(format!("The previous lists stay active: {error}"));
+                // An earlier set can be unreadable, or compiled before any list was there.
+                let effect = if previous.inputs.is_empty() {
+                    "No list is active"
+                } else {
+                    "The previous lists stay active"
+                };
+                state.compile_error = Some(format!("{effect}: {error}"));
                 None
             }
         }
@@ -499,6 +510,68 @@ mod tests {
         let reopened = Lists::open(fixture.directory.join("data")).unwrap();
         assert!(blocks(&reopened.open_compiled(), "a.com"));
         assert!(reopened.compile(&fixture.config, 3).is_none());
+    }
+
+    /// After an upgrade the lists are the same, but the compiled file is not.
+    #[tokio::test]
+    async fn unreadable_sets_are_compiled_again_from_the_same_lists() {
+        const VERSION_AT: usize = 8;
+        let fixture = Fixture::new("version", &["||a.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let data = fixture.directory.join("data");
+        for (seed, at) in [(2, VERSION_AT), (3, 40)] {
+            let compiled = fixture.lists.state().index.compiled.file.clone();
+            let mut bytes = fs::read(data.join(&compiled)).unwrap();
+            bytes[at] ^= 1;
+            fs::write(data.join(&compiled), bytes).unwrap();
+
+            let restarted = Lists::open(data.clone()).unwrap();
+            assert!(restarted.open_compiled().is_empty(), "a file with a different byte {at} was used");
+            let set = restarted.compile(&fixture.config, seed);
+            let set = set.unwrap_or_else(|| panic!("byte {at} changed: not compiled | expected: a new set"));
+            assert!(blocks(&set, "a.com"), "byte {at} changed: a.com is not blocked");
+            assert!(restarted.compile(&fixture.config, 9).is_none(), "compiled again without a reason");
+            fixture.lists.state().index.compiled = restarted.state().index.compiled.clone();
+        }
+    }
+
+    /// Nothing blocks then, so the panel must not claim that older lists do.
+    #[tokio::test]
+    async fn a_failed_compilation_without_an_earlier_set_says_that_no_list_is_active() {
+        let mut fixture = Fixture::new("no-set", &["||a.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let big: String = (0..200_000).map(|n| format!("||host{n}.example^\n")).collect();
+        fixture.rewrite(0, &big);
+        fixture.config.limits.lists = ByteSize::mib(1);
+        assert!(fixture.update(2).await.is_none());
+
+        let data = fixture.directory.join("data");
+        let compiled = data.join(&fixture.lists.state().index.compiled.file);
+        fs::write(compiled, "from another version").unwrap();
+        let restarted = Lists::open(data).unwrap();
+        assert!(restarted.open_compiled().is_empty(), "an unreadable set was used");
+        assert!(restarted.compile(&fixture.config, 3).is_none(), "the set has to exceed the limit");
+        let warnings = restarted.warnings(&fixture.config);
+        assert!(
+            warnings.len() == 1 && warnings[0].starts_with("No list is active: "),
+            "warnings: {warnings:?} | expected: one that starts with \"No list is active: \""
+        );
+    }
+
+    /// The daemon compiles before it downloads, which leaves an empty set.
+    #[tokio::test]
+    async fn a_first_list_that_cannot_be_compiled_does_not_name_earlier_lists() {
+        let big: String = (0..200_000).map(|n| format!("||host{n}.example^\n")).collect();
+        let mut fixture = Fixture::new("first-big", &[&big]);
+        fixture.config.limits.lists = ByteSize::mib(1);
+        let empty = fixture.lists.compile(&fixture.config, 1);
+        assert!(empty.is_some_and(|set| set.is_empty()), "expected an empty set before the download");
+        assert!(fixture.update(2).await.is_none(), "the set has to exceed the limit");
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            warnings.len() == 1 && warnings[0].starts_with("No list is active: "),
+            "warnings: {warnings:?} | expected: one that starts with \"No list is active: \""
+        );
     }
 
     #[tokio::test]

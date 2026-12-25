@@ -27,7 +27,8 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **Invalid origin certificates**: Tipiti connects to the origin first. If the certificate is not valid, it passes the
   connection through, and the browser shows the original error.
 - **A blocked name is blocked in the proxy too**, whatever the device's level, because the proxy resolves names for it.
-- **Domain sets** store 64-bit hashes with list bits, about 10 bytes per domain, in a memory-mapped file.
+- **Domain sets** store 64-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
+  so a domain takes about 8 bytes in most sets and 7 in large ones.
 
 ## Dependencies
 

@@ -10,9 +10,10 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 const CHECKSUM: std::ops::Range<usize> = 24..32;
 
 /// An intact file to damage. Random bytes would never get past the header.
+/// It has enough rules for several buckets.
 static INTACT: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let mut compiler = Compiler::new(7, vec!["one".into(), "two".into()]);
-    for n in 0..60u8 {
+    for n in 0..240u8 {
         let domain = format!("n{}.example", n / 2);
         let scope = [Scope::Suffix, Scope::Exact, Scope::Subdomains][usize::from(n % 3)];
         compiler.add_rule(n % 2, Rule { domain: &domain, scope, allow: n % 5 == 0, important: n % 7 == 0 });
