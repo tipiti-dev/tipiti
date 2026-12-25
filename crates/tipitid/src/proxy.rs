@@ -249,7 +249,7 @@ pub struct ProxyModule {
     journal: Arc<Journal>,
     wanted: watch::Sender<Option<Wanted>>,
     state: Mutex<State>,
-    pairs: Mutex<Passthrough>,
+    pairs: Arc<PassthroughFile>,
     local: RwLock<Local>,
     pub rules_changed: Notify,
     needs_rules: AtomicBool,
@@ -264,33 +264,57 @@ struct Local {
 }
 
 /// Devices and hosts that are not inspected because they refuse our certificate.
+#[derive(Default)]
 struct Passthrough {
-    file: PathBuf,
     pairs: Vec<PassthroughPair>,
     failures: HashMap<(String, String), (u32, u64)>,
 }
 
-impl Passthrough {
-    fn open(file: PathBuf) -> Self {
+/// The pairs and the file that keeps them.
+struct PassthroughFile {
+    path: PathBuf,
+    current: Mutex<Passthrough>,
+    /// Held during a write, so that an older version never replaces a newer one.
+    writing: Mutex<()>,
+    /// A write that has not begun yet will include every change until then.
+    is_write_due: AtomicBool,
+}
+
+impl PassthroughFile {
+    fn open(path: PathBuf) -> Arc<Self> {
         let pairs =
-            std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { file, pairs, failures: HashMap::new() }
+            std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let current = Mutex::new(Passthrough { pairs, failures: HashMap::new() });
+        Arc::new(Self { path, current, writing: Mutex::default(), is_write_due: AtomicBool::new(false) })
     }
 
+    /// Writes the pairs on another thread. A device can cause this at any time,
+    /// and waiting for a slow disk would delay DNS answers.
+    fn save(self: &Arc<Self>) {
+        if self.is_write_due.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _writing = lock(&this.writing);
+            this.is_write_due.store(false, Ordering::Release);
+            let bytes = serde_json::to_vec(&lock(&this.current).pairs).unwrap_or_default();
+            if let Err(error) = tipiti_platform::files::write_atomic(&this.path, &bytes) {
+                eprintln!("tipitid: cannot write {}: {error}", this.path.display());
+            }
+        });
+    }
+}
+
+impl Passthrough {
     fn contains(&self, device: &str, host: &str) -> bool {
         self.pairs.iter().any(|p| p.host == host && p.device == device)
     }
 
-    fn save(&self) {
-        let bytes = serde_json::to_vec(&self.pairs).unwrap_or_default();
-        if let Err(error) = tipiti_platform::files::write_atomic(&self.file, &bytes) {
-            eprintln!("tipitid: cannot write {}: {error}", self.file.display());
-        }
-    }
-
-    fn failed(&mut self, device: String, host: String, now: u64) {
+    /// Counts a failed handshake. Returns whether this added a pair.
+    fn failed(&mut self, device: String, host: String, now: u64) -> bool {
         if self.contains(&device, &host) {
-            return;
+            return false;
         }
         if self.failures.len() >= MAX_PAIRS {
             self.failures.clear();
@@ -301,14 +325,14 @@ impl Passthrough {
         }
         *count += 1;
         if *count < FAILURES {
-            return;
+            return false;
         }
         self.failures.remove(&(device.clone(), host.clone()));
         if self.pairs.len() >= MAX_PAIRS {
             self.pairs.remove(0);
         }
         self.pairs.push(PassthroughPair { device, host, since: now });
-        self.save();
+        true
     }
 }
 
@@ -407,7 +431,7 @@ impl ProxyModule {
             journal,
             wanted: watch::Sender::new(None),
             state: Mutex::default(),
-            pairs: Mutex::new(Passthrough::open(data.join("passthrough.json"))),
+            pairs: PassthroughFile::open(data.join("passthrough.json")),
             local: RwLock::default(),
             rules_changed: Notify::new(),
             needs_rules: AtomicBool::new(false),
@@ -459,7 +483,7 @@ impl ProxyModule {
             rules: report.rules,
             scriptlets: report.scriptlets,
             ca: report.ca.clone(),
-            passthrough: lock(&self.pairs).pairs.clone(),
+            passthrough: lock(&self.pairs.current).pairs.clone(),
             transparent: state.redirecting && self.launcher.redirect_result() == Some(Ok(())),
         }
     }
@@ -493,7 +517,7 @@ impl ProxyModule {
         // The new certificate arrives with the next report.
         for _ in 0..50 {
             if self.ca_pem() != old {
-                lock(&self.pairs).failures.clear();
+                lock(&self.pairs.current).failures.clear();
                 return Ok(());
             }
             sleep(Duration::from_millis(100)).await;
@@ -502,10 +526,8 @@ impl ProxyModule {
     }
 
     pub fn clear_passthrough(&self) {
-        let mut pairs = lock(&self.pairs);
-        pairs.pairs.clear();
-        pairs.failures.clear();
-        pairs.save();
+        *lock(&self.pairs.current) = Passthrough::default();
+        self.pairs.save();
     }
 
     /// Keeps the process as configured, forever.
@@ -663,7 +685,10 @@ impl ProxyModule {
             }
             ToCore::HandshakeFailed { client, host } => {
                 let device = self.device(client);
-                lock(&self.pairs).failed(device, host, unix_seconds());
+                let is_new = lock(&self.pairs.current).failed(device, host, unix_seconds());
+                if is_new {
+                    self.pairs.save();
+                }
             }
             ToCore::Blocked { client, host, rule, url } => {
                 let reason = Some(Reason { lists: vec!["url".into()], rule });
@@ -693,7 +718,7 @@ impl ProxyModule {
         let filter = self.resolver.filter();
         let who = self.resolver.identify(client);
         let verdict = self.resolver.decide(&filter, who, host.as_bytes());
-        let failed_before = lock(&self.pairs).contains(&self.device(client), &host);
+        let failed_before = lock(&self.pairs.current).contains(&self.device(client), &host);
         let is_off = !filter.enabled || self.resolver.paused_seconds() > 0;
         let action = if resolve && verdict.is_blocked() {
             // The proxy resolves names for its clients, so it must not be a
@@ -1238,23 +1263,50 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_stop_inspection_and_survive_a_restart() {
-        let file = std::env::temp_dir().join(format!("tipitid-pairs-{}.json", std::process::id()));
-        let mut pairs = Passthrough::open(file.clone());
+    fn repeated_failures_stop_inspection() {
+        let mut pairs = Passthrough::default();
         let fail = |pairs: &mut Passthrough, now| pairs.failed("tv".into(), "pinned.example".into(), now);
-        fail(&mut pairs, 0);
-        fail(&mut pairs, FAILURE_WINDOW + 1);
+        assert!(!fail(&mut pairs, 0));
+        assert!(!fail(&mut pairs, FAILURE_WINDOW + 1));
         assert!(!pairs.contains("tv", "pinned.example"), "old failures do not count");
-        fail(&mut pairs, FAILURE_WINDOW + 2);
+        assert!(fail(&mut pairs, FAILURE_WINDOW + 2), "a new pair has to be saved");
         assert!(pairs.contains("tv", "pinned.example"));
         assert!(!pairs.contains("phone", "pinned.example"));
-        assert!(Passthrough::open(file.clone()).contains("tv", "pinned.example"));
+        assert!(!fail(&mut pairs, FAILURE_WINDOW + 3), "a known pair needs no other write");
         for n in 0..MAX_PAIRS + 5 {
             for now in [0, 1] {
                 pairs.failed("tv".into(), format!("{n}.example"), now);
             }
         }
         assert_eq!(pairs.pairs.len(), MAX_PAIRS);
-        std::fs::remove_file(file).unwrap();
+    }
+
+    /// One thread runs DNS and this, so waiting for the disk would stop both.
+    #[tokio::test]
+    async fn pairs_survive_a_restart_without_waiting_for_the_disk() {
+        let path = std::env::temp_dir().join(format!("tipitid-pairs-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let file = PassthroughFile::open(path.clone());
+        let fail = |host: &str| {
+            for now in [0, 1] {
+                lock(&file.current).failed("tv".into(), host.into(), now);
+            }
+            file.save();
+        };
+        {
+            // Like a disk that is busy with an earlier write.
+            let _slow_disk = lock(&file.writing);
+            (0..50).for_each(|n| fail(&format!("{n}.example")));
+            assert!(!path.exists());
+        }
+        let saved = || lock(&PassthroughFile::open(path.clone()).current).pairs.len();
+        for _ in 0..500 {
+            if saved() == 50 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(saved(), 50, "pairs in the file");
+        std::fs::remove_file(path).unwrap();
     }
 }

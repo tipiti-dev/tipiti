@@ -101,9 +101,16 @@ impl Lists {
         self.directory.join(format!("{id}.txt"))
     }
 
+    /// Waits for the disk, so call it off the async threads.
     fn save_index(&self) {
+        self.index_writer()();
+    }
+
+    /// Writes the index as it is now, whenever it is called.
+    fn index_writer(&self) -> impl FnOnce() + Send + 'static {
         let bytes = serde_json::to_vec(&self.state().index).unwrap_or_default();
-        let _ = tipiti_platform::files::write_atomic(&self.directory.join("index.json"), &bytes);
+        let path = self.directory.join("index.json");
+        move || drop(tipiti_platform::files::write_atomic(&path, &bytes))
     }
 
     /// Whether the file of a downloaded list is missing or has another size than
@@ -350,7 +357,12 @@ impl Lists {
                 }
             }
         }
-        self.save_index();
+        let write = self.index_writer();
+        let _ = off_thread(move || {
+            write();
+            Ok(())
+        })
+        .await;
     }
 
     /// `None` means that the list did not change. A damaged list is downloaded
