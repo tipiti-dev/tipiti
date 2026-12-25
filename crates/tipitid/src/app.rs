@@ -240,15 +240,25 @@ impl App {
     }
 
     /// Applies a document to the running modules. On failure, the previous
-    /// configuration is running again when this returns.
+    /// configuration is running again when this returns. A client that closes
+    /// its connection meanwhile does not leave half of the change behind.
     async fn apply(
+        self: &Arc<Self>,
+        change: impl FnOnce(&Document) -> Result<Document, ConfigError> + Send + 'static,
+        save: bool,
+    ) -> ApiResult<Applied> {
+        let app = self.clone();
+        to_the_end(async move { app.apply_now(change, save).await }).await
+    }
+
+    async fn apply_now(
         self: &Arc<Self>,
         change: impl FnOnce(&Document) -> Result<Document, ConfigError>,
         save: bool,
     ) -> ApiResult<Applied> {
         let mut services = self.services.lock().await;
         let old = read(&self.document);
-        let new = change(&old)?;
+        let new = Arc::new(change(&old)?);
         let config = &*new.config;
         let access = self.access(config).map_err(|message| {
             ApiFailure::invalid_config(vec![ConfigIssue { path: "panel.cert".into(), message }])
@@ -257,7 +267,10 @@ impl App {
         let result = match self.bind(&mut services, config).await {
             Ok(issues) if issues.is_empty() => {
                 if save {
-                    self.file.save(&new).map_err(ApiFailure::from)
+                    // The disk can take long, and DNS uses this thread.
+                    let (app, new) = (self.clone(), new.clone());
+                    let saved = tokio::task::spawn_blocking(move || app.file.save(&new)).await;
+                    saved.unwrap_or_else(|e| Err(ConfigError::Io(e.into()))).map_err(ApiFailure::from)
                 } else {
                     Ok(())
                 }
@@ -285,7 +298,7 @@ impl App {
         self.journal.configure(config);
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
-        write(&self.document, Arc::new(new));
+        write(&self.document, new);
         self.configured.notify_waiters();
         // Compiles or downloads whatever the new settings need.
         self.lists.wake();
@@ -377,9 +390,8 @@ impl App {
 
     /// Reads the configuration file again, after a signal or on request.
     pub async fn reload(self: &Arc<Self>) -> ApiResult<Applied> {
-        let current = self.settings();
-        let file = &self.file;
-        self.apply(|_| file.load(&current), false).await
+        let app = self.clone();
+        self.apply(move |_| app.file.load(&app.settings()), false).await
     }
 
     pub fn shutdown(&self) {
@@ -487,7 +499,7 @@ impl Backend for App {
     async fn apply_profile(&self, profile: Profile) -> ApiResult<()> {
         let limits = Config::for_profile(profile).limits;
         let app = Shared(self).app()?;
-        let change = |old: &Document| old.with_config(Config { limits, ..Config::clone(&old.config) });
+        let change = move |old: &Document| old.with_config(Config { limits, ..Config::clone(&old.config) });
         app.apply(change, true).await.map(drop)
     }
 
@@ -549,7 +561,7 @@ impl Backend for App {
     }
 
     async fn put_config(&self, new: ConfigDocument) -> ApiResult<Applied> {
-        let change = |old: &Document| {
+        let change = move |old: &Document| {
             if new.revision != old.revision() {
                 return Err(ConfigError::Conflict);
             }
@@ -559,7 +571,7 @@ impl Backend for App {
     }
 
     async fn put_raw_config(&self, raw: RawConfig) -> ApiResult<Applied> {
-        let change = |old: &Document| {
+        let change = move |old: &Document| {
             if raw.revision != old.revision() {
                 return Err(ConfigError::Conflict);
             }
@@ -712,9 +724,33 @@ pub fn default_paths() -> Paths {
     }
 }
 
+/// Runs `work` in a task of its own, so that it ends even if the caller does not
+/// wait for it.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = ApiResult<T>> + Send + 'static,
+) -> ApiResult<T> {
+    let failed = |error| Err(ApiFailure::new(500, format!("the change was interrupted: {error}")));
+    tokio::spawn(work).await.unwrap_or_else(failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_is_completed_without_its_client() {
+        let is_complete = Arc::new(AtomicBool::new(false));
+        let done = is_complete.clone();
+        let change = to_the_end(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            done.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(1), change).await.is_err(), "the client waited");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(is_complete.load(Ordering::Relaxed), "the change stopped with its client");
+    }
+
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     #[tokio::test(start_paused = true)]

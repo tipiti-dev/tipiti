@@ -2,7 +2,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV6},
 };
-use tipiti_protocol::net::{BindTarget, Endpoint, InterfaceAddress, resolve_bind};
+use tipiti_protocol::net::{Endpoint, InterfaceAddress};
 
 /// Addresses of all interfaces, as the system reports them now.
 pub fn addresses() -> io::Result<Vec<InterfaceAddress>> {
@@ -27,11 +27,6 @@ pub fn socket_address(endpoint: Endpoint, port: u16) -> SocketAddr {
         IpAddr::V6(v6) => SocketAddrV6::new(v6, port, 0, endpoint.scope).into(),
         ip => SocketAddr::new(ip, port),
     }
-}
-
-/// Socket addresses for the given bind targets.
-pub fn resolve(targets: &[BindTarget], port: u16) -> io::Result<Vec<SocketAddr>> {
-    Ok(resolve_bind(targets, &addresses()?).into_iter().map(|e| socket_address(e, port)).collect())
 }
 
 #[cfg(test)]
