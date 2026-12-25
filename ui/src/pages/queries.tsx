@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts';
 import { call, get, listen, post, whileVisible } from '../api.ts';
 import { clock, milliseconds } from '../format.ts';
@@ -34,6 +34,12 @@ export function passes(entry: QueryEntry, search: string, client: string, outcom
   );
 }
 
+/** A page from the server below the live entries that arrived after it was asked for. */
+export function withArrivals(page: QueryEntry[], shown: QueryEntry[], newestBefore: number): QueryEntry[] {
+  const newest = Math.max(newestBefore, page[0]?.id ?? 0);
+  return [...shown.filter((entry) => entry.id > newest), ...page];
+}
+
 /** Adds a custom rule, replacing the opposite one for the same domain. */
 export function withRule(rules: string[], domain: string, allow: boolean): string[] {
   const [block, exception] = [`||${domain}^`, `@@||${domain}^`];
@@ -67,9 +73,15 @@ export function Queries() {
     if (before) parameters.set('before', String(before));
     return get<QueryPage>(`/queries?${parameters}`);
   };
+  const newest = useRef(0);
+  newest.current = entries[0]?.id ?? 0;
+  const reloads = useRef(0);
   const reload = async () => {
+    const [turn, newestBefore] = [++reloads.current, newest.current];
     const page = await query();
-    setEntries(page.entries);
+    // A slow answer for earlier filters must not replace a later one.
+    if (turn !== reloads.current) return;
+    setEntries((shown) => withArrivals(page.entries, shown, newestBefore));
     setNext(page.next ?? null);
   };
 
