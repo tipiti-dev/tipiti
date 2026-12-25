@@ -286,8 +286,8 @@ impl FakeCore {
     }
 
     async fn load(&mut self, rules: &str) {
-        self.to_proxy.send(ToProxy::BeginRules { lists: 1, resources: None }).unwrap();
-        self.to_proxy.send(ToProxy::List(rules.into())).unwrap();
+        self.to_proxy.send(ToProxy::BeginRules { generation: 1, lists: 1, resources: None }).unwrap();
+        self.to_proxy.send(ToProxy::List { generation: 1, text: rules.into() }).unwrap();
         self.wait("the rules", |r| r.rules > 0).await;
     }
 
@@ -658,6 +658,34 @@ async fn enrollment_page_and_trust_test() {
         let result = connect_tls(stream, core.device_roots(&authority, enrolled), "127.0.0.1", &[]).await;
         assert_eq!(result.is_ok(), trusted);
     }
+}
+
+/// Two updates in quick succession, with their messages mixed in the queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let begin = |generation| ToProxy::BeginRules { generation, lists: 2, resources: None };
+    let list = |generation, name: &str, rules: usize| ToProxy::List {
+        generation,
+        text: (0..rules).map(|n| format!("/{name}{n}/*$script\n")).collect(),
+    };
+    for message in [
+        begin(1),
+        list(1, "old-a", 1),
+        begin(2),
+        list(2, "new-a", 3),
+        list(1, "old-b", 1),
+        list(2, "new-b", 4),
+        list(1, "late", 1),
+    ] {
+        core.to_proxy.send(message).unwrap();
+    }
+    core.wait("the rules", |r| r.rules > 0).await;
+    // A wrong engine would replace the right one within the next reports.
+    tokio::time::sleep(tipiti_proxy::REPORT_INTERVAL * 3).await;
+    let rules = core.report.lock().unwrap().rules;
+    assert_eq!(rules, 7, "rules in use: {rules} | expected: the 7 of both lists of the latest update");
 }
 
 #[tokio::test(flavor = "multi_thread")]

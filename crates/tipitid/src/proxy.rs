@@ -575,6 +575,8 @@ impl ProxyModule {
         send(ToProxy::Configure(Box::new(current.settings.clone()))).await?;
         lock(&self.state).outgoing = Some(outgoing.clone());
         let mut sent_rules = None;
+        let mut generation = 0;
+        let mut _sending = None;
         self.rules_changed.notify_one();
         let mut last_report = Instant::now();
         let mut ticks = tokio::time::interval(RENEWAL);
@@ -609,7 +611,11 @@ impl ProxyModule {
                 () = self.rules_changed.notified() => {
                     let new = self.rules(lists, &settings());
                     if sent_rules.as_ref() != Some(&new) {
-                        tokio::spawn(send_rules(new.clone(), outgoing.clone()));
+                        generation += 1;
+                        // Ends the previous transfer, which has no use any more. What it
+                        // already queued has an older generation.
+                        let sending = tokio::spawn(send_rules(generation, new.clone(), outgoing.clone()));
+                        _sending = Some(AbortOnDrop(sending));
                         sent_rules = Some(new);
                     }
                 }
@@ -746,7 +752,7 @@ struct Rules {
 }
 
 /// Sends the lists one at a time, so only one is in memory here.
-async fn send_rules(rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
+async fn send_rules(generation: u64, rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
     async fn read(path: PathBuf) -> String {
         let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
         String::from_utf8_lossy(&bytes.ok().and_then(Result::ok).unwrap_or_default()).into_owned()
@@ -755,12 +761,14 @@ async fn send_rules(rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
         Some((path, ..)) => Some(read(path).await),
         None => None,
     };
-    let begin = ToProxy::BeginRules { lists: rules.files.len() + 1, resources };
-    if outgoing.send(begin).await.is_err() || outgoing.send(ToProxy::List(rules.custom)).await.is_err() {
+    let begin = ToProxy::BeginRules { generation, lists: rules.files.len() + 1, resources };
+    let custom = ToProxy::List { generation, text: rules.custom };
+    if outgoing.send(begin).await.is_err() || outgoing.send(custom).await.is_err() {
         return;
     }
     for (path, ..) in rules.files {
-        if outgoing.send(ToProxy::List(read(path).await)).await.is_err() {
+        let list = ToProxy::List { generation, text: read(path).await };
+        if outgoing.send(list).await.is_err() {
             return;
         }
     }
