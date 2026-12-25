@@ -40,6 +40,8 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **The query log in memory** consists of encoded blocks of 16 KiB that need nothing from outside. The oldest block leaves
   as a whole. Full blocks never change, so statistics and searches share them and read without the lock that DNS needs. A
   block that leaves meanwhile stays in memory, outside `limits.log_memory`, until its last reader is done.
+- **Downloaded lists** stay on disk as gzip, with the bytes that the server sent, because OpenWrt keeps them on a RAM disk.
+  The checksum of gzip also finds damage. A list that comes uncompressed is compressed with the fastest level.
 - **Compiled URL rules** are a memory-mapped file too. `adblock` does not check the offsets in it, and a checksum finds
   damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
   next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the

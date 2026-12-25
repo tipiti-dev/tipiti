@@ -1,0 +1,211 @@
+//! Downloaded lists as they are kept: as gzip, because on a router they lie on
+//! a RAM disk. The checksum inside also finds damage.
+
+use flate2::{Compression, bufread::MultiGzDecoder, write::GzEncoder};
+use std::{
+    fs::File,
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    path::Path,
+};
+use tipiti_filter::{ListCount, count_rules};
+
+/// What was found in a list while it was stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// Bytes of the text.
+    pub bytes: u64,
+    /// Bytes of the file.
+    pub file_bytes: u64,
+    pub count: ListCount,
+}
+
+/// Refuses to read more than the limit.
+struct Limited<R> {
+    from: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.from.read(buffer)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(length as u64)
+            .ok_or_else(|| io::Error::other("the list is larger than limits.list_download"))?;
+        Ok(length)
+    }
+}
+
+/// Writes a copy of everything that is read.
+struct Tee<R, W> {
+    from: R,
+    to: W,
+}
+
+impl<R: Read, W: Write> Read for Tee<R, W> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let length = self.from.read(buffer)?;
+        self.to.write_all(&buffer[..length])?;
+        Ok(length)
+    }
+}
+
+/// Reads a list to its end while it goes to `path`: as the server sent it when
+/// that is gzip, compressed here otherwise. Fails if it is damaged, not a list
+/// or larger than the limit, which counts before and after decompression.
+pub fn store(source: impl Read, is_gzip: bool, limit: u64, path: &Path) -> Result<Stored, String> {
+    let file = File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut file = BufWriter::new(file);
+    let source = Limited { from: source, remaining: limit };
+    let checked = if is_gzip {
+        let copied = BufReader::new(Tee { from: source, to: &mut file });
+        // A gzip file may have several parts, and one decoder reads only the first.
+        check(MultiGzDecoder::new(copied), limit)
+    } else {
+        let mut encoder = GzEncoder::new(&mut file, Compression::fast());
+        check(Tee { from: source, to: &mut encoder }, limit)
+            .and_then(|checked| encoder.finish().map(|_| checked))
+    };
+    let (bytes, count) = checked.map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
+            format!("the download is damaged: {error}")
+        }
+        _ => error.to_string(),
+    })?;
+    if !count.is_list {
+        return Err("the download has no usable rules; the previous version stays active".into());
+    }
+    let file = file.into_inner().map_err(|e| e.to_string())?;
+    let file_bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    Ok(Stored { bytes, file_bytes, count })
+}
+
+fn check(text: impl Read, limit: u64) -> io::Result<(u64, ListCount)> {
+    let mut text = BufReader::new(Limited { from: text, remaining: limit });
+    let count = count_rules(&mut text)?;
+    Ok((limit - text.get_ref().remaining, count))
+}
+
+/// Opens a stored list, or the plain text of an earlier version. A damaged
+/// compressed file fails while it is read, at its end at the latest.
+pub fn open(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
+    let file = BufReader::new(File::open(path)?);
+    Ok(match path.extension().is_some_and(|end| end == "gz") {
+        true => Box::new(BufReader::new(MultiGzDecoder::new(file))),
+        false => Box::new(file),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    const LIMIT: u64 = 1 << 20;
+
+    /// A file that is deleted when the test ends.
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("tipiti-store-{}-{name}", std::process::id())))
+        }
+        fn read(&self) -> io::Result<String> {
+            let mut text = String::new();
+            open(&self.0)?.read_to_string(&mut text)?;
+            Ok(text)
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn gzip(text: &str) -> Vec<u8> {
+        let mut out = GzEncoder::new(Vec::new(), Compression::default());
+        out.write_all(text.as_bytes()).unwrap();
+        out.finish().unwrap()
+    }
+
+    fn sample() -> String {
+        (0..20_000).map(|n| format!("||host{n}.example^\n! note {n}\n")).collect()
+    }
+
+    #[test]
+    fn lists_come_back_as_they_were_whatever_the_server_sent() {
+        let (file, text) = (TestFile::new("same.gz"), sample());
+        let plain = store(text.as_bytes(), false, LIMIT, &file.0).unwrap();
+        assert_eq!((plain.bytes, plain.count.domains), (text.len() as u64, 20_000));
+        assert_eq!(plain.file_bytes, fs::metadata(&file.0).unwrap().len());
+        assert!(plain.file_bytes < plain.bytes / 3, "{} bytes for {}", plain.file_bytes, plain.bytes);
+        assert!(file.read().unwrap() == text, "a list compressed here is another one now");
+
+        let (first, second) = text.split_at(text.len() / 3);
+        for sent in [gzip(&text), [gzip(first), gzip(second)].concat()] {
+            let stored = store(&sent[..], true, LIMIT, &file.0).unwrap();
+            assert_eq!((stored.bytes, &stored.count), (plain.bytes, &plain.count));
+            assert!(fs::read(&file.0).unwrap() == sent, "expected the bytes that the server sent");
+            assert!(file.read().unwrap() == text, "a list compressed by the server is another one now");
+        }
+    }
+
+    #[test]
+    fn plain_files_of_earlier_versions_open() {
+        let file = TestFile::new("plain.txt");
+        fs::write(&file.0, "||a.com^\n").unwrap();
+        assert_eq!(file.read().unwrap(), "||a.com^\n");
+    }
+
+    #[test]
+    fn damage_is_found_in_downloads_and_in_files() {
+        let (file, packed) = (TestFile::new("damaged.gz"), gzip(&sample()));
+        let mut changed = packed.clone();
+        changed[packed.len() / 2] ^= 4;
+        let mut wrong_sum = packed.clone();
+        wrong_sum[packed.len() - 6] ^= 1;
+        let garbage = [&packed[..], b"garbage"].concat();
+        for (name, damaged) in [
+            ("a lost end", &packed[..packed.len() - 9]),
+            ("a lost checksum", &packed[..packed.len() - 8]),
+            ("only the start", &packed[..100]),
+            ("nothing", &[]),
+            ("a changed bit", &changed),
+            ("another checksum", &wrong_sum),
+            ("more after the end", &garbage),
+        ] {
+            let error = store(damaged, true, LIMIT, &file.0).expect_err(name);
+            assert!(error.starts_with("the download is damaged"), "{name}: {error}");
+            fs::write(&file.0, damaged).unwrap();
+            assert!(file.read().is_err(), "a file with {name} was read without an error");
+        }
+    }
+
+    #[test]
+    fn limits_count_before_and_after_decompression() {
+        let (file, text) = (TestFile::new("limit.gz"), sample());
+        let packed = gzip(&text);
+        for (sent, is_gzip) in [(&packed[..], true), (text.as_bytes(), false)] {
+            let size = text.len() as u64;
+            assert!(store(sent, is_gzip, size, &file.0).is_ok(), "a list as large as the limit");
+            let error = store(sent, is_gzip, size - 1, &file.0).unwrap_err();
+            assert!(error.contains("limits.list_download"), "one byte less, gzip {is_gzip}: {error}");
+        }
+        // Empty parts take space on the disk but have no text.
+        let empty: Vec<u8> = gzip("").repeat(2_000);
+        let error = store(&empty[..], true, 30_000, &file.0).unwrap_err();
+        assert!(error.contains("limits.list_download"), "{} bytes without text: {error}", empty.len());
+        assert!(fs::metadata(&file.0).unwrap().len() <= 30_000);
+    }
+
+    #[test]
+    fn pages_are_refused() {
+        let file = TestFile::new("page.gz");
+        let page = "\n <!doctype html><p>Service unavailable ||x^";
+        for (sent, is_gzip) in [(page.as_bytes(), false), (&gzip(page)[..], true)] {
+            let error = store(sent, is_gzip, LIMIT, &file.0).unwrap_err();
+            assert!(error.contains("no usable rules"), "gzip {is_gzip}: {error}");
+        }
+    }
+}
