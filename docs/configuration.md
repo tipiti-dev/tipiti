@@ -217,6 +217,9 @@ Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so th
 | `proxy.max_connections` | `over_limit`: connect without filtering, or refuse. One client gets half |
 | `proxy.body_buffer` | The rest of that page passes unchanged |
 
+DNS never waits for the disk log. If the disk is so slow that more than 1 MiB of entries waits for it (or a quarter of
+`limits.log_disk`, if that is less), new entries are not written to it, and Tipiti prints how many.
+
 `tipitid --profile minimal|standard|full` chooses initial limits on the first start.
 
 ## Panel access

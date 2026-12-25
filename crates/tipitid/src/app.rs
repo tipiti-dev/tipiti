@@ -10,6 +10,7 @@ use crate::{
     services::{self, Services},
 };
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, PoisonError, RwLock},
@@ -344,15 +345,7 @@ impl App {
             }
         });
 
-        let app = self.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(FLUSH_INTERVAL).await;
-                if app.settings().limits.log_disk.bytes() > 0 {
-                    app.journal.flush();
-                }
-            }
-        });
+        tokio::spawn(self.journal.clone().write_disk_log(FLUSH_INTERVAL));
 
         let app = self.clone();
         tokio::spawn(async move {
@@ -514,7 +507,9 @@ impl Backend for App {
     }
 
     async fn clear_queries(&self) -> ApiResult<()> {
-        self.journal.clear().map_err(|e| ApiFailure::new(500, format!("cannot delete the log: {e}")))
+        let journal = self.journal.clone();
+        let cleared = tokio::task::spawn_blocking(move || journal.clear()).await.map_err(io::Error::other);
+        cleared.flatten().map_err(|e| ApiFailure::new(500, format!("cannot delete the log: {e}")))
     }
 
     fn config(&self) -> ConfigDocument {
