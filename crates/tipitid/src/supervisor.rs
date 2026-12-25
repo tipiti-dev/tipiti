@@ -58,7 +58,7 @@ mod linux {
         process::{ExitStatus, Stdio},
     };
     use tipiti_platform::{
-        firewall::{Firewall, check_owner},
+        firewall::Firewall,
         privileges::{
             User, become_user, die_with_parent, give_config, give_directory, is_root, own_program, user,
         },
@@ -246,7 +246,7 @@ mod linux {
                     let owner = self.proxy_user.or(self.core_user).map_or(0, |u| u.uid);
                     let result = match &self.proxy {
                         None => Err("the proxy is not running".into()),
-                        Some(_) => check_owner(plan.port, owner).and_then(|()| firewall.apply(plan)),
+                        Some(_) => firewall.check_owner(plan.port, owner).and_then(|()| firewall.apply(plan)),
                     };
                     Some(Event::Redirect(result.err()))
                 }

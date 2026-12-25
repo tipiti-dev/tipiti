@@ -12,9 +12,11 @@ use std::{
 };
 use tipiti_protocol::net::{Cidr, parse_mac};
 
-/// How long the redirection survives without [`Firewall::renew`].
+/// How long the redirection survives without [`Firewall::apply`].
 pub const EXPIRY_SECONDS: u32 = 5;
 const TABLE: &str = "inet tipiti";
+/// The set of interfaces in [`TABLE`] whose entries expire.
+const ACTIVE: &str = "active";
 /// Local networks are never redirected. The proxy would connect to them from
 /// the router itself, past the rules that separate them.
 const LOCAL_V4: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3";
@@ -59,10 +61,20 @@ fn renewal(plan: &Plan) -> String {
     // Adding an entry again does not extend it, so it is replaced. The script
     // is one transaction: there is no moment without the entry.
     format!(
-        "add element {TABLE} active {{ {names} }}\n\
-         delete element {TABLE} active {{ {names} }}\n\
-         add element {TABLE} active {{ {names} }}\n"
+        "add element {TABLE} {ACTIVE} {{ {names} }}\n\
+         delete element {TABLE} {ACTIVE} {{ {names} }}\n\
+         add element {TABLE} {ACTIVE} {{ {names} }}\n"
     )
+}
+
+/// Restarts the timeout. This happens every second, so it asks the kernel
+/// itself and starts `nft` only when that fails.
+fn renew(plan: &Plan) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if crate::netlink::renew_interfaces("tipiti", ACTIVE, &plan.interfaces).is_ok() {
+        return Ok(());
+    }
+    nft(&renewal(plan))
 }
 
 /// The complete rules for a plan.
@@ -83,7 +95,7 @@ pub fn script(plan: &Plan) -> Result<String, String> {
     let mut script = format!(
         "add table {TABLE}\ndelete table {TABLE}\n\
 table {TABLE} {{
-  set active {{ type ifname; flags timeout; timeout {EXPIRY_SECONDS}s; }}
+  set {ACTIVE} {{ type ifname; flags timeout; timeout {EXPIRY_SECONDS}s; }}
   chain redirected {{ meta l4proto tcp redirect to :{port}; }}
   chain connections {{
     type nat hook prerouting priority dstnat; policy accept;
@@ -124,8 +136,8 @@ fn is_served_by(tables: &[String], port: u16, uid: u32) -> bool {
     !owners.is_empty() && owners.iter().all(|owner| *owner == Some(uid))
 }
 
-/// Checks that a redirection would really end at a process of `uid`.
-pub fn check_owner(port: u16, uid: u32) -> Result<(), String> {
+/// Like [`is_served_by`], for the sockets of this system.
+fn is_served_according_to_files(port: u16, uid: u32) -> bool {
     let read = |path: &str| {
         let mut listening = String::new();
         let file = std::fs::File::open(path).map(std::io::BufReader::new);
@@ -139,10 +151,7 @@ pub fn check_owner(port: u16, uid: u32) -> Result<(), String> {
         }
         listening
     };
-    if is_served_by(&[read("/proc/net/tcp"), read("/proc/net/tcp6")], port, uid) {
-        return Ok(());
-    }
-    Err(format!("port {port} does not belong to the proxy, so nothing is redirected to it"))
+    is_served_by(&[read("/proc/net/tcp"), read("/proc/net/tcp6")], port, uid)
 }
 
 fn nft(script: &str) -> io::Result<()> {
@@ -167,6 +176,10 @@ fn nft(script: &str) -> io::Result<()> {
 #[derive(Default)]
 pub struct Firewall {
     active: Option<Plan>,
+    /// The kernel does not tell the owners of ports, as on OpenWrt without
+    /// `kmod-inet-diag`. Each question would make it look for the module.
+    #[cfg(target_os = "linux")]
+    has_no_socket_diagnosis: bool,
 }
 
 impl Firewall {
@@ -181,13 +194,34 @@ impl Firewall {
         nft(&format!("add table {TABLE}\ndelete table {TABLE}\n"))
     }
 
+    /// Checks that a redirection would really end at a process of `uid`.
+    pub fn check_owner(&mut self, port: u16, uid: u32) -> Result<(), String> {
+        if self.is_served(port, uid) {
+            return Ok(());
+        }
+        Err(format!("port {port} does not belong to the proxy, so nothing is redirected to it"))
+    }
+
+    fn is_served(&mut self, port: u16, uid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        if !self.has_no_socket_diagnosis {
+            match crate::netlink::listener_owners(port) {
+                Ok(owners) => return !owners.is_empty() && owners.iter().all(|owner| *owner == uid),
+                Err(_) => self.has_no_socket_diagnosis = true,
+            }
+        }
+        is_served_according_to_files(port, uid)
+    }
+
     /// Installs the plan, or renews it when it did not change.
     pub fn apply(&mut self, plan: Plan) -> Result<(), String> {
         let is_renewal = self.active.as_ref() == Some(&plan);
-        let script = if is_renewal { renewal(&plan) } else { script(&plan)? };
-        // If someone else flushed the rules, the next call installs them again.
+        // After a failure, the next call starts from the beginning.
         self.active = None;
-        nft(&script).map_err(|e| format!("cannot change the firewall: {e}"))?;
+        // A renewal also fails when someone else flushed the rules.
+        if !is_renewal || renew(&plan).is_err() {
+            nft(&script(&plan)?).map_err(|e| format!("cannot change the firewall: {e}"))?;
+        }
         self.active = Some(plan);
         Ok(())
     }
@@ -264,16 +298,95 @@ mod tests {
         assert!(script(&Plan { rules, ..plan() }).unwrap_err().starts_with("invalid device"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn both_ways_to_find_the_owner_of_a_port_agree() {
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        for has_no_socket_diagnosis in [false, true] {
+            let mut firewall = Firewall::default();
+            firewall.has_no_socket_diagnosis = has_no_socket_diagnosis;
+            let mut is_owner = |port, uid| firewall.check_owner(port, uid).is_ok();
+            for address in ["127.0.0.1:0", "[::]:0"] {
+                let listener = std::net::TcpListener::bind(address).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let found = (is_owner(port, me), is_owner(port, me + 1));
+                assert_eq!(found, (true, false), "{address}, from files: {has_no_socket_diagnosis}");
+                drop(listener);
+                let is_closed = crate::netlink::tests::within_seconds(|| !is_owner(port, me));
+                assert!(is_closed, "nobody listens, from files: {has_no_socket_diagnosis}");
+            }
+            assert_eq!(firewall.has_no_socket_diagnosis, has_no_socket_diagnosis);
+        }
+    }
+
+    /// The set of active interfaces, as `nft` shows it.
+    #[cfg(target_os = "linux")]
+    fn list() -> String {
+        let output = Command::new("nft").args(["list", "set", "inet", "tipiti", ACTIVE]).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The firewall is one for the whole system, so its tests take turns.
+    #[cfg(target_os = "linux")]
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Needs root and nftables, as in the development container.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn renewal_without_nft_restarts_the_timeout() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut firewall) = Firewall::open() else { return };
+        let plan = Plan { interfaces: vec!["br-lan".into(), "a-name-15-chars".into()], ..plan() };
+        let renew = || crate::netlink::renew_interfaces("tipiti", ACTIVE, &plan.interfaces);
+        assert_eq!(renew().unwrap_err().kind(), io::ErrorKind::NotFound, "there is no table yet");
+        firewall.apply(plan.clone()).unwrap();
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            renew().unwrap();
+        }
+        assert!(plan.interfaces.iter().all(|name| list().contains(name)), "after 8 s: {}", list());
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(EXPIRY_SECONDS) + 1));
+        assert!(!list().contains("br-lan"), "expired: {}", list());
+        // Also when the entries are gone, but not the set.
+        renew().unwrap();
+        assert!(plan.interfaces.iter().all(|name| list().contains(name)), "again: {}", list());
+    }
+
+    /// Needs root and nftables, as in the development container.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nft_can_renew_the_same_entries() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut firewall) = Firewall::open() else { return };
+        firewall.apply(plan()).unwrap();
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            // What `renew` does when the kernel refuses the message.
+            nft(&renewal(&plan())).unwrap();
+        }
+        assert!(list().contains("br-lan"), "after 6 s: {}", list());
+    }
+
+    /// Needs root and nftables, as in the development container.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_renewal_brings_flushed_rules_back() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut firewall) = Firewall::open() else { return };
+        firewall.apply(plan()).unwrap();
+        Firewall::remove().unwrap();
+        assert_eq!(list(), "", "someone flushed the rules");
+        firewall.apply(plan()).unwrap();
+        assert!(list().contains("br-lan"), "the renewal installs them: {}", list());
+    }
+
     /// Needs root and nftables, as in the development container.
     #[cfg(target_os = "linux")]
     #[test]
     fn rules_expire_without_renewal() {
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(mut firewall) = Firewall::open() else { return };
-        let list = || {
-            let output =
-                Command::new("nft").args(["list", "set", "inet", "tipiti", "active"]).output().unwrap();
-            String::from_utf8(output.stdout).unwrap()
-        };
         firewall.apply(plan()).unwrap();
         for _ in 0..3 {
             std::thread::sleep(std::time::Duration::from_secs(3));
