@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::BufReader,
     net::{TcpStream, tcp::OwnedReadHalf},
     sync::{mpsc, oneshot},
     time::timeout,
@@ -21,6 +22,9 @@ const QUEUE: usize = 1024;
 /// Longer than the core needs, even when its upstreams are slow.
 const DECISION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The messages of the core.
+pub type Incoming = BufReader<OwnedReadHalf>;
+
 /// Sends questions and events to the core.
 pub struct Link {
     outgoing: mpsc::Sender<ToCore>,
@@ -29,7 +33,7 @@ pub struct Link {
 }
 
 impl Link {
-    pub async fn connect(port: u16, token: String) -> io::Result<(Arc<Self>, OwnedReadHalf)> {
+    pub async fn connect(port: u16, token: String) -> io::Result<(Arc<Self>, Incoming)> {
         let stream = TcpStream::connect(("127.0.0.1", port)).await?;
         stream.set_nodelay(true)?;
         let (reader, mut writer) = stream.into_split();
@@ -42,7 +46,10 @@ impl Link {
                 }
             }
         });
-        Ok((Arc::new(Self { outgoing, waiting: Mutex::default(), next_id: AtomicU64::new(1) }), reader))
+        Ok((
+            Arc::new(Self { outgoing, waiting: Mutex::default(), next_id: AtomicU64::new(1) }),
+            ipc::buffered(reader),
+        ))
     }
 
     /// Asks the core about a connection. Without an answer nothing is
@@ -88,7 +95,7 @@ impl Link {
 }
 
 /// Reads the next message of the core. Fails when the core is gone.
-pub async fn receive(link: &Link, reader: &mut OwnedReadHalf) -> io::Result<ToProxy> {
+pub async fn receive(link: &Link, reader: &mut Incoming) -> io::Result<ToProxy> {
     tokio::select! {
         message = ipc::read(reader, ipc::MAX_TO_PROXY) => message,
         // The writer ends when the core is gone, and closes its half of the

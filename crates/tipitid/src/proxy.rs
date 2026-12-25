@@ -28,7 +28,7 @@ use tipiti_protocol::{
 };
 use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, Settings, ToCore, ToProxy};
 use tokio::{
-    io::{AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncWrite, AsyncWriteExt},
     net::{TcpListener, tcp::OwnedReadHalf},
     sync::{Notify, mpsc, oneshot, watch},
     time::{sleep, timeout},
@@ -588,7 +588,7 @@ impl ProxyModule {
         let _stop_writing = AbortOnDrop(tokio::spawn(write_messages(writer, queue, rule_queue)));
         let (sender, mut incoming) = mpsc::channel::<ToCore>(256);
         let reading = tokio::spawn(async move {
-            let mut reader = BufReader::new(reader);
+            let mut reader = ipc::buffered(reader);
             while let Ok(message) = ipc::read(&mut reader, ipc::MAX_TO_CORE).await {
                 if sender.send(message).await.is_err() {
                     return;

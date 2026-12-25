@@ -1,8 +1,10 @@
 //! A group of listeners that can move to other addresses while running.
 
+use crate::activity::probes;
+use socket2::SockRef;
 use std::{collections::BTreeMap, io, net::SocketAddr};
 use tokio::{
-    net::{TcpListener, TcpSocket},
+    net::{TcpListener, TcpSocket, TcpStream},
     task::JoinHandle,
 };
 
@@ -108,7 +110,7 @@ pub fn tcp(address: SocketAddr) -> io::Result<TcpListener> {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => {
             let socket = TcpSocket::new_v6()?;
-            socket2::SockRef::from(&socket).set_only_v6(true)?;
+            SockRef::from(&socket).set_only_v6(true)?;
             socket
         }
     };
@@ -120,10 +122,45 @@ pub fn tcp(address: SocketAddr) -> io::Result<TcpListener> {
     socket.listen(256)
 }
 
+/// Accepts connections that send small messages at once and notice a peer that
+/// vanished.
+pub struct ReadyListener {
+    listener: TcpListener,
+    /// Accepted connections have the options of the listener.
+    is_inherited: bool,
+}
+
+/// `TCP_NODELAY` and keep-alive, for a connection or a listener.
+fn set_options(socket: &SockRef<'_>) -> io::Result<()> {
+    // One failure must not keep the other option from being set.
+    let nodelay = socket.set_tcp_nodelay(true);
+    socket.set_tcp_keepalive(&probes()).and(nodelay)
+}
+
+impl ReadyListener {
+    /// Opens a listener like [`tcp`].
+    pub fn open(address: SocketAddr) -> io::Result<Self> {
+        let listener = tcp(address)?;
+        // Only Linux copies all of these options to accepted connections. That
+        // saves four system calls for each of them.
+        let is_inherited = cfg!(target_os = "linux") && set_options(&SockRef::from(&listener)).is_ok();
+        Ok(Self { listener, is_inherited })
+    }
+
+    pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
+        let (stream, peer) = self.listener.accept().await?;
+        if !self.is_inherited {
+            let _ = set_options(&SockRef::from(&stream));
+        }
+        Ok((stream, peer))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpStream;
+    #[cfg(unix)]
+    use crate::activity::{PROBE_AFTER, PROBE_INTERVAL};
 
     fn serve(address: SocketAddr) -> io::Result<JoinHandle<()>> {
         let listener = tcp(address)?;
@@ -158,5 +195,33 @@ mod tests {
         let failures = listeners.apply(&[taken.local_addr().unwrap()], serve).await;
         assert_eq!(failures.len(), 1);
         TcpStream::connect(old).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_connections_have_their_options_on_every_system() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let mut listener = ReadyListener::open(address.parse().unwrap()).unwrap();
+            // Without inheritance, as on other systems, the result is the same.
+            for is_inherited in [listener.is_inherited, false] {
+                if !is_inherited {
+                    let plain = tcp(address.parse().unwrap()).unwrap();
+                    listener = ReadyListener { listener: plain, is_inherited };
+                }
+                let target = listener.listener.local_addr().unwrap();
+                let (client, accepted) = tokio::join!(TcpStream::connect(target), listener.accept());
+                let (_client, (stream, _)) = (client.unwrap(), accepted.unwrap());
+                let socket = SockRef::from(&stream);
+                let case = format!("{address}, inherited: {is_inherited}");
+                assert!(socket.tcp_nodelay().unwrap(), "{case} | small messages wait");
+                assert!(socket.keepalive().unwrap(), "{case} | no keep-alive");
+                // Windows does not tell the times.
+                #[cfg(unix)]
+                assert_eq!(
+                    (socket.tcp_keepalive_time().unwrap(), socket.tcp_keepalive_interval().unwrap()),
+                    (PROBE_AFTER, PROBE_INTERVAL),
+                    "{case}"
+                );
+            }
+        }
     }
 }

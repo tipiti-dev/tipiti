@@ -31,10 +31,7 @@ use std::{
 };
 use tipiti_ca::Authority;
 use tipiti_filter::url::{RulesKey, UrlEngine};
-use tipiti_platform::{
-    activity,
-    listen::{self, Listeners},
-};
+use tipiti_platform::listen::{Listeners, ReadyListener};
 use tokio::{net::TcpStream, task::JoinHandle};
 
 /// Short, because redirected traffic depends on noticing silence quickly.
@@ -64,13 +61,12 @@ fn accept<F: Future<Output = ()> + Send + 'static>(
     address: SocketAddr,
     handle: impl Fn(Arc<Shared>, TcpStream, SocketAddr) -> F + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
-    let listener = listen::tcp(address)?;
+    let listener = ReadyListener::open(address)?;
     let shared = shared.clone();
     Ok(tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) if shared.allows(peer.ip()) => {
-                    activity::keep_alive(&stream);
                     tokio::spawn(handle(shared.clone(), stream, peer));
                 }
                 Ok(_) => {}

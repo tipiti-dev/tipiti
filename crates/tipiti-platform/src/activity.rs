@@ -121,12 +121,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
     }
 }
 
+pub(crate) const PROBE_AFTER: Duration = Duration::from_secs(60);
+pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How the system looks for peers that vanished without closing.
+pub(crate) fn probes() -> socket2::TcpKeepalive {
+    socket2::TcpKeepalive::new().with_time(PROBE_AFTER).with_interval(PROBE_INTERVAL)
+}
+
 /// Lets the system notice peers that vanished without closing.
 pub fn keep_alive(stream: &TcpStream) {
-    let probes = socket2::TcpKeepalive::new()
-        .with_time(Duration::from_secs(60))
-        .with_interval(Duration::from_secs(15));
-    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&probes);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&probes());
 }
 
 /// Raises the number of files and connections this process may have open to

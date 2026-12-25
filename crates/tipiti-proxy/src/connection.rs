@@ -58,7 +58,6 @@ impl Context {
         peer: SocketAddr,
         slot: Slot,
     ) -> (Self, Watched<TcpStream>) {
-        let _ = stream.set_nodelay(true);
         let (stream, activity) = Watched::new(stream);
         let held = Held { slot: Arc::new(slot), activity };
         (Self { shared, client: canonical(peer.ip()), held }, stream)
