@@ -226,7 +226,16 @@ impl Files {
         }
     }
 
-    fn write(&mut self, mut lines: Vec<u8>, first_id: u64) {
+    fn write(&mut self, lines: Vec<u8>, first_id: u64) {
+        self.write_with(lines, first_id, |file, lines| file.write_all(lines));
+    }
+
+    fn write_with(
+        &mut self,
+        mut lines: Vec<u8>,
+        first_id: u64,
+        write_all: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) {
         let segment_limit = self.limit / SEGMENTS;
         if self.sizes.back().is_none_or(|(_, size)| *size >= segment_limit) {
             self.current = None;
@@ -245,10 +254,16 @@ impl Files {
         }
         // A full disk loses log entries, never DNS service.
         if let Some(file) = &mut self.current
-            && file.write_all(&lines).is_ok()
             && let Some((_, size)) = self.sizes.back_mut()
         {
-            *size += lines.len() as u64;
+            if write_all(file, &lines).is_ok() {
+                *size += lines.len() as u64;
+            } else {
+                // A part may be in the file. The next write opens it again and
+                // finds the cut line at its end.
+                *size = file.metadata().map_or(*size, |file| file.len());
+                self.current = None;
+            }
         }
     }
 
@@ -857,6 +872,48 @@ mod tests {
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
             assert_eq!(text(&received), text(&expected), "the segment after {end:?}");
             assert_eq!(log.used(), received.len() as u64, "bytes counted after {end:?}");
+        }
+    }
+
+    /// A disk with room for so many bytes more.
+    struct NearlyFullDisk {
+        room: usize,
+    }
+
+    impl NearlyFullDisk {
+        fn write_all(&self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+            file.write_all(&bytes[..self.room.min(bytes.len())])?;
+            if bytes.len() > self.room { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_partway_loses_only_its_own_entries() {
+        let lines = [line(&entry(2, "second.example")), line(&entry(3, "third.example"))];
+        let (one, both) = (lines[0].len(), lines.concat().len());
+        for (room, expected) in [
+            (0, vec!["first.example", "last.example"]),
+            (one / 2, vec!["first.example", "last.example"]),
+            (one, vec!["first.example", "second.example", "last.example"]),
+            (one + 5, vec!["first.example", "second.example", "last.example"]),
+            (both, vec!["first.example", "second.example", "third.example", "last.example"]),
+        ] {
+            let test = TestJournal::new("partial-write", |c| c.limits.log_disk = ByteSize::mib(1));
+            let log = &test.journal.disk;
+            log.write(&entry(1, "first.example"));
+            log.flush();
+            let disk = NearlyFullDisk { room };
+            lock(&log.files).write_with(lines.concat(), 2, |file, bytes| disk.write_all(file, bytes));
+            let path = &log.segments()[0].1;
+            let size = || fs::metadata(path).unwrap().len();
+            assert_eq!(lock(&log.files).used(), size(), "bytes counted after {room} of {both} were written");
+
+            log.write(&entry(4, "last.example"));
+            log.flush();
+            assert_eq!(log.used(), size(), "bytes counted after the next write, room {room}");
+            let mut found = test.all(QueryFilter::default());
+            found.reverse();
+            assert_eq!(found, expected, "entries after {room} of {both} bytes were written");
         }
     }
 
