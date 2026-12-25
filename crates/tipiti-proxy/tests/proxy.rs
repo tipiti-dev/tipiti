@@ -171,6 +171,8 @@ struct FakeCore {
     to_proxy: mpsc::UnboundedSender<ToProxy>,
     events: mpsc::UnboundedReceiver<ToCore>,
     report: Arc<Mutex<Report>>,
+    /// Seconds in which the proxy had nothing new to report.
+    alive: Arc<AtomicU32>,
     /// Generations whose lists the proxy asked for.
     asked: Arc<Mutex<Vec<u64>>>,
     process: JoinHandle<Result<(), String>>,
@@ -233,6 +235,8 @@ impl FakeCore {
         let (latest, answers) = (report.clone(), to_proxy.clone());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let questions = asked.clone();
+        let alive = Arc::new(AtomicU32::new(0));
+        let quiet_seconds = alive.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, mut writer) = stream.into_split();
@@ -255,6 +259,9 @@ impl FakeCore {
                             answers.send(ToProxy::Decision { id, decision }).unwrap();
                         }
                         ToCore::Status(new) => *latest.lock().unwrap() = *new,
+                        ToCore::Alive => {
+                            quiet_seconds.fetch_add(1, Ordering::Relaxed);
+                        }
                         ToCore::SendRules { generation } => questions.lock().unwrap().push(generation),
                         other => drop(event.send(other)),
                     }
@@ -274,8 +281,19 @@ impl FakeCore {
             name: "Home".into(),
         };
         let process = tokio::spawn(tipiti_proxy::run_with_roots(bootstrap, roots));
-        let mut core =
-            Self { proxy, enroll, settings, to_proxy, events, report, asked, process, server, directory };
+        let mut core = Self {
+            proxy,
+            enroll,
+            settings,
+            to_proxy,
+            events,
+            report,
+            alive,
+            asked,
+            process,
+            server,
+            directory,
+        };
         core.wait("the first report", |r| r.ca.is_some()).await;
         assert_eq!(core.report.lock().unwrap().failures, Vec::<String>::new());
         core
@@ -411,6 +429,27 @@ fn is_ours(stream: &TlsStream<TcpStream>) -> bool {
 
 const RULES: &str =
     "||site.example^*/ad.js$script\nsite.example##.ad\nsite.example##+js(set-constant, tracker, noopFunc)\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_proxy_repeats_only_that_it_is_alive() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    // Would be overwritten by another report.
+    core.report.lock().unwrap().pid = 1;
+    for _ in 0..100 {
+        if core.alive.load(Ordering::Relaxed) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        core.alive.load(Ordering::Relaxed) >= 2,
+        "no sign of life within 5 s | expected: one each second"
+    );
+    assert_eq!(core.report.lock().unwrap().pid, 1, "the same report came again");
+    core.load(RULES).await;
+    assert_eq!(core.report.lock().unwrap().pid, std::process::id(), "a change brings a whole report");
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn passes_blocks_and_inspects() {
