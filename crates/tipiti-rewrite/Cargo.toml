@@ -11,3 +11,6 @@ license.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 lol_html.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
