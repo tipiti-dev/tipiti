@@ -2,7 +2,7 @@
 //! records what it reports. DNS does not depend on anything here.
 
 use crate::{
-    journal::{Journal, ProxyEntry, unix_seconds},
+    journal::{Journal, ProxyEntry, ProxyKind, unix_seconds},
     lists::Lists,
     services::{on_link, resolve},
     supervisor::{Abilities, Request},
@@ -652,7 +652,7 @@ impl ProxyModule {
             }
             ToCore::Blocked { client, host, rule, url } => {
                 let reason = Some(Reason { lists: vec!["url".into()], rule });
-                self.log(client, host, "HTTP", Outcome::Blocked, 0, reason, url);
+                self.log(client, host, ProxyKind::Http, Outcome::Blocked, 0, reason, url);
             }
             ToCore::Hello { .. } | ToCore::Status(_) | ToCore::Fatal(_) => {}
         }
@@ -705,7 +705,8 @@ impl ProxyModule {
             Action::Inspect => (Outcome::Inspected, None),
         };
         let duration = started.elapsed().as_micros() as u32;
-        self.log(client, host, if secure { "TLS" } else { "HTTP" }, outcome, duration, reason, None);
+        let kind = if secure { ProxyKind::Tls } else { ProxyKind::Http };
+        self.log(client, host, kind, outcome, duration, reason, None);
         Decision { action, addresses }
     }
 
@@ -714,7 +715,7 @@ impl ProxyModule {
         &self,
         client: IpAddr,
         host: String,
-        kind: &'static str,
+        kind: ProxyKind,
         outcome: Outcome,
         duration_us: u32,
         reason: Option<Reason>,
