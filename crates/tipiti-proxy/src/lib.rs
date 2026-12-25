@@ -14,6 +14,7 @@ mod origin;
 mod relay;
 mod saved;
 mod state;
+mod upkeep;
 
 use aws_lc_rs::hmac;
 use ipc::{Bootstrap, Settings, ToCore, ToProxy};
@@ -178,6 +179,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
 
     let reporter = shared.clone();
     tokio::spawn(async move {
+        let mut upkeep = upkeep::Upkeep::default();
         for count in 0u64.. {
             if reporter.link.send(ToCore::Status(Box::new(reporter.report()))).await.is_err() {
                 return;
@@ -187,6 +189,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
             if count % 3600 == 3599 && reporter.authority.load().needs_renewal() {
                 reporter.renew_intermediate();
             }
+            upkeep.step(&reporter);
             tokio::time::sleep(REPORT_INTERVAL).await;
         }
     });

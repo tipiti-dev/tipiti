@@ -30,7 +30,11 @@ pub fn share_heaps() {
     }
 }
 
-/// Returns freed memory to the system after a large temporary allocation.
+/// Whether freed memory stays with this process until [`trim`] is called.
+pub const KEEPS_FREED: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
+
+/// Returns freed memory to the system after a large temporary allocation, or
+/// after many small ones. Other threads cannot allocate for a part of the time.
 pub fn trim() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim has no preconditions.

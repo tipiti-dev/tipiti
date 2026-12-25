@@ -17,3 +17,7 @@ adblock = { workspace = true, optional = true }
 memmap2.workspace = true
 serde_json = { workspace = true, optional = true }
 xxhash-rust.workspace = true
+
+[dev-dependencies]
+# Tests count the compiled patterns.
+adblock = { workspace = true, features = ["debug-info"] }
