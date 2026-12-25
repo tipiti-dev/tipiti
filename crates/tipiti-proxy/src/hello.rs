@@ -147,6 +147,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Rewind<S> {
         let count = self.head.len().min(buffer.remaining());
         buffer.put_slice(&self.head[..count]);
         self.head.advance(count);
+        if self.head.is_empty() {
+            // An empty rest would keep all the bytes.
+            self.head = Bytes::new();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -174,12 +178,12 @@ pub async fn peek<S: AsyncRead + Unpin>(stream: S) -> io::Result<(Rewind<S>, Opt
     let mut bytes = Vec::new();
     let deadline = Instant::now() + SILENCE;
     let hello = loop {
-        let mut chunk = [0; 4096];
-        let count = match timeout_at(deadline, stream.read(&mut chunk)).await {
+        // Not an array: that would be part of every tunnel until it ends.
+        bytes.reserve(4096);
+        let count = match timeout_at(deadline, stream.read_buf(&mut bytes)).await {
             Ok(result) => result?,
             Err(_) => break None,
         };
-        bytes.extend_from_slice(&chunk[..count]);
         match parse(&bytes) {
             Parsed::Hello(hello) => break Some(hello),
             Parsed::NotTls => break None,
@@ -262,6 +266,37 @@ pub(crate) mod tests {
             }
             parse(&damaged);
         }
+    }
+
+    /// Reports when it is freed.
+    struct Head {
+        bytes: Vec<u8>,
+        _owner: Arc<()>,
+    }
+
+    impl AsRef<[u8]> for Head {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_bytes_are_freed_once_they_are_read() {
+        let owners = Arc::new(());
+        let (_client, server) = tokio::io::duplex(16);
+        let mut stream = Rewind::new(server);
+        stream.head = Bytes::from_owner(Head { bytes: b"hello".to_vec(), _owner: owners.clone() });
+        let mut first = [0; 4];
+        stream.read_exact(&mut first).await.unwrap();
+        assert_eq!((&first, Arc::strong_count(&owners)), (b"hell", 2), "one byte is still needed");
+        assert_eq!(stream.read_u8().await.unwrap(), b'o');
+        assert_eq!(Arc::strong_count(&owners), 1, "the bytes are still in memory after they were read");
+    }
+
+    #[test]
+    fn waiting_for_a_hello_needs_little_room() {
+        let size = size_of_val(&peek(tokio::io::empty()));
+        assert!(size < 512, "the future of peek has {size} bytes | expected: less than 512");
     }
 
     #[tokio::test(start_paused = true)]
