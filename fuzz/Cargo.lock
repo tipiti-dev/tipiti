@@ -1489,6 +1489,7 @@ version = "0.1.0"
 dependencies = [
  "adblock",
  "base64",
+ "memchr",
  "memmap2",
  "serde_json",
  "xxhash-rust",

@@ -559,7 +559,7 @@ fn read_line(
         if buffer.is_empty() {
             return Ok(consumed);
         }
-        let newline = buffer.iter().position(|&b| b == b'\n');
+        let newline = memchr::memchr(b'\n', buffer);
         let part = newline.unwrap_or(buffer.len());
         let (kept, rest) = buffer[..part].split_at(part.min(MAX_LINE - line.len()));
         line.extend_from_slice(kept);

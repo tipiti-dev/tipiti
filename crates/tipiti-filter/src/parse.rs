@@ -48,15 +48,20 @@ const HOSTS_BOILERPLATE: [&str; 13] = [
     "loopback",
 ];
 
+/// Labels of 1 to 63 letters, digits, `-` and `_`. One pass, because lists have
+/// hundreds of thousands of names.
 fn is_domain(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 253
-        // An address is not a name, even though its characters are valid.
-        && !text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && text.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        })
+    // An address is not a name, even though its characters are valid.
+    let (mut label, mut is_address) = (0, true);
+    for byte in text.bytes() {
+        match byte {
+            b'.' if (1..=63).contains(&label) => label = 0,
+            b'0'..=b'9' => label += 1,
+            b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_' => (label, is_address) = (label + 1, false),
+            _ => return false,
+        }
+    }
+    (1..=63).contains(&label) && !is_address && text.len() <= 253
 }
 
 /// Has to grow when [`parse_line`] reads any line in another way, because sets
@@ -66,6 +71,14 @@ pub const PARSER_REVISION: u32 = 1;
 /// Reports the domain rules of one line. Returns `false` when the line is a
 /// rule that domain filtering cannot express, so callers can count it.
 pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
+    // Most lines of the usual lists look like this. The rest of this function
+    // would come to the same result.
+    if let Some(domain) = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'))
+        && is_domain(domain)
+    {
+        emit(Rule { domain, scope: Scope::Suffix, allow: false, important: false });
+        return true;
+    }
     let line = line.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{feff}');
     let Some(&first) = line.as_bytes().first() else { return true };
     if first == b'!' || first == b'[' {
@@ -195,6 +208,64 @@ mod tests {
         let understood =
             parse_line(line, |r| rules.push(Rule::describe(r.domain, r.scope, r.allow, r.important)));
         (understood, rules)
+    }
+
+    #[test]
+    fn names_have_labels_of_valid_characters_and_are_no_addresses() {
+        let simple = |text: &str| {
+            text.len() <= 253
+                && !text.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && text.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+        };
+        let mut names = vec!["\u{e4}.com".to_owned(), "a b".into(), "1.2.3.4".into(), "Az-_09.x".into()];
+        for length in [62, 63, 64, 252, 253, 254] {
+            names.push("a".repeat(length));
+            names.push("a".repeat(length) + ".b");
+            names.push("a.".repeat(length / 2) + &"b".repeat(length % 2));
+            names.push("a.".repeat(length / 2 - 1) + &"b".repeat(length % 2 + 2));
+        }
+        // Every text of up to 5 of these characters.
+        for n in 0..6usize.pow(5) {
+            let digits = (0..5).map(|place| n / 6usize.pow(place) % 6);
+            names.push(digits.map_while(|digit| ['a', '1', '.', '_', '*'].get(digit)).collect());
+        }
+        for name in names {
+            let (received, expected) = (is_domain(&name), simple(&name));
+            assert_eq!(received, expected, "{name:?} is a name: {received} | expected: {expected}");
+        }
+    }
+
+    /// White space before a line keeps it from the quick path. The fuzz target
+    /// `lists` compares them too.
+    #[test]
+    fn the_quick_path_agrees_with_the_general_one() {
+        for line in [
+            "||ads.example.com^",
+            "||ADS.example^",
+            "||zip^",
+            "||^",
+            "||^^",
+            "||||a.com^",
+            "||a.com^^",
+            "||a.com|^",
+            "||*.a.com^",
+            "||1.2.3.4^",
+            "||a.com$^",
+            "||a.com^$important^",
+            "||a..com^",
+            "||a com^",
+            "||a.com#^",
+            "||a.com##^",
+        ] {
+            assert_eq!(
+                parse(line),
+                parse(&format!(" {line}")),
+                "{line:?} | expected: as with a space before"
+            );
+        }
     }
 
     #[test]
