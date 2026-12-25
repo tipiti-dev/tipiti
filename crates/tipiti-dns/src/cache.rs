@@ -4,7 +4,10 @@
 use crate::wire::{Answer, Query};
 use hashbrown::HashTable;
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::time::Instant;
@@ -170,18 +173,29 @@ impl Shard {
     }
 }
 
+/// How often the cache had been cleared when a resolution began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Generation(u64);
+
 pub struct Cache {
     shards: [Mutex<Shard>; SHARDS],
+    cleared: AtomicU64,
     seed: u64,
 }
 
 impl Cache {
     pub fn new(limit: usize, seed: u64) -> Self {
-        Self { shards: std::array::from_fn(|_| Mutex::new(Shard::new(limit / SHARDS))), seed }
+        let shards = std::array::from_fn(|_| Mutex::new(Shard::new(limit / SHARDS)));
+        Self { shards, cleared: AtomicU64::new(0), seed }
     }
 
     fn shard(&self, hash: u64) -> MutexGuard<'_, Shard> {
         self.shards[(hash >> 56) as usize % SHARDS].lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take this before a resolution and pass it to [`Self::insert`].
+    pub fn generation(&self) -> Generation {
+        Generation(self.cleared.load(Ordering::Acquire))
     }
 
     /// `stale` is how long after expiry an answer may still be returned.
@@ -211,7 +225,8 @@ impl Cache {
         })
     }
 
-    pub fn insert(&self, key: Key, answer: &Answer) {
+    /// Stores an answer, unless the cache was cleared since `generation`.
+    pub fn insert(&self, key: Key, answer: &Answer, generation: Generation) {
         if answer.ttl == 0 || answer.truncated {
             return;
         }
@@ -230,7 +245,12 @@ impl Cache {
             newer: NONE,
             older: NONE,
         };
-        self.shard(hash).insert(entry);
+        let mut shard = self.shard(hash);
+        // Checked under the lock: `clear` counts first and empties each shard
+        // later, so it also removes what is stored before the count is seen.
+        if self.generation() == generation {
+            shard.insert(entry);
+        }
     }
 
     /// Changes the size, evicting entries when it shrinks.
@@ -244,7 +264,9 @@ impl Cache {
         }
     }
 
+    /// Forgets everything, including the answers of resolutions still running.
     pub fn clear(&self) {
+        self.cleared.fetch_add(1, Ordering::AcqRel);
         for shard in &self.shards {
             let mut shard = shard.lock().unwrap_or_else(PoisonError::into_inner);
             *shard = Shard::new(shard.limit);
@@ -281,10 +303,25 @@ mod tests {
         }
     }
 
+    fn store(cache: &Cache, key: Key, answer: &Answer) {
+        cache.insert(key, answer, cache.generation());
+    }
+
+    #[test]
+    fn an_answer_from_before_a_clear_is_not_stored() {
+        let cache = Cache::new(1 << 20, 1);
+        let before = cache.generation();
+        cache.clear();
+        cache.insert(key("a.com"), &answer(60, 50), before);
+        assert!(cache.get(&key("a.com"), 0).is_none());
+        cache.insert(key("a.com"), &answer(60, 50), cache.generation());
+        assert!(cache.get(&key("a.com"), 0).is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn expiry_staleness_and_age() {
         let cache = Cache::new(1 << 20, 1);
-        cache.insert(key("a.com"), &answer(60, 50));
+        store(&cache, key("a.com"), &answer(60, 50));
         tokio::time::advance(Duration::from_secs(30)).await;
         let hit = cache.get(&key("a.com"), 100).unwrap();
         assert_eq!((hit.age, hit.expired), (30, false));
@@ -298,8 +335,8 @@ mod tests {
     #[test]
     fn uncacheable_answers_are_ignored() {
         let cache = Cache::new(1 << 20, 1);
-        cache.insert(key("zero.com"), &answer(0, 50));
-        cache.insert(key("cut.com"), &Answer { truncated: true, ..answer(60, 50) });
+        store(&cache, key("zero.com"), &answer(0, 50));
+        store(&cache, key("cut.com"), &Answer { truncated: true, ..answer(60, 50) });
         assert!(cache.get(&key("zero.com"), 100).is_none() && cache.get(&key("cut.com"), 100).is_none());
     }
 
@@ -308,13 +345,13 @@ mod tests {
         let limit = 256 << 10;
         let cache = Cache::new(limit, 1);
         for n in 0..20_000 {
-            cache.insert(key(&format!("host{n}.example")), &answer(60, 100 + n % 300));
+            store(&cache, key(&format!("host{n}.example")), &answer(60, 100 + n % 300));
             assert!(cache.used_bytes() <= limit);
         }
         assert!(cache.used_bytes() > limit * 9 / 10, "{}", cache.used_bytes());
         cache.resize(limit / 4);
         assert!(cache.used_bytes() <= limit / 4);
-        cache.insert(key("huge.example"), &answer(60, limit));
+        store(&cache, key("huge.example"), &answer(60, limit));
         assert!(cache.get(&key("huge.example"), 0).is_none(), "an entry above the limit is not stored");
         cache.clear();
         assert_eq!(cache.used_bytes(), 0);
@@ -324,10 +361,10 @@ mod tests {
     fn popular_names_survive_a_scan() {
         let cache = Cache::new(256 << 10, 1);
         for n in 0..50 {
-            cache.insert(key(&format!("popular{n}.example")), &answer(60, 100));
+            store(&cache, key(&format!("popular{n}.example")), &answer(60, 100));
         }
         for n in 0..5_000 {
-            cache.insert(key(&format!("scan{n}.example")), &answer(60, 100));
+            store(&cache, key(&format!("scan{n}.example")), &answer(60, 100));
             cache.get(&key(&format!("popular{}.example", n % 50)), 0);
         }
         let kept = (0..50).filter(|n| cache.get(&key(&format!("popular{n}.example")), 0).is_some()).count();
@@ -337,7 +374,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn popular_entries_ask_for_one_refresh() {
         let cache = Cache::new(1 << 20, 1);
-        cache.insert(key("a.com"), &answer(100, 50));
+        store(&cache, key("a.com"), &answer(100, 50));
         for _ in 0..3 {
             assert!(!cache.get(&key("a.com"), 0).unwrap().refresh);
         }
@@ -349,10 +386,10 @@ mod tests {
     #[test]
     fn replacing_an_entry_does_not_leak() {
         let cache = Cache::new(1 << 20, 1);
-        cache.insert(key("a.com"), &answer(60, 50));
+        store(&cache, key("a.com"), &answer(60, 50));
         let used = cache.used_bytes();
         for _ in 0..1_000 {
-            cache.insert(key("a.com"), &answer(60, 50));
+            store(&cache, key("a.com"), &answer(60, 50));
         }
         assert_eq!(cache.used_bytes(), used);
     }
