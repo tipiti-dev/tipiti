@@ -47,7 +47,7 @@ pub trait Backend: Send + Sync + 'static {
     fn apply_profile(&self, profile: Profile) -> impl Future<Output = ApiResult<()>> + Send;
 
     fn status(&self) -> Status;
-    fn stats(&self, minutes: u32) -> Stats;
+    fn stats(&self, minutes: u32) -> impl Future<Output = Stats> + Send;
     /// New log entries, as they happen.
     fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>>;
     fn queries(&self, filter: QueryFilter) -> impl Future<Output = QueryPage> + Send;
