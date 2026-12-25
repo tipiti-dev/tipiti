@@ -187,6 +187,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(context)
     }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, buffers)
+    }
+    /// Without this, rustls sends every record with a system call of its own.
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
 }
 
 /// Reads up to a complete ClientHello and puts the bytes back. `None` means
@@ -316,6 +327,28 @@ pub(crate) mod tests {
     fn waiting_for_a_hello_needs_little_room() {
         let size = size_of_val(&peek(tokio::io::empty()));
         assert!(size < 512, "the future of peek has {size} bytes | expected: less than 512");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn several_buffers_leave_in_one_write_that_counts_as_activity() {
+        use tipiti_platform::activity::Watched;
+        use tokio::io::AsyncWriteExt;
+        const IDLE: Duration = Duration::from_secs(600);
+        let (mut client, server) = tokio::io::duplex(64);
+        let (server, activity) = Watched::new(server);
+        let mut stream = Rewind::new(server);
+        assert!(stream.is_write_vectored(), "rustls would write each record on its own");
+        let download = async {
+            for _ in 0..3 {
+                tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
+                let buffers = [io::IoSlice::new(b"one"), io::IoSlice::new(b"two")];
+                assert_eq!(stream.write_vectored(&buffers).await.unwrap(), 6, "bytes of both buffers");
+                let mut received = [0; 6];
+                client.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, b"onetwo");
+            }
+        };
+        assert!(activity.until_idle(IDLE, download).await.is_some(), "an active download ended as idle");
     }
 
     #[tokio::test(start_paused = true)]
