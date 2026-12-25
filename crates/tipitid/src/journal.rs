@@ -4,8 +4,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
+    hash::Hash,
     io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -46,22 +48,35 @@ pub fn unix_seconds() -> u64 {
 struct Stored {
     id: u64,
     client: IpAddr,
-    device: Option<Arc<str>>,
+    device: Option<SharedId>,
     domain: Box<str>,
     kind: Kind,
     outcome: Outcome,
     code: u8,
     duration_us: u32,
-    upstream: Option<Arc<str>>,
-    reason: Option<Box<Reason>>,
+    upstream: Option<SharedId>,
+    /// Most entries have neither a reason nor a URL.
+    detail: Option<Box<Detail>>,
+}
+
+struct Detail {
+    /// The lists and the rule.
+    reason: Option<(SharedId, Box<str>)>,
     url: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
     Dns(u16),
-    #[cfg_attr(not(feature = "proxy"), expect(dead_code, reason = "only the proxy reports these"))]
-    Other(&'static str),
+    #[cfg(feature = "proxy")]
+    Proxy(ProxyKind),
+}
+
+#[cfg(feature = "proxy")]
+#[derive(Clone, Copy)]
+pub enum ProxyKind {
+    Tls,
+    Http,
 }
 
 /// An entry that did not come from the resolver.
@@ -70,7 +85,7 @@ pub struct ProxyEntry {
     pub client: IpAddr,
     pub device: Option<String>,
     pub host: String,
-    pub kind: &'static str,
+    pub kind: ProxyKind,
     pub outcome: Outcome,
     pub duration_us: u32,
     pub reason: Option<Reason>,
@@ -78,36 +93,115 @@ pub struct ProxyEntry {
 }
 
 impl Stored {
+    /// Memory that belongs to this entry alone. Its place in the ring and the
+    /// values it shares are counted once, in [`Recent::used`].
     fn cost(&self) -> usize {
-        let reason = self.reason.as_ref().map_or(0, |r| {
-            size_of::<Reason>()
-                + r.rule.len()
-                + r.lists.iter().map(|l| l.len() + size_of::<String>()).sum::<usize>()
+        let text = |text: &str| text.len() + ALLOCATION;
+        let detail = self.detail.as_ref().map_or(0, |detail| {
+            size_of::<Detail>()
+                + ALLOCATION
+                + detail.reason.as_ref().map_or(0, |(_, rule)| text(rule))
+                + detail.url.as_deref().map_or(0, text)
         });
-        size_of::<Self>() + self.domain.len() + self.url.as_ref().map_or(0, |u| u.len()) + reason + 16
+        text(&self.domain) + detail
+    }
+}
+
+/// What the allocator adds to each block, about.
+const ALLOCATION: usize = 16;
+
+/// The number of a shared value, in a quarter of the space of an `Arc<str>`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SharedId(NonZeroU32);
+
+impl SharedId {
+    fn at(index: usize) -> Self {
+        Self(NonZeroU32::MIN.saturating_add(index as u32))
     }
 
-    fn entry(&self) -> QueryEntry {
-        QueryEntry {
-            id: self.id,
-            time: self.id / 1000,
-            client: self.client.to_string(),
-            device: self.device.as_deref().map(str::to_owned),
-            domain: self.domain.to_string(),
-            kind: match self.kind {
-                Kind::Dns(qtype) => wire::type_name(qtype),
-                Kind::Other(name) => name.into(),
-            },
-            outcome: self.outcome,
-            code: match self.kind {
-                Kind::Dns(_) => wire::code_name(self.code).into(),
-                Kind::Other(_) => String::new(),
-            },
-            duration_us: self.duration_us,
-            upstream: self.upstream.as_deref().map(str::to_owned),
-            reason: self.reason.as_deref().cloned(),
-            url: self.url.as_deref().map(str::to_owned),
+    fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
+
+/// Values that repeat in many entries, each stored once. A value leaves with
+/// the last entry that uses it, so the log limit also bounds these.
+struct Shared<T: ?Sized> {
+    slots: Vec<SharedSlot<T>>,
+    free: Vec<SharedId>,
+    /// Every query looks its names up here, however many there are.
+    ids: HashMap<Arc<T>, SharedId>,
+    /// Bytes in the values themselves.
+    values: usize,
+    size: fn(&T) -> usize,
+}
+
+struct SharedSlot<T: ?Sized> {
+    value: Option<Arc<T>>,
+    uses: u32,
+}
+
+impl<T: ?Sized + Eq + Hash> Shared<T>
+where
+    for<'a> Arc<T>: From<&'a T>,
+{
+    fn new(size: fn(&T) -> usize) -> Self {
+        Self { slots: Vec::new(), free: Vec::new(), ids: HashMap::new(), values: 0, size }
+    }
+
+    /// Every call needs a [`Self::release`] later.
+    fn share(&mut self, value: &T) -> SharedId {
+        if let Some(&id) = self.ids.get(value) {
+            self.slots[id.index()].uses += 1;
+            return id;
         }
+        let shared: Arc<T> = value.into();
+        self.values += self.cost(value);
+        let slot = SharedSlot { value: Some(shared.clone()), uses: 1 };
+        let id = if let Some(id) = self.free.pop() {
+            self.slots[id.index()] = slot;
+            id
+        } else {
+            self.slots.push(slot);
+            SharedId::at(self.slots.len() - 1)
+        };
+        self.ids.insert(shared, id);
+        id
+    }
+
+    fn release(&mut self, id: SharedId) {
+        let slot = &mut self.slots[id.index()];
+        slot.uses -= 1;
+        if slot.uses > 0 {
+            return;
+        }
+        if let Some(value) = slot.value.take() {
+            self.ids.remove(&value);
+            self.values -= self.cost(&value);
+        }
+        self.free.push(id);
+        if self.ids.is_empty() {
+            // The tables do not shrink otherwise.
+            *self = Self::new(self.size);
+        }
+    }
+
+    fn get(&self, id: SharedId) -> Option<&T> {
+        self.slots.get(id.index())?.value.as_deref()
+    }
+
+    /// A value with the two counters of its `Arc`.
+    fn cost(&self, value: &T) -> usize {
+        (self.size)(value) + 2 * size_of::<usize>() + ALLOCATION
+    }
+
+    fn used(&self) -> usize {
+        // A hash map keeps an eighth of its places empty, and a byte for each.
+        let places = self.ids.capacity() + self.ids.capacity() / 7;
+        self.values
+            + self.slots.capacity() * size_of::<SharedSlot<T>>()
+            + self.free.capacity() * size_of::<SharedId>()
+            + places * (size_of::<(Arc<T>, SharedId)>() + 1)
     }
 }
 
@@ -128,38 +222,140 @@ struct Minute {
 
 struct Recent {
     entries: VecDeque<Stored>,
-    used: usize,
+    /// The sum of [`Stored::cost`].
+    own: usize,
     limit: usize,
     last_id: u64,
     minutes: Box<[Minute]>,
-    /// Upstream URLs and device names repeat, so entries share them.
-    names: Vec<Arc<str>>,
+    /// Device names and upstream URLs.
+    names: Shared<str>,
+    /// Combinations of lists that have a rule in common.
+    lists: Shared<[String]>,
 }
 
 impl Recent {
+    fn new(limit: usize, last_id: u64) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            own: 0,
+            limit,
+            last_id,
+            minutes: vec![Minute::default(); BUCKETS].into(),
+            names: Shared::new(str::len),
+            lists: Shared::new(|lists| {
+                lists.iter().map(|list| size_of::<String>() + list.len() + ALLOCATION).sum()
+            }),
+        }
+    }
+
+    /// All memory that entries keep alive, with the unused part of the ring.
+    fn used(&self) -> usize {
+        self.own + self.entries.capacity() * size_of::<Stored>() + self.names.used() + self.lists.used()
+    }
+
+    /// The ring grows by this many places. Doubling could leave half of it unused.
+    fn step(&self) -> usize {
+        (self.entries.len() / 16).max(64)
+    }
+
     fn push(&mut self, entry: Stored) {
-        self.used += entry.cost();
+        self.own += entry.cost();
+        loop {
+            let growth = if self.entries.len() == self.entries.capacity() { self.step() } else { 0 };
+            if self.used() + growth * size_of::<Stored>() <= self.limit {
+                self.entries.reserve_exact(growth);
+                break;
+            }
+            if !self.drop_oldest() {
+                // Larger than the whole limit. The older entries had to leave
+                // too: the log in memory must continue the disk log without a gap.
+                self.release(&entry);
+                return;
+            }
+        }
         self.entries.push_back(entry);
-        self.shrink();
     }
 
-    fn shrink(&mut self) {
-        while self.used > self.limit {
-            let Some(oldest) = self.entries.pop_front() else { return };
-            self.used -= oldest.cost();
+    fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        self.entries.shrink_to_fit();
+        while self.used() > self.limit && self.drop_oldest() {}
+    }
+
+    /// Returns `false` when there is none.
+    fn drop_oldest(&mut self) -> bool {
+        let Some(oldest) = self.entries.pop_front() else { return false };
+        self.release(&oldest);
+        let (length, step) = (self.entries.len(), self.step());
+        if length == 0 {
+            self.entries = VecDeque::new();
+        } else if self.entries.capacity() - length > step {
+            // Longer entries took the place of many short ones.
+            self.entries.shrink_to(length + step / 2);
+        }
+        true
+    }
+
+    /// Gives back what an entry used outside the ring.
+    fn release(&mut self, entry: &Stored) {
+        self.own -= entry.cost();
+        for name in [entry.device, entry.upstream].into_iter().flatten() {
+            self.names.release(name);
+        }
+        if let Some((lists, _)) = entry.detail.as_ref().and_then(|d| d.reason.as_ref()) {
+            self.lists.release(*lists);
         }
     }
 
-    fn intern(&mut self, name: &str) -> Arc<str> {
-        if let Some(known) = self.names.iter().find(|n| &***n == name) {
-            return known.clone();
+    fn clear(&mut self) {
+        while self.drop_oldest() {}
+    }
+
+    fn detail(&mut self, reason: Option<Reason>, url: Option<String>) -> Option<Box<Detail>> {
+        if reason.is_none() && url.is_none() {
+            return None;
         }
-        if self.names.len() >= 256 {
-            self.names.retain(|n| Arc::strong_count(n) > 1);
+        let reason = reason.map(|r| (self.lists.share(&r.lists), r.rule.into()));
+        Some(Box::new(Detail { reason, url: url.map(Into::into) }))
+    }
+
+    fn name(&self, id: Option<SharedId>) -> Option<&str> {
+        self.names.get(id?)
+    }
+
+    fn lists(&self, entry: &Stored) -> &[String] {
+        let reason = entry.detail.as_ref().and_then(|d| d.reason.as_ref());
+        reason.and_then(|(lists, _)| self.lists.get(*lists)).unwrap_or_default()
+    }
+
+    fn entry(&self, stored: &Stored) -> QueryEntry {
+        let detail = stored.detail.as_deref();
+        QueryEntry {
+            id: stored.id,
+            time: stored.id / 1000,
+            client: stored.client.to_string(),
+            device: self.name(stored.device).map(str::to_owned),
+            domain: stored.domain.to_string(),
+            kind: match stored.kind {
+                Kind::Dns(qtype) => wire::type_name(qtype),
+                #[cfg(feature = "proxy")]
+                Kind::Proxy(ProxyKind::Tls) => "TLS".into(),
+                #[cfg(feature = "proxy")]
+                Kind::Proxy(ProxyKind::Http) => "HTTP".into(),
+            },
+            outcome: stored.outcome,
+            code: match stored.kind {
+                Kind::Dns(_) => wire::code_name(stored.code).into(),
+                #[cfg(feature = "proxy")]
+                Kind::Proxy(_) => String::new(),
+            },
+            duration_us: stored.duration_us,
+            upstream: self.name(stored.upstream).map(str::to_owned),
+            reason: detail
+                .and_then(|d| d.reason.as_ref())
+                .map(|(_, rule)| Reason { lists: self.lists(stored).to_vec(), rule: rule.to_string() }),
+            url: detail.and_then(|d| d.url.as_deref()).map(str::to_owned),
         }
-        let name: Arc<str> = name.into();
-        self.names.push(name.clone());
-        name
     }
 }
 
@@ -214,14 +410,7 @@ impl Journal {
         Arc::new(Self {
             totals: Totals::default(),
             settings: Mutex::new(Settings { mode: config.log.queries, anonymize: config.log.anonymize }),
-            recent: Mutex::new(Recent {
-                entries: VecDeque::new(),
-                used: 0,
-                limit: config.limits.log_memory.as_usize(),
-                last_id: disk.last_id(),
-                minutes: vec![Minute::default(); BUCKETS].into(),
-                names: Vec::new(),
-            }),
+            recent: Mutex::new(Recent::new(config.limits.log_memory.as_usize(), disk.last_id())),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
             disk: Mutex::new(disk),
@@ -230,11 +419,7 @@ impl Journal {
 
     pub fn configure(&self, config: &Config) {
         *lock(&self.settings) = Settings { mode: config.log.queries, anonymize: config.log.anonymize };
-        let mut recent = lock(&self.recent);
-        recent.limit = config.limits.log_memory.as_usize();
-        recent.shrink();
-        recent.entries.shrink_to_fit();
-        drop(recent);
+        lock(&self.recent).set_limit(config.limits.log_memory.as_usize());
         lock(&self.disk).set_limit(config.limits.log_disk.bytes());
     }
 
@@ -243,7 +428,7 @@ impl Journal {
     }
 
     pub fn memory_used(&self) -> usize {
-        lock(&self.recent).used
+        lock(&self.recent).used()
     }
 
     pub fn disk_used(&self) -> u64 {
@@ -289,7 +474,7 @@ impl Journal {
         let entry = build(&mut recent, id, settings);
         let mut disk = lock(&self.disk);
         if disk.is_enabled() || self.live.receiver_count() > 0 {
-            let full = Arc::new(entry.entry());
+            let full = Arc::new(recent.entry(&entry));
             disk.write(&full);
             let _ = self.live.send(full);
         }
@@ -306,15 +491,14 @@ impl Journal {
         self.store(|recent, id, settings| Stored {
             id,
             client: if settings.anonymize { network_of(event.client) } else { event.client },
-            device: event.device.filter(|_| !settings.anonymize).map(|d| recent.intern(&d)),
+            device: event.device.filter(|_| !settings.anonymize).map(|name| recent.names.share(&name)),
             domain: event.host.into(),
-            kind: Kind::Other(event.kind),
+            kind: Kind::Proxy(event.kind),
             outcome: event.outcome,
             code: 0,
             duration_us: event.duration_us,
             upstream: None,
-            reason: event.reason.map(Box::new),
-            url: event.url.map(Into::into),
+            detail: recent.detail(event.reason, event.url),
         });
     }
 
@@ -331,8 +515,8 @@ impl Journal {
                     continue;
                 }
                 let client = stored.client.to_string();
-                if matches(filter, &stored.domain, &client, stored.device.as_deref(), stored.outcome) {
-                    entries.push(stored.entry());
+                if matches(filter, &stored.domain, &client, recent.name(stored.device), stored.outcome) {
+                    entries.push(recent.entry(stored));
                     if entries.len() == filter.limit {
                         break;
                     }
@@ -352,10 +536,7 @@ impl Journal {
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        let mut recent = lock(&self.recent);
-        recent.entries = VecDeque::new();
-        recent.used = 0;
-        drop(recent);
+        lock(&self.recent).clear();
         lock(&self.disk).clear()
     }
 
@@ -392,10 +573,10 @@ impl Journal {
         let mut lists: HashMap<&str, u32> = HashMap::new();
         let mut clients: HashMap<(IpAddr, Option<&str>), u32> = HashMap::new();
         for entry in recent.entries.iter().rev().take_while(|e| e.id >= since) {
-            *clients.entry((entry.client, entry.device.as_deref())).or_default() += 1;
+            *clients.entry((entry.client, recent.name(entry.device))).or_default() += 1;
             if entry.outcome == Outcome::Blocked {
                 *blocked.entry(&entry.domain).or_default() += 1;
-                for list in entry.reason.iter().flat_map(|r| &r.lists) {
+                for list in recent.lists(entry) {
                     *lists.entry(list).or_default() += 1;
                 }
             } else {
@@ -467,15 +648,14 @@ impl Observer for Journal {
                 .policy
                 .device_name(event.who)
                 .filter(|_| !settings.anonymize)
-                .map(|name| recent.intern(name)),
+                .map(|name| recent.names.share(name)),
             domain: event.name.as_str().into(),
             kind: Kind::Dns(event.qtype),
             outcome: event.outcome,
             code: event.code,
             duration_us: event.duration.as_micros().min(u32::MAX.into()) as u32,
-            upstream: event.upstream.map(|u| recent.intern(u)),
-            reason: reason.map(Box::new),
-            url: None,
+            upstream: event.upstream.map(|url| recent.names.share(url)),
+            detail: recent.detail(reason, None),
         });
     }
 
@@ -769,8 +949,7 @@ mod tests {
                 code: 0,
                 duration_us: 1,
                 upstream: None,
-                reason: None,
-                url: None,
+                detail: None,
             });
         }
 
@@ -1177,6 +1356,297 @@ mod tests {
             fs::write(&path, content).unwrap();
             let reopened = DiskLog::open(test.directory.clone(), 1 << 20);
             assert_eq!(reopened.last_id(), 5, "a segment with {content:?} has only the id in its name");
+        }
+    }
+
+    /// An entry as the resolver or the proxy would report it.
+    #[derive(Clone, Default)]
+    struct Sample {
+        device: Option<String>,
+        upstream: Option<String>,
+        domain: String,
+        reason: Option<Reason>,
+        url: Option<String>,
+    }
+
+    impl TestJournal {
+        fn add_sample(&self, sample: Sample) {
+            self.journal.store(|recent, id, _| Stored {
+                id,
+                client: IpAddr::from([10, 0, 0, 1]),
+                device: sample.device.map(|name| recent.names.share(&name)),
+                domain: sample.domain.into(),
+                kind: Kind::Dns(1),
+                outcome: Outcome::Cached,
+                code: 0,
+                duration_us: 1,
+                upstream: sample.upstream.map(|url| recent.names.share(&url)),
+                detail: recent.detail(sample.reason, sample.url),
+            });
+        }
+
+        /// Compares what the log counts with what its entries really hold.
+        #[track_caller]
+        fn check_memory(&self, when: &str) {
+            let recent = lock(&self.journal.recent);
+            let (used, limit) = (recent.used(), recent.limit);
+            assert!(used <= limit, "{when}: {used} bytes used | expected: at most {limit}");
+            let own: usize = recent.entries.iter().map(Stored::cost).sum();
+            assert_eq!(recent.own, own, "{when}: bytes of {} entries", recent.entries.len());
+            let spare = recent.entries.capacity() - recent.entries.len();
+            assert!(
+                spare <= recent.step(),
+                "{when}: {spare} unused places | expected: at most {}",
+                recent.step()
+            );
+
+            let mut names = HashMap::<&str, u32>::new();
+            let mut lists = HashMap::<&[String], u32>::new();
+            for entry in &recent.entries {
+                for name in [entry.device, entry.upstream].into_iter().flatten() {
+                    *names.entry(recent.names.get(name).unwrap()).or_default() += 1;
+                }
+                if entry.detail.as_ref().is_some_and(|d| d.reason.is_some()) {
+                    *lists.entry(recent.lists(entry)).or_default() += 1;
+                }
+            }
+            check_shared(&recent.names, &names, when);
+            check_shared(&recent.lists, &lists, when);
+        }
+    }
+
+    /// `expected` has the uses of every value.
+    #[track_caller]
+    fn check_shared<T: ?Sized + Eq + Hash + std::fmt::Debug>(
+        shared: &Shared<T>,
+        expected: &HashMap<&T, u32>,
+        when: &str,
+    ) where
+        for<'a> Arc<T>: From<&'a T>,
+    {
+        let live = shared.slots.iter().filter_map(|s| Some((s.value.as_deref()?, s.uses)));
+        assert_eq!(live.collect::<HashMap<_, _>>(), *expected, "{when}: uses of shared values");
+        assert_eq!(shared.ids.len(), expected.len(), "{when}: values that can be found");
+        assert_eq!(shared.slots.len(), shared.free.len() + expected.len(), "{when}: slots, free or in use");
+        let values: usize = expected.keys().map(|value| shared.cost(value)).sum();
+        assert_eq!(shared.values, values, "{when}: bytes of shared values");
+        assert!(
+            shared.used() >= values,
+            "{when}: {} bytes counted | expected: at least {values}",
+            shared.used()
+        );
+    }
+
+    #[test]
+    fn memory_used_stays_exact_and_below_the_limit() {
+        let mut test = TestJournal::new("exact", |c| c.limits.log_memory = ByteSize::kib(64));
+        let mut dice = Dice(0x5eed);
+        // Short entries, then long ones, then many different names.
+        for phase in 0..12 {
+            for n in 0..700 {
+                let mut sample =
+                    Sample { domain: format!("host{}.example", dice.below(5_000)), ..Default::default() };
+                let distinct = if phase % 3 == 2 { 5_000 } else { 5 };
+                if dice.below(3) > 0 {
+                    sample.device = Some(format!("device {}", dice.below(distinct)));
+                    sample.upstream = Some(format!("https://{}.example/dns-query", dice.below(distinct)));
+                }
+                if dice.below(4) == 0 {
+                    let lists = (0..dice.below(4)).map(|_| format!("list-{}", dice.below(distinct)));
+                    sample.reason = Some(Reason { lists: lists.collect(), rule: "||example^".into() });
+                }
+                if phase % 3 == 1 {
+                    sample.url = Some("u".repeat(dice.below(4_000) as usize));
+                }
+                test.add_sample(sample);
+                test.check_memory(&format!("phase {phase}, entry {n}"));
+            }
+            match phase % 4 {
+                1 => test.journal.clear().unwrap(),
+                2 | 3 => {
+                    test.config.limits.log_memory = ByteSize::kib(if phase % 4 == 2 { 200 } else { 64 });
+                    test.journal.configure(&test.config);
+                }
+                _ => {}
+            }
+            test.check_memory(&format!("after phase {phase}"));
+        }
+        test.journal.clear().unwrap();
+        assert_eq!(test.journal.memory_used(), 0, "bytes used by an empty log");
+    }
+
+    #[test]
+    fn an_entry_larger_than_the_limit_leaves_nothing_behind() {
+        let test = TestJournal::new("large", |c| c.limits.log_memory = ByteSize::kib(64));
+        let large = "x".repeat(70_000);
+        let reason = Reason { lists: vec![large.clone()], rule: "||example^".into() };
+        for sample in [
+            Sample { url: Some(large.clone()), ..Default::default() },
+            Sample { device: Some(large), ..Default::default() },
+            Sample { reason: Some(reason), ..Default::default() },
+        ] {
+            test.add("before.example", Outcome::Cached);
+            test.add_sample(sample);
+            assert_eq!(test.journal.memory_used(), 0, "bytes used after an entry that does not fit");
+            test.add("after.example", Outcome::Cached);
+            test.check_memory("after an entry that does not fit");
+            assert_eq!(test.all(QueryFilter::default()), ["after.example"]);
+        }
+    }
+
+    #[test]
+    fn many_devices_and_upstreams_share_their_names() {
+        let test = TestJournal::new("pairs", |_| {});
+        for n in 0..12_000 {
+            test.add_sample(Sample {
+                device: Some(format!("device {}", n % 1_000)),
+                upstream: Some(format!("https://{}.example/dns-query", n % 7)),
+                domain: "host.example".into(),
+                ..Default::default()
+            });
+        }
+        test.check_memory("with 7,000 pairs");
+        let recent = lock(&test.journal.recent);
+        assert_eq!(recent.entries.len(), 12_000, "entries kept");
+        assert_eq!(recent.names.ids.len(), 1_007, "names stored | expected: 1,000 devices and 7 upstreams");
+    }
+
+    #[test]
+    fn shared_values_leave_with_their_last_use() {
+        let mut shared = Shared::<str>::new(str::len);
+        let first = shared.share("first");
+        assert!(shared.share("first") == first, "the same value has to get the same id");
+        let second = shared.share("second");
+        assert!(second != first, "another value has to get another id");
+        assert_eq!((shared.get(first), shared.get(second)), (Some("first"), Some("second")));
+        shared.release(first);
+        assert_eq!(shared.get(first), Some("first"), "one use is left");
+        shared.release(first);
+        assert_eq!(shared.get(first), None, "no use is left");
+        let third = shared.share("third");
+        assert!(third == first, "a free slot has to be used again");
+        assert_eq!((shared.get(second), shared.get(third)), (Some("second"), Some("third")));
+        shared.release(second);
+        shared.release(third);
+        assert_eq!(shared.used(), 0, "bytes used without any value");
+    }
+
+    #[test]
+    fn shared_ids_are_one_more_than_their_index() {
+        for index in [0, 1, 70_000] {
+            assert_eq!(SharedId::at(index).0.get(), index as u32 + 1, "id for index {index}");
+            assert_eq!(SharedId::at(index).index(), index, "index of that id");
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn entries_stay_small() {
+        let size = size_of::<Stored>();
+        assert!(size <= 72, "an entry has {size} bytes | expected: at most 72");
+    }
+
+    #[test]
+    fn entries_come_back_as_they_were_reported() {
+        let test = TestJournal::new("fields", |c| {
+            c.filter.rules = vec!["||ads.example^".into()];
+            c.device = vec![tipiti_protocol::config::DeviceConfig {
+                id: "phone".into(),
+                name: "Ana's phone".into(),
+                matches: vec!["10.0.0.7".into()],
+                policy: "default".into(),
+                level: None,
+            }];
+        });
+        let policy = tipiti_policy::PolicyEngine::new(&test.config);
+        let filter = tipiti_dns::Filter { rules: policy.domain_rules(Arc::default()), policy, enabled: true };
+        let mut live = test.journal.subscribe();
+        let query = |client: &str, labels: &[&str], outcome, upstream| {
+            let mut wire: Vec<u8> = Vec::new();
+            for label in labels {
+                wire.push(label.len() as u8);
+                wire.extend(label.as_bytes());
+            }
+            wire.push(0);
+            let (name, _) = wire::Name::read(&wire, 0).unwrap();
+            let client = client.parse().unwrap();
+            let who = filter.policy.identify(client, None);
+            test.journal.query(&Event {
+                client,
+                who,
+                name: &name,
+                qtype: 28,
+                outcome,
+                code: 3,
+                duration: std::time::Duration::from_micros(250),
+                upstream,
+                verdict: filter.decide(who, name.as_bytes()),
+                matched: &name,
+                filter: &filter,
+            });
+        };
+        query("10.0.0.7", &["cdn", "ads", "example"], Outcome::Blocked, None);
+        query("2001:db8::9", &["site", "example"], Outcome::Forwarded, Some("udp://192.0.2.1"));
+        let common =
+            QueryEntry { kind: "AAAA".into(), code: "NXDOMAIN".into(), duration_us: 250, ..entry(0, "") };
+        #[cfg_attr(not(feature = "proxy"), expect(unused_mut, reason = "the proxy adds two entries"))]
+        let mut expected = vec![
+            QueryEntry {
+                client: "10.0.0.7".into(),
+                device: Some("Ana's phone".into()),
+                domain: "cdn.ads.example".into(),
+                outcome: Outcome::Blocked,
+                reason: Some(Reason { lists: vec!["custom".into()], rule: "||ads.example^".into() }),
+                ..common.clone()
+            },
+            QueryEntry {
+                client: "2001:db8::9".into(),
+                domain: "site.example".into(),
+                outcome: Outcome::Forwarded,
+                upstream: Some("udp://192.0.2.1".into()),
+                ..common.clone()
+            },
+        ];
+        #[cfg(feature = "proxy")]
+        for (kind, name, reason, url) in [
+            (ProxyKind::Tls, "TLS", None, None),
+            (
+                ProxyKind::Http,
+                "HTTP",
+                Some(Reason { lists: vec!["url".into()], rule: "/banner".into() }),
+                Some("https://site.example/banner".to_owned()),
+            ),
+        ] {
+            test.journal.proxy(ProxyEntry {
+                client: "10.0.0.7".parse().unwrap(),
+                device: Some("phone".into()),
+                host: "site.example".into(),
+                kind,
+                outcome: Outcome::Passed,
+                duration_us: 250,
+                reason: reason.clone(),
+                url: url.clone(),
+            });
+            expected.push(QueryEntry {
+                client: "10.0.0.7".into(),
+                device: Some("phone".into()),
+                domain: "site.example".into(),
+                kind: name.into(),
+                outcome: Outcome::Passed,
+                code: String::new(),
+                reason,
+                url,
+                ..common.clone()
+            });
+        }
+        let mut logged = test.journal.queries(&QueryFilter { limit: 10, ..Default::default() }).entries;
+        logged.reverse();
+        assert_eq!(logged.len(), expected.len(), "entries in the log");
+        for (entry, expected) in logged.into_iter().zip(expected) {
+            // Only the journal knows the time.
+            let expected = QueryEntry { id: entry.id, time: entry.id / 1000, ..expected };
+            assert_eq!(entry, expected);
+            assert_eq!(*live.try_recv().unwrap(), expected, "the same entry for open panels");
         }
     }
 
