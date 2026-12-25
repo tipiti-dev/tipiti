@@ -9,19 +9,19 @@
 use crate::state::random_token;
 use aws_lc_rs::digest;
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tipiti_filter::url::{RulesKey, Scriptlet, UrlEngine};
+use tipiti_filter::url::{CompiledRules, RulesKey, Scriptlet, UrlEngine};
 use tipiti_platform::files;
 
-/// Raise this when the same lists give other rules than before, so that files
-/// from the same program version are not used any more.
-const REVISION: &str = "2";
+/// Raise this when the format changes or the same lists give other rules than
+/// before, so that files from the same program version are not used any more.
+const REVISION: &str = "3";
 
 pub struct SavedRules {
     directory: PathBuf,
@@ -72,26 +72,26 @@ impl SavedRules {
         self.in_use.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Moves an engine from the heap to a new file. Without a file, for example
-    /// because the disk is full, the engine stays as it is.
+    /// Writes rules to a new file and uses them from there. Without a file, for
+    /// example because the disk is full, they stay on the heap.
     pub fn save(
         &self,
-        engine: UrlEngine,
+        compiled: CompiledRules,
         key: &RulesKey,
         resources: Option<&str>,
-    ) -> (UrlEngine, Option<PathBuf>) {
+    ) -> io::Result<(UrlEngine, Option<PathBuf>)> {
         // Never the name of a file that is still mapped: its content must not
         // change, and Windows does not replace it.
         let path = self.directory.join(format!("{}.rules", random_token()));
         let saved = files::create_private_directory(&self.directory)
-            .and_then(|()| files::write_private(&path, &engine.to_file(key)))
+            .and_then(|()| files::write_private(&path, compiled.as_bytes()))
             .map_err(|e| e.to_string())
             .and_then(|()| self.open_file(&path, key, resources))
             .and_then(|mapped| mapped.ok_or_else(|| "the new file has another key".into()));
         match saved {
             Ok(mapped) => {
                 self.has_failed.store(false, Ordering::Relaxed);
-                (mapped, Some(path))
+                Ok((mapped, Some(path)))
             }
             Err(error) => {
                 let _ = fs::remove_file(&path);
@@ -102,7 +102,7 @@ impl SavedRules {
                         self.directory.display()
                     );
                 }
-                (engine, None)
+                Ok((compiled.into_engine(scriptlets(), resources)?, None))
             }
         }
     }
@@ -148,6 +148,7 @@ impl SavedRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tipiti_filter::url::RuleTexts;
 
     const RESOURCES: &str = r#"[{"name":"mine.js","aliases":[],"kind":{"mime":"application/javascript"},"content":"ZnVuY3Rpb24gbWluZSgpIHt9"}]"#;
 
@@ -163,7 +164,7 @@ mod tests {
         }
 
         fn save(&self, rule: &str, key: &RulesKey) -> (UrlEngine, Option<PathBuf>) {
-            self.saved.save(UrlEngine::new([rule.to_owned()], scriptlets(), None), key, None)
+            self.saved.save(compiled(rule, key), key, None).unwrap()
         }
     }
 
@@ -172,6 +173,13 @@ mod tests {
             let _ = fs::remove_dir_all(&self.saved.directory);
             let _ = fs::remove_file(&self.saved.directory);
         }
+    }
+
+    fn compiled(rules: &str, key: &RulesKey) -> CompiledRules {
+        let mut texts = RuleTexts::default();
+        texts.add(rules);
+        texts.end_list();
+        texts.compile(key)
     }
 
     fn blocks(engine: &UrlEngine, path: &str) -> bool {
@@ -199,10 +207,10 @@ mod tests {
     fn saved_rules_are_found_again_with_the_right_numbers() {
         let fixture = Fixture::new("again");
         let key = key("lists", Some(RESOURCES));
-        let built = UrlEngine::new(["/one.js\n/two.js".to_owned()], scriptlets(), Some(RESOURCES));
-        let numbers = (built.rules, built.scriptlets);
-        assert_eq!(numbers, (2, tipiti_rewrite::scriptlets::BUILT_IN.len() + 1));
-        let (mapped, file) = fixture.saved.save(built, &key, Some(RESOURCES));
+        let numbers = (2, tipiti_rewrite::scriptlets::BUILT_IN.len() + 1);
+        let built = compiled("/one.js\n/two.js", &key);
+        let (mapped, file) = fixture.saved.save(built, &key, Some(RESOURCES)).unwrap();
+        assert_eq!((mapped.rules, mapped.scriptlets), numbers);
         assert!(file.is_some() && blocks(&mapped, "/one.js"));
         drop(mapped);
         #[cfg(unix)]

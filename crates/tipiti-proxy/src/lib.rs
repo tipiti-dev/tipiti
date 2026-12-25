@@ -31,7 +31,7 @@ use std::{
     time::Duration,
 };
 use tipiti_ca::Authority;
-use tipiti_filter::url::{RulesKey, UrlEngine};
+use tipiti_filter::url::{CompiledRules, RuleTexts, RulesKey, UrlEngine};
 use tipiti_platform::listen::{Listeners, ReadyListener};
 use tokio::{net::TcpStream, task::JoinHandle};
 
@@ -264,12 +264,11 @@ impl Latest {
 struct PendingRules {
     latest: Latest,
     generation: u64,
+    /// Lists that are still to come.
     expected: usize,
     /// `None` when a list is missing, so the result is not for later use.
     key: Option<RulesKey>,
-    lists: Vec<String>,
-    /// The parts of the list that is arriving.
-    partial: String,
+    texts: RuleTexts,
     resources: Resources,
 }
 
@@ -296,12 +295,12 @@ impl PendingRules {
     }
 
     fn expects(&self, generation: u64) -> bool {
-        generation == self.generation && self.lists.len() < self.expected
+        generation == self.generation && self.expected > 0
     }
 
     fn add_part(&mut self, generation: u64, text: &str) {
         if self.expects(generation) {
-            self.partial.push_str(text);
+            self.texts.add(text);
         }
     }
 
@@ -310,30 +309,36 @@ impl PendingRules {
     fn finish_list(&mut self, generation: u64, last: Option<String>) -> bool {
         let is_current = self.expects(generation);
         if is_current {
-            let mut list = std::mem::take(&mut self.partial);
             match last {
-                Some(last) if list.is_empty() => list = last,
-                Some(last) => list.push_str(&last),
-                None => (list, self.key) = (String::new(), None),
+                Some(last) => {
+                    self.texts.add(&last);
+                    self.texts.end_list();
+                }
+                None => {
+                    self.texts.drop_list();
+                    self.key = None;
+                }
             }
-            self.lists.push(list);
+            self.expected -= 1;
         }
         is_current
     }
 
     fn build_when_complete(&mut self, shared: &Arc<Shared>) {
-        if self.lists.len() < self.expected {
+        if self.expected > 0 {
             return;
         }
-        self.expected = 0;
-        let (lists, resources) = (std::mem::take(&mut self.lists), lock_resources(&self.resources).take());
+        let (texts, resources) = (std::mem::take(&mut self.texts), lock_resources(&self.resources).take());
         let (latest, generation) = (self.latest.clone(), self.generation);
         let key = self.key.take();
         let shared = shared.clone();
         // Takes seconds with large lists; the previous engine works meanwhile.
         tokio::task::spawn_blocking(move || {
-            let engine = UrlEngine::new(lists, saved::scriptlets(), resources.as_deref());
-            install(&shared, &latest, generation, engine, key, resources.as_deref());
+            // Without a key nothing looks at the one in the result.
+            let compiled = texts.compile(&key.unwrap_or_default());
+            if let Err(error) = install(&shared, &latest, generation, compiled, key, resources.as_deref()) {
+                eprintln!("tipitid: the new URL rules cannot be used: {error}");
+            }
             tipiti_platform::memory::trim();
         });
     }
@@ -374,28 +379,28 @@ fn reuse(
     true
 }
 
-/// Puts a new engine to use, from a file if possible. `key` is for the next
+/// Puts new rules to use, from a file if possible. `key` is for the next
 /// start; without one the rules are incomplete and not worth keeping.
 fn install(
     shared: &Shared,
     latest: &Latest,
     generation: u64,
-    engine: UrlEngine,
+    compiled: CompiledRules,
     key: Option<RulesKey>,
     resources: Option<&str>,
-) {
+) -> io::Result<()> {
     // An empty engine needs no file. The rules of the last one stay, because
     // the user may turn inspection on again.
-    let Some(key) = key.filter(|_| engine.rules > 0) else {
-        latest.install(generation, engine, shared);
-        return;
+    let Some(key) = key.filter(|_| compiled.rules > 0) else {
+        latest.install(generation, compiled.into_engine(saved::scriptlets(), resources)?, shared);
+        return Ok(());
     };
     let saved = &shared.saved_rules;
     let _in_use = saved.lock();
     if !latest.is(generation) {
-        return;
+        return Ok(());
     }
-    let (engine, file) = saved.save(engine, &key, resources);
+    let (engine, file) = saved.save(compiled, &key, resources)?;
     if latest.install(generation, engine, shared) {
         // Without a new file the old one is out of date as well, and removing
         // it may make the room that was missing.
@@ -403,6 +408,7 @@ fn install(
     } else if let Some(file) = file {
         let _ = std::fs::remove_file(file);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -416,7 +422,8 @@ mod tests {
         assert!(!pending.begin(1, 1, "old", None), "the older set replaced the newer one");
         assert!(!pending.finish_list(1, Some("/old.js".into())));
         assert!(pending.finish_list(2, Some("/new.js".into())), "the newer set lost its list");
-        assert_eq!(pending.lists, ["/new.js"]);
+        assert_eq!(pending.expected, 0, "a list of the older set counts for the newer one");
+        assert_eq!(std::mem::take(&mut pending.texts).compile(&[0; 32]).rules, 1);
         assert!(pending.latest.is(2));
         assert!(pending.begin(3, 1, "newest", None));
     }
@@ -426,8 +433,9 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("tipiti-reuse-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let saved = SavedRules::new(directory.clone());
-        let built = UrlEngine::new(["/ad.js".to_owned()], saved::scriptlets(), Some("[]"));
-        let (built, file) = saved.save(built, &[1; 32], Some("[]"));
+        let mut texts = RuleTexts::default();
+        texts.add("/ad.js\n");
+        let (built, file) = saved.save(texts.compile(&[1; 32]), &[1; 32], Some("[]")).unwrap();
         drop(built);
         assert!(file.is_some(), "the rules were not saved");
         for (key, is_saved) in [([2; 32], false), ([1; 32], true)] {

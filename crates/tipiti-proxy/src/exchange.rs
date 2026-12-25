@@ -235,12 +235,7 @@ async fn generic_rules(engine: &UrlEngine, request: Request<Incoming>) -> Respon
     let Ok(request) = serde_json::from_slice::<GenericRequest>(&body) else {
         return message(StatusCode::BAD_REQUEST, "The request is not valid");
     };
-    let page = engine.page(&request.url);
-    let selectors = if page.generic {
-        engine.generic_selectors(request.classes, request.ids, &page.exceptions)
-    } else {
-        Vec::new()
-    };
+    let selectors = engine.generic_selectors(&request.url, request.classes, request.ids);
     let mut response = Response::new(full(serde_json::to_vec(&selectors).unwrap_or_default()));
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
     response
