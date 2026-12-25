@@ -7,7 +7,7 @@
 use aws_lc_rs::digest;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
 };
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
@@ -61,7 +61,9 @@ pub struct Authority {
     intermediate_expires: OffsetDateTime,
     issuer: Issuer<'static, KeyPair>,
     /// One key for all leaves: creating keys is slow, and separate ones would
-    /// protect nothing, since this process holds them all.
+    /// protect nothing, since this process holds them all. It signs every
+    /// handshake, so it is on P-256. P-384, which root and intermediate use,
+    /// needs several times the work.
     leaf_key: KeyPair,
     /// The same key as handshakes use it.
     leaf_signer: Arc<dyn SigningKey>,
@@ -123,7 +125,7 @@ impl Authority {
         let key = fs::read_to_string(directory.join(INTERMEDIATE_KEY))
             .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}"))?;
         let key = KeyPair::from_pem(&key).map_err(failed("the issuer"))?;
-        let leaf_key = KeyPair::generate().map_err(failed("a key"))?;
+        let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(failed("a key"))?;
         let leaf_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         let leaf_signer = any_ecdsa_type(&leaf_der).map_err(|e| format!("cannot use the leaf key: {e}"))?;
         Ok(Self {
@@ -290,8 +292,9 @@ fn is_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::PKCS_ECDSA_P384_SHA384;
     use rustls::{
-        RootCertStore,
+        RootCertStore, SignatureScheme,
         client::{WebPkiServerVerifier, danger::ServerCertVerifier},
         pki_types::{ServerName, UnixTime},
     };
@@ -335,6 +338,23 @@ mod tests {
         for bad in ["", "a..b", "a/b", "x\ny"] {
             assert!(authority.leaf(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn leaves_are_on_p256_below_an_authority_on_p384() {
+        let directory = TestDirectory::new("curves");
+        let authority = Authority::open(&directory.0, "Home").unwrap();
+        let schemes = [SignatureScheme::ECDSA_NISTP384_SHA384, SignatureScheme::ECDSA_NISTP256_SHA256];
+        let leaf = authority.leaf("example.com").unwrap();
+        let scheme = leaf.key.choose_scheme(&schemes).map(|signer| signer.scheme());
+        assert_eq!(scheme, Some(SignatureScheme::ECDSA_NISTP256_SHA256), "signatures of handshakes");
+        for file in [ROOT_KEY, INTERMEDIATE_KEY] {
+            let key = KeyPair::from_pem(&fs::read_to_string(directory.0.join(file)).unwrap()).unwrap();
+            assert!(key.is_compatible(&PKCS_ECDSA_P384_SHA384), "{file} is not on P-384");
+        }
+        // Nothing is kept on disk, so every start has a new key.
+        let reopened = Authority::open(&directory.0, "Home").unwrap();
+        assert_ne!(authority.leaf_key.public_key_raw(), reopened.leaf_key.public_key_raw());
     }
 
     #[test]

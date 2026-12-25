@@ -22,6 +22,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **DNSSEC** is validated by the upstream. Tipiti passes the results on and does not retry a bogus answer elsewhere.
 - **Encrypted Client Hello** keys are removed from DNS answers for devices at level `connection` or `inspect`; otherwise the
   proxy could not see the server name. Devices at level `dns` keep them.
+- **Certificates for inspected hosts use P-256**, because the proxy signs every handshake with that key and P-384 needs
+  several times the work. P-256 has a strength of 128 bits, like the X25519 key exchange, and is common on public sites.
+  Root and intermediate stay on P-384. The key is new at each start and never written to disk.
 - **The proxy never connects** to loopback, link-local or this server's own addresses, so it is no way to reach services
   that listen only locally.
 - **Invalid origin certificates**: Tipiti connects to the origin first. If the certificate is not valid, it passes the
