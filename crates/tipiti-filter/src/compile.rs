@@ -1,7 +1,7 @@
 use crate::{
     parse::{Rule, is_domain_rule, parse_line},
     set::{
-        CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, MAGIC, PRECEDENCE, SECTIONS, VERSION, bucket,
+        CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, Keys, MAGIC, PRECEDENCE, SECTIONS, VERSION, bucket,
         combo_size, directory_size, name_hash, rest_size, scope_key,
     },
 };
@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     fmt, fs,
     io::{self, BufRead, Seek, SeekFrom, Write},
+    iter::Peekable,
     path::Path,
 };
 use xxhash_rust::xxh3::Xxh3;
@@ -63,6 +64,14 @@ pub struct Compiler {
     lists: Vec<String>,
     /// For each section, the keys of every list that has any.
     runs: [Vec<Run>; SECTIONS],
+    kept: Option<Kept>,
+}
+
+/// Rules of an earlier set.
+struct Kept {
+    set: DomainSet,
+    /// For each combo of that set, its lists in the new one.
+    masks: Vec<u64>,
 }
 
 /// Keys of one list in one section. Storing the list with each key would
@@ -85,12 +94,34 @@ impl Compiler {
     /// `lists` are the ids behind each bit; at most 64.
     pub fn new(seed: u64, lists: Vec<String>) -> Self {
         assert!(lists.len() <= 64, "invalid list count: {} | expected: at most 64", lists.len());
-        Self { seed, limit: u64::MAX, lists, runs: Default::default() }
+        Self { seed, limit: u64::MAX, lists, runs: Default::default(), kept: None }
     }
 
     pub fn limit(mut self, bytes: u64) -> Self {
         self.limit = bytes;
         self
+    }
+
+    /// Takes the rules of unchanged lists from an earlier set, which costs
+    /// neither the reading of those lists nor memory for their keys. `places`
+    /// has the new index of each list of that set, or `None` to leave it out.
+    /// The new set hashes with the seed of the earlier one, so this has to come
+    /// before the first rule.
+    ///
+    /// Returns `false` if the set may not know every list of each rule.
+    pub fn keep(&mut self, set: DomainSet, places: &[Option<u8>]) -> bool {
+        assert!(self.runs.iter().all(Vec::is_empty), "rules were added before those of the earlier set");
+        // Out of combos, `Combos::index` dropped lists.
+        if set.combos().len() >= MAX_COMBOS {
+            return false;
+        }
+        let moved = |mask: u64| {
+            let old_bits = places.iter().enumerate().filter(|(old, _)| mask >> old & 1 == 1);
+            old_bits.filter_map(|(_, new)| *new).fold(0, |lists, new| lists | 1 << new)
+        };
+        self.seed = set.seed();
+        self.kept = Some(Kept { masks: set.combos().map(moved).collect(), set });
+        true
     }
 
     pub fn add_rule(&mut self, list: u8, rule: Rule<'_>) {
@@ -128,8 +159,8 @@ impl Compiler {
         self.runs.iter_mut().flatten().for_each(Run::settle);
         let mut combos = Combos::default();
         let mut counts = [0; SECTIONS];
-        for (runs, count) in self.runs.iter().zip(&mut counts) {
-            for (_, mask) in Merge::new(runs) {
+        for (section, count) in counts.iter_mut().enumerate() {
+            for (_, mask) in Merge::new(&self.runs[section], self.kept.as_ref(), section) {
                 *count += 1;
                 combos.add(mask);
             }
@@ -144,7 +175,8 @@ impl Compiler {
         if needed > limit {
             return Err(CompileError::TooLarge { needed, limit });
         }
-        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs: self.runs, sections, combos })
+        let (runs, kept) = (self.runs, self.kept);
+        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs, kept, sections, combos })
     }
 
     /// Builds the set in memory; meant for short custom rule sets.
@@ -172,6 +204,7 @@ struct Plan {
     lists: usize,
     names: String,
     runs: [Vec<Run>; SECTIONS],
+    kept: Option<Kept>,
     sections: [SectionPlan; SECTIONS],
     combos: Combos,
 }
@@ -240,8 +273,8 @@ impl Plan {
         push(at)?;
         push(at + masks.len() as u64 * 8)?;
         push(self.names.len() as u64)?;
-        for (runs, section) in self.runs.iter().zip(&self.sections).filter(|(_, s)| s.count > 0) {
-            self.write_section(runs, section, &mut body)?;
+        for number in (0..SECTIONS).filter(|n| self.sections[*n].count > 0) {
+            self.write_section(number, &mut body)?;
         }
         for mask in masks {
             body.write_all(&mask.to_le_bytes())?;
@@ -252,12 +285,14 @@ impl Plan {
         out.write_all(&checksum.to_le_bytes())
     }
 
-    fn write_section(&self, runs: &[Run], section: &SectionPlan, out: &mut impl Write) -> io::Result<()> {
+    fn write_section(&self, number: usize, out: &mut impl Write) -> io::Result<()> {
+        let section = &self.sections[number];
+        let merged = Merge::new(&self.runs[number], self.kept.as_ref(), number);
         let (rest, combo_size) = (rest_size(section.bits), combo_size(self.combos.masks.len()));
         let buckets = 1 << section.bits;
         // Where each bucket starts; empty ones start where the next one does.
         let mut directory: Vec<u32> = Vec::with_capacity(buckets + 1);
-        for (n, (key, mask)) in Merge::new(runs).enumerate() {
+        for (n, (key, mask)) in merged.enumerate() {
             let reached = bucket(key, section.bits) + 1;
             if directory.len() < reached {
                 directory.resize(reached, n as u32);
@@ -292,11 +327,13 @@ impl<W: Write> Write for Checksummed<W> {
 
 /// Every distinct key of sorted runs, in order, with the lists that have it.
 struct Merge<'a> {
-    /// Each list and its keys after `last`.
-    rest: Vec<(u8, &'a [u64])>,
-    /// `(key, list)` for a short range of keys. Sorting such a range costs less
+    /// Each list, as a bit, and its keys after `last`.
+    rest: Vec<(u64, &'a [u64])>,
+    /// Keys of the earlier set after `last`.
+    kept: Option<Peekable<Keys<'a>>>,
+    /// `(key, lists)` for a short range of keys. Sorting such a range costs less
     /// than to compare up to 64 lists for every key.
-    window: Vec<(u64, u8)>,
+    window: Vec<(u64, u64)>,
     /// How much of the window was returned.
     done: usize,
     /// The last key that the window can hold.
@@ -308,11 +345,18 @@ struct Merge<'a> {
 impl<'a> Merge<'a> {
     const WINDOW: usize = 512;
 
-    fn new(runs: &'a [Run]) -> Self {
-        let rest: Vec<_> = runs.iter().map(|run| (run.list, &run.keys[..])).collect();
-        let total: usize = rest.iter().map(|(_, keys)| keys.len()).sum();
+    fn new(runs: &'a [Run], kept: Option<&'a Kept>, section: usize) -> Self {
+        let rest: Vec<_> = runs.iter().map(|run| (1 << run.list, &run.keys[..])).collect();
+        let kept_count = kept.map_or(0, |kept| kept.set.section_len(section));
+        let total = kept_count + rest.iter().map(|(_, keys)| keys.len()).sum::<usize>();
+        let kept = kept.map(|kept| kept.set.keys(section, &kept.masks).peekable());
         let step = u64::MAX / (total / Self::WINDOW).max(1) as u64;
-        Self { rest, window: Vec::new(), done: 0, last: 0, step }
+        Self { rest, kept, window: Vec::new(), done: 0, last: 0, step }
+    }
+
+    fn has_more(&mut self) -> bool {
+        self.rest.iter().any(|(_, keys)| !keys.is_empty())
+            || self.kept.as_mut().is_some_and(|kept| kept.peek().is_some())
     }
 
     /// Moves on to the next range that has keys. The window stays empty when
@@ -320,8 +364,11 @@ impl<'a> Merge<'a> {
     fn refill(&mut self) {
         self.window.clear();
         self.done = 0;
-        while self.window.is_empty() && self.rest.iter().any(|(_, keys)| !keys.is_empty()) {
+        while self.window.is_empty() && self.has_more() {
             self.last = self.last.saturating_add(self.step);
+            while let Some(entry) = self.kept.as_mut().and_then(|k| k.next_if(|(key, _)| *key <= self.last)) {
+                self.window.push(entry);
+            }
             for (list, keys) in &mut self.rest {
                 let (now, later) = keys.split_at(keys.iter().take_while(|key| **key <= self.last).count());
                 self.window.extend(now.iter().map(|key| (*key, *list)));
@@ -342,8 +389,8 @@ impl Iterator for Merge<'_> {
         }
         let (key, _) = *self.window.get(self.done)?;
         let mut mask = 0;
-        while let Some((_, list)) = self.window.get(self.done).filter(|(next, _)| *next == key) {
-            mask |= 1 << list;
+        while let Some((_, lists)) = self.window.get(self.done).filter(|(next, _)| *next == key) {
+            mask |= lists;
             self.done += 1;
         }
         Some((key, mask))
@@ -769,17 +816,67 @@ mod tests {
     fn merge_joins_the_lists_of_each_key() {
         let run = |list, keys: &[u64]| Run { list, keys: keys.to_vec() };
         let runs = [run(5, &[1, 3, 9]), run(0, &[]), run(63, &[3]), run(2, &[0, 3, u64::MAX])];
-        let merged: Vec<_> = Merge::new(&runs).collect();
+        let merged: Vec<_> = Merge::new(&runs, None, 0).collect();
         let all_three = 1 << 5 | 1 << 63 | 1 << 2;
         assert_eq!(merged, [(0, 1 << 2), (1, 1 << 5), (3, all_three), (9, 1 << 5), (u64::MAX, 1 << 2)]);
-        assert_eq!(Merge::new(&[]).next(), None);
+        assert_eq!(Merge::new(&[], None, 0).next(), None);
 
         // Several windows, with keys at both ends and a long gap between them.
         let count = Merge::WINDOW as u64 * 3;
         let keys: Vec<u64> = (0..count).chain(u64::MAX - count..=u64::MAX).collect();
         let runs = [run(0, &keys), run(1, &keys)];
         let expected: Vec<_> = keys.iter().map(|key| (*key, 0b11)).collect();
-        assert!(Merge::new(&runs).eq(expected), "merging a run with itself changed its keys");
+        assert!(Merge::new(&runs, None, 0).eq(expected), "merging a run with itself changed its keys");
+    }
+
+    /// `count` random rules of every kind for up to `hosts` names.
+    fn random_list(number: &mut impl FnMut() -> u64, count: usize, hosts: u64) -> String {
+        const FORMS: [(&str, &str); 6] = [
+            ("||", "^"),
+            ("|", "^"),
+            ("||*.", "^"),
+            ("@@||", "^"),
+            ("||", "^$important"),
+            ("@@|", "^$important"),
+        ];
+        let line = |_| {
+            let (before, after) = FORMS[number() as usize % FORMS.len()];
+            format!("{before}host{}.example{after}\n", number() % hosts)
+        };
+        (0..count).map(line).collect()
+    }
+
+    #[test]
+    fn kept_lists_give_the_same_file_as_lists_that_are_read() {
+        let mut number = random_numbers();
+        // Many, some and hardly any names that lists share.
+        for hosts in [50, 5_000, 1_000_000] {
+            let old: Vec<String> = (0..4).map(|_| random_list(&mut number, 3_000, hosts)).collect();
+            let mut first = Compiler::new(5, (0..4).map(|n| format!("list{n}")).collect());
+            for (n, list) in old.iter().enumerate() {
+                first.add_list(n as u8, n == 3, list.as_bytes()).unwrap();
+            }
+            let first = first.finish().unwrap().into_bytes().unwrap();
+            let first = || DomainSet::from_bytes(first.clone().into()).unwrap();
+            // List 0 leaves, 1 and 3 get other places, 2 changes, and one is new.
+            let (changed, new) =
+                (random_list(&mut number, 3_000, hosts), random_list(&mut number, 3_000, hosts));
+            let ids = || ["list3", "list2", "new", "list1"].map(str::to_owned).to_vec();
+            let (mut full, mut quick) = (Compiler::new(5, ids()), Compiler::new(6, ids()));
+            assert!(quick.keep(first(), &[None, Some(3), None, Some(0)]));
+            for (n, list) in [(1, &changed), (2, &new)] {
+                full.add_list(n, false, list.as_bytes()).unwrap();
+                quick.add_list(n, false, list.as_bytes()).unwrap();
+            }
+            full.add_list(0, true, old[3].as_bytes()).unwrap();
+            full.add_list(3, false, old[1].as_bytes()).unwrap();
+            let bytes = |compiler: Compiler| compiler.finish().unwrap().into_bytes().unwrap();
+            assert!(bytes(quick) == bytes(full), "{hosts} hosts: the files differ");
+
+            let mut nothing = Compiler::new(6, Vec::new());
+            assert!(nothing.keep(first(), &[None; 4]));
+            assert!(nothing.build().unwrap().is_empty(), "lists without a place are still there");
+        }
     }
 
     #[test]
@@ -810,6 +907,8 @@ mod tests {
             assert!(lists == mask || lists == first, "lists: {lists:b} | expected: {mask:b} or {first:b}");
             shortened += usize::from(lists != mask);
         }
+        let mut next = Compiler::new(1, Vec::new());
+        assert!(!next.keep(set, &[None; 64]), "kept a set that has forgotten lists");
         // The single lists take 64 of the places.
         assert_eq!(shortened, 164, "domains with one list left");
     }

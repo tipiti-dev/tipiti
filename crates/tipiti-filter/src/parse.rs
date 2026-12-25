@@ -59,6 +59,10 @@ fn is_domain(text: &str) -> bool {
         })
 }
 
+/// Has to grow when [`parse_line`] reads any line in another way, because sets
+/// compiled earlier then no longer have the rules of their lists.
+pub const PARSER_REVISION: u32 = 1;
+
 /// Reports the domain rules of one line. Returns `false` when the line is a
 /// rule that domain filtering cannot express, so callers can count it.
 pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
