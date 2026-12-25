@@ -63,7 +63,7 @@ config_types! {
     pub struct ServerConfig {
         /// Name shown in the panel and on the enrollment page.
         pub name: String,
-        /// Worker threads; 0 picks up to two, which is enough for a home network.
+        /// Worker threads; 0 means one, which is enough for a home network.
         pub workers: u8,
     }
 

@@ -93,7 +93,7 @@ export function Settings() {
             path="server.workers"
             label="Worker threads"
             max={255}
-            help="0 chooses up to two. Needs a restart."
+            help="0 means one, enough for a home network. Needs a restart."
           />
         </div>
       </Card>

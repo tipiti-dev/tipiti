@@ -450,7 +450,7 @@ export interface SeenDevice {
 export interface ServerConfig {
   /** Name shown in the panel and on the enrollment page. */
   name: string;
-  /** Worker threads; 0 picks up to two, which is enough for a home network. */
+  /** Worker threads; 0 means one, which is enough for a home network. */
   workers: number;
 }
 
