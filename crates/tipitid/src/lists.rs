@@ -282,7 +282,9 @@ impl Lists {
     fn remove_old_sets(&self, current: &str) {
         for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
             let name = entry.file_name();
-            if name.to_str().is_some_and(|n| n.starts_with("domains-") && n != current) {
+            // The id of a list can start with `domains-` too.
+            let is_set = |n: &str| n.starts_with("domains-") && !n.ends_with(".txt");
+            if name.to_str().is_some_and(|n| is_set(n) && n != current) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -682,6 +684,23 @@ mod tests {
         fixture.config.filter.list[0].enabled = false;
         fixture.lists.compile(&fixture.config, 5);
         assert!(!fixture.lists.warnings(&fixture.config).iter().any(|w| w.contains("list0")));
+    }
+
+    /// Compiled sets have names that start the same way.
+    #[tokio::test]
+    async fn a_list_id_may_start_like_the_name_of_a_compiled_set() {
+        let mut fixture = Fixture::new("id", &["||a.com^\n"]);
+        fixture.config.filter.list[0].id = "domains-mine".into();
+        for seed in [1, 2] {
+            fixture.rewrite(0, &format!("||a{seed}.com^\n"));
+            fixture.update(seed).await.unwrap();
+            let (file, directory) = (fixture.lists.file("domains-mine"), fixture.directory.join("data"));
+            assert!(file.is_file(), "the file of the list was deleted with the old sets");
+            let sets = fs::read_dir(directory).unwrap().flatten();
+            let sets = sets.filter(|e| e.path().extension().is_some_and(|e| e == "bin")).count();
+            // Windows keeps a set as long as it is mapped, which it is not here.
+            assert_eq!(sets, 1, "compiled sets after update {seed}");
+        }
     }
 
     #[tokio::test]
