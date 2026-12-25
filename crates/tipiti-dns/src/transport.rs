@@ -10,7 +10,7 @@ mod udp;
 pub use connect::{Connector, client_tls, connect_any};
 
 use crate::wire::Query;
-use std::{fmt, io, time::Duration};
+use std::{fmt, future::Future, io, pin::Pin, time::Duration};
 use tipiti_protocol::config::{UpstreamDetail, UpstreamUrl};
 
 /// Connections close after this long without a query, to free their buffers.
@@ -45,6 +45,10 @@ enum Kind {
     Quic(quic::Shared),
 }
 
+/// Boxed for each kind of transport: one future for all of them would reserve
+/// the space of a TLS handshake for a query over UDP.
+type Exchange<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a>>;
+
 /// One upstream server over one transport.
 pub struct Transport {
     connector: Connector,
@@ -72,14 +76,14 @@ impl Transport {
     }
 
     /// Sends the query and returns the raw answer. Cancelling is safe.
-    pub async fn exchange(&self, query: &Query) -> Result<Vec<u8>, TransportError> {
+    pub fn exchange<'a>(&'a self, query: &'a Query) -> Exchange<'a> {
         let connector = &self.connector;
         match &self.kind {
-            Kind::Udp => udp::exchange(connector, query).await,
-            Kind::Stream(shared) => stream::exchange(connector, shared, query).await,
-            Kind::Https(shared) => https::exchange(connector, shared, query).await,
+            Kind::Udp => Box::pin(udp::exchange(connector, query)),
+            Kind::Stream(shared) => Box::pin(stream::exchange(connector, shared, query)),
+            Kind::Https(shared) => Box::pin(https::exchange(connector, shared, query)),
             #[cfg(feature = "quic")]
-            Kind::Quic(shared) => quic::exchange(connector, shared, query).await,
+            Kind::Quic(shared) => Box::pin(quic::exchange(connector, shared, query)),
         }
     }
 }
@@ -97,4 +101,28 @@ pub fn random() -> u64 {
         return crate::health::mix(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     }
     u64::from_ne_bytes(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::qtype;
+
+    /// Thousands of queries wait at once when the internet connection fails.
+    #[test]
+    fn a_waiting_query_reserves_no_room_for_a_handshake() {
+        const LIMIT: usize = 1024;
+        let resources = Resources::new(vec![], rustls::RootCertStore::empty());
+        let query = Query::new("example.com".parse().unwrap(), qtype::A);
+        let mut urls = vec!["udp://127.0.0.1", "tcp://127.0.0.1", "tls://127.0.0.1", "https://127.0.0.1/"];
+        if cfg!(feature = "quic") {
+            urls.push("quic://127.0.0.1");
+        }
+        for url in urls {
+            let detail = UpstreamDetail { url: url.into(), addresses: vec![], weight: 1 };
+            let transport = Transport::new(&detail, &resources).unwrap();
+            let size = size_of_val(&*transport.exchange(&query));
+            assert!(size <= LIMIT, "{url}: {size} bytes | expected: at most {LIMIT}");
+        }
+    }
 }

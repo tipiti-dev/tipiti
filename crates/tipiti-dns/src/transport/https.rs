@@ -97,7 +97,7 @@ pub async fn exchange(
             match current.as_ref().filter(|c| !c.activity.closed.load(Ordering::Acquire)) {
                 Some(connection) => (connection.clone(), true),
                 None => {
-                    let connection = connect(connector).await?;
+                    let connection = Box::pin(connect(connector)).await?;
                     *current = Some(connection.clone());
                     (connection, false)
                 }

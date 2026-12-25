@@ -38,7 +38,7 @@ pub trait Exchange: Send + Sync {
 
 impl Exchange for Transport {
     fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
-        Box::pin(Transport::exchange(self, query))
+        Transport::exchange(self, query)
     }
 }
 
@@ -275,7 +275,7 @@ impl Upstreams {
         &self,
         pool: usize,
         fallback: Fallback,
-        query: &Query,
+        query: &Arc<Query>,
         client: u64,
         limits: TtlLimits,
     ) -> Result<Resolved, ResolveError> {
@@ -323,7 +323,7 @@ impl Upstreams {
     async fn ask_pool(
         &self,
         pool: &Pool,
-        query: &Query,
+        query: &Arc<Query>,
         client: u64,
         limits: TtlLimits,
         (give_up, deadline): (Instant, Instant),
@@ -353,7 +353,7 @@ impl Upstreams {
                             .clamp(Duration::from_millis(300), Duration::from_millis(1500)),
                     };
                 upstream.queries.fetch_add(1, Ordering::Relaxed);
-                let (server, query) = (upstream.clone(), *query);
+                let (server, query) = (upstream.clone(), query.clone());
                 attempts.push(Attempt {
                     upstream,
                     started: Instant::now(),
@@ -393,7 +393,7 @@ impl Upstreams {
             let error = match result.map(|raw| judge(&raw, query, limits)) {
                 Ok(Judgement::Accept(answer)) => {
                     upstream.record(Outcome::Success { latency_us: micros(started) });
-                    finish_in_background(attempts, *query, deadline);
+                    finish_in_background(attempts, query, deadline);
                     return PoolResult::Done(Resolved { answer, upstream: upstream.url.clone() });
                 }
                 // An unvalidated answer from someone else would defeat the check.
@@ -466,9 +466,10 @@ impl Upstreams {
 
 /// Lets overtaken attempts finish. Cancelling them would abort handshakes that
 /// are merely slow, and the upstream would never get its connection.
-fn finish_in_background(attempts: Vec<Attempt>, query: Query, deadline: Instant) {
+fn finish_in_background(attempts: Vec<Attempt>, query: &Arc<Query>, deadline: Instant) {
     for Attempt { upstream, started, future } in attempts {
         upstream.record(Outcome::Overtaken);
+        let query = query.clone();
         tokio::spawn(async move {
             let error = match timeout_at(deadline, future).await {
                 Ok(Ok(raw)) => match judge(&raw, &query, PROBE_LIMITS) {
@@ -620,8 +621,8 @@ mod tests {
     use crate::wire::testing::LIMITS;
     use Behavior::*;
 
-    fn query() -> Query {
-        Query::new("example.com".parse().unwrap(), qtype::A)
+    fn query() -> Arc<Query> {
+        Arc::new(Query::new("example.com".parse().unwrap(), qtype::A))
     }
 
     async fn ask(upstreams: &Upstreams) -> Result<Resolved, ResolveError> {
