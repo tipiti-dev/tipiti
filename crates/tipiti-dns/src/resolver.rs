@@ -1,7 +1,7 @@
 //! The path of one query: access, local names, policy, cache, upstreams.
 
 use crate::{
-    cache::{Cache, Cached, Key, STALE_AFTER, STALE_TTL},
+    cache::{Cache, Key, Question, STALE_AFTER, STALE_TTL},
     health::mix,
     limiter::Limiter,
     transport::{Resources, random},
@@ -10,6 +10,7 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use std::{
+    borrow::Borrow,
     collections::{HashMap, HashSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -202,7 +203,7 @@ impl Settings {
     }
 }
 
-/// Shared outcome of one upstream resolution.
+/// An answer that several queries can share.
 #[derive(Clone)]
 struct Landed {
     message: Arc<[u8]>,
@@ -212,11 +213,16 @@ struct Landed {
     upstream: Option<Arc<str>>,
 }
 
-impl From<&Cached> for Landed {
-    fn from(cached: &Cached) -> Self {
-        let Cached { message, code, has_cname, .. } = cached;
-        Self { message: message.clone(), code: *code, has_cname: *has_cname, upstream: None }
-    }
+/// How a stored answer goes to one client.
+struct Delivery<'a> {
+    verdict: Verdict,
+    /// The answer belongs to this local record and gets its name.
+    alias: bool,
+    code: u8,
+    has_cname: bool,
+    age: Age,
+    outcome: Outcome,
+    upstream: Option<&'a str>,
 }
 
 type FlightResult = Result<Landed, ResolveError>;
@@ -282,7 +288,7 @@ pub struct Pending {
     limit: usize,
     /// Taken when somebody waits for it.
     flight: Option<Flight>,
-    stale: Option<Cached>,
+    stale: Option<Landed>,
     /// The answer belongs to this local record and gets its name.
     alias: bool,
     settings: Arc<Settings>,
@@ -561,40 +567,51 @@ impl Resolver {
         }
 
         let resolved = alias.as_ref().unwrap_or(query);
-        let key = Key::new(resolved);
+        let question = Question::new(resolved);
         let mut stale = None;
-        if let Some(cached) = self.cache.get(&key, settings.stale) {
+        if let Some(cached) = self.cache.get(question.as_key(), settings.stale, out) {
             if !cached.expired {
                 if cached.refresh && settings.prefetch {
                     // Dropping it lets it run on its own.
-                    drop(self.fly(settings, key, || Arc::new(*resolved), asked.client));
+                    drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client));
                 }
-                let landed = Landed::from(&cached);
-                self.deliver(
-                    settings,
-                    filter,
-                    &asked,
+                let delivery = Delivery {
                     verdict,
-                    alias.is_some(),
-                    &landed,
-                    Age::Fresh(cached.age),
-                    Outcome::Cached,
-                    out,
-                );
+                    alias: alias.is_some(),
+                    code: cached.code,
+                    has_cname: cached.has_cname,
+                    age: Age::Fresh(cached.age),
+                    outcome: Outcome::Cached,
+                    upstream: None,
+                };
+                self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
             }
-            stale = Some(cached);
+            stale = Some(Landed {
+                message: out.as_slice().into(),
+                code: cached.code,
+                has_cname: cached.has_cname,
+                upstream: None,
+            });
         }
         let is_full = self.waiting.load(Ordering::Relaxed) >= settings.inflight_limit;
         let shared = Arc::new(*query);
         let asked_upstream = || alias.map_or_else(|| shared.clone(), Arc::new);
-        let flight = if is_full { None } else { self.fly(settings, key, asked_upstream, asked.client) };
+        let flight = if is_full { None } else { self.fly(settings, &question, asked_upstream, asked.client) };
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
-            if let Some(cached) = stale.as_ref().filter(|_| !local) {
-                let (landed, alias) = (Landed::from(cached), alias.is_some());
-                let (age, outcome) = (Age::Stale(STALE_TTL), Outcome::Stale);
-                self.deliver(settings, filter, &asked, verdict, alias, &landed, age, outcome, out);
+            if let Some(cached) = stale.filter(|_| !local) {
+                let delivery = Delivery {
+                    verdict,
+                    alias: alias.is_some(),
+                    code: cached.code,
+                    has_cname: cached.has_cname,
+                    age: Age::Stale(STALE_TTL),
+                    outcome: Outcome::Stale,
+                    upstream: None,
+                };
+                // `out` still has the expired message.
+                self.deliver(settings, filter, &asked, &delivery, out);
                 return Step::Reply;
             }
             let (outcome, code) =
@@ -626,19 +643,20 @@ impl Resolver {
     fn fly(
         self: &Arc<Self>,
         settings: &Arc<Settings>,
-        key: Key,
+        question: &Question,
         query: impl FnOnce() -> Arc<Query>,
         client: IpAddr,
     ) -> Option<Flight> {
         let query = query();
         let (pool, fallback) = settings.destination(&query)?;
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(announcement) = flights.get(&key) {
+        if let Some(announcement) = flights.get(question.as_key()) {
             return Some(Flight::Joined(announcement.clone()));
         }
         if flights.len() >= settings.inflight_limit as usize {
             return None;
         }
+        let key = Key::from(question);
         let (sender, receiver) = watch::channel(None);
         flights.insert(key.clone(), receiver);
         self.inflight.store(flights.len() as u32, Ordering::Relaxed);
@@ -657,7 +675,7 @@ impl Resolver {
                 Ok(resolved) => {
                     let Answer { ref message, code, has_cname, .. } = resolved.answer;
                     if is_current {
-                        guard.resolver.cache.insert(guard.key.clone(), &resolved.answer, generation);
+                        guard.resolver.cache.insert(guard.key.borrow(), &resolved.answer, generation);
                     }
                     Ok(Landed {
                         message: message.clone(),
@@ -702,10 +720,21 @@ impl Resolver {
             (Some(Err(error)), stale) if stale.is_none() || error == ResolveError::Bogus => {
                 return self.fail(filter, &asked, pending.verdict, out);
             }
-            (_, Some(cached)) => (Landed::from(cached), Age::Stale(STALE_TTL), Outcome::Stale),
+            (_, Some(cached)) => (cached.clone(), Age::Stale(STALE_TTL), Outcome::Stale),
             _ => return self.fail(filter, &asked, pending.verdict, out),
         };
-        self.deliver(settings, filter, &asked, pending.verdict, pending.alias, &landed, age, outcome, out);
+        let delivery = Delivery {
+            verdict: pending.verdict,
+            alias: pending.alias,
+            code: landed.code,
+            has_cname: landed.has_cname,
+            age,
+            outcome,
+            upstream: landed.upstream.as_deref(),
+        };
+        out.clear();
+        out.extend_from_slice(&landed.message);
+        self.deliver(settings, filter, &asked, &delivery, out);
     }
 
     fn fail(&self, filter: &Filter, asked: &Asked<'_>, verdict: Verdict, out: &mut Vec<u8>) {
@@ -713,53 +742,42 @@ impl Resolver {
         self.report(filter, asked, Outcome::Failed, rcode::SERVFAIL, None, verdict, &asked.query.name);
     }
 
-    /// Writes an upstream or cached answer after the checks that depend on the client.
-    #[expect(clippy::too_many_arguments, reason = "private helper shared by the cached and the awaited path")]
+    /// Turns the stored answer in `out` into a reply, after the checks that
+    /// depend on the client.
     fn deliver(
         &self,
         settings: &Settings,
         filter: &Filter,
         asked: &Asked<'_>,
-        verdict: Verdict,
-        alias: bool,
-        landed: &Landed,
-        age: Age,
-        outcome: Outcome,
+        delivery: &Delivery<'_>,
         out: &mut Vec<u8>,
     ) {
         let Asked { request, query, limit, .. } = asked;
+        let Delivery { verdict, alias, code, has_cname, age, outcome, upstream } = *delivery;
         // A first-party name can be an alias of a tracker. An explicit
         // exception for the name itself covers its aliases too.
-        if landed.has_cname && verdict == Verdict::Default {
-            for target in wire::cname_targets(&landed.message) {
+        if has_cname && verdict == Verdict::Default {
+            let blocked = wire::cname_targets(out).find_map(|target| {
                 let verdict = self.decide(filter, asked.who, target.as_bytes());
-                if verdict.is_blocked() {
-                    let code = write_blocked(settings, out, request, query, *limit);
-                    self.report(filter, asked, Outcome::Blocked, code, None, verdict, &target);
-                    return;
-                }
+                verdict.is_blocked().then_some((target, verdict))
+            });
+            if let Some((target, verdict)) = blocked {
+                let code = write_blocked(settings, out, request, query, *limit);
+                return self.report(filter, asked, Outcome::Blocked, code, None, verdict, &target);
             }
         }
-        let upstream = landed.upstream.as_deref();
         if alias {
-            let answer = Answer {
-                message: landed.message.clone(),
-                code: landed.code,
-                ttl: 0,
-                has_cname: false,
-                truncated: false,
-                bogus: false,
-            };
-            let addresses = LocalData::Addresses(&answer.addresses());
-            wire::write_local(out, request, query, landed.code, addresses, STALE_TTL, *limit);
+            let addresses = wire::addresses(out);
+            wire::write_local(out, request, query, code, LocalData::Addresses(&addresses), STALE_TTL, *limit);
         } else {
             let readable =
                 matches!(query.qtype, qtype::HTTPS | qtype::SVCB) && asked.who.level >= Level::Connection;
-            let stripped = if readable { wire::strip_ech(&landed.message) } else { None };
-            let message = stripped.as_deref().unwrap_or(&landed.message);
-            wire::write_reply(out, message, request, query, age, *limit);
+            if readable && let Some(stripped) = wire::strip_ech(out) {
+                *out = stripped;
+            }
+            wire::personalize(out, request, query, age, *limit);
         }
-        self.report(filter, asked, outcome, landed.code, upstream, verdict, &query.name);
+        self.report(filter, asked, outcome, code, upstream, verdict, &query.name);
     }
 
     #[expect(clippy::too_many_arguments, reason = "mirrors the fields of an event")]
@@ -804,18 +822,18 @@ impl Resolver {
             let settings = &settings;
             async move {
                 let query = Query::new(name, qtype);
-                let key = Key::new(&query);
+                let question = Question::new(&query);
                 let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+                let fly = || self.fly(settings, &question, || Arc::new(query), client);
+                let mut message = Vec::new();
                 // Clients may need an expired answer too, so the cache has to keep it.
-                let cached = self.cache.get(&key, settings.stale);
-                let fly = || self.fly(settings, key, || Arc::new(query), client);
-                let message = match cached {
+                match self.cache.get(question.as_key(), settings.stale, &mut message) {
                     Some(cached) if !cached.expired => {
                         if cached.refresh && settings.prefetch {
                             // Dropping it lets it run on its own.
                             drop(fly());
                         }
-                        cached.message
+                        Some(wire::addresses(&message))
                     }
                     expired => {
                         let result = match fly() {
@@ -823,15 +841,12 @@ impl Resolver {
                             None => None,
                         };
                         match result {
-                            Some(Ok(landed)) => landed.message,
-                            Some(Err(ResolveError::Bogus)) => return None,
-                            _ => expired?.message,
+                            Some(Ok(landed)) => Some(wire::addresses(&landed.message)),
+                            Some(Err(ResolveError::Bogus)) => None,
+                            _ => expired.map(|_| wire::addresses(&message)),
                         }
                     }
-                };
-                let answer =
-                    Answer { message, code: 0, ttl: 0, has_cname: false, truncated: false, bogus: false };
-                Some(answer.addresses())
+                }
             }
         };
         let (v6, v4) = tokio::join!(

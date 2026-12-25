@@ -504,20 +504,25 @@ impl Answer {
     }
 
     pub fn addresses(&self) -> Vec<IpAddr> {
-        let Ok(records) = Records::new(&self.message) else { return Vec::new() };
-        records
-            .flatten()
-            .filter(|r| r.section == Section::Answer)
-            .filter_map(|r| {
-                let data = &self.message[r.data..r.end];
-                match r.rtype {
-                    qtype::A => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
-                    qtype::AAAA => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
-                    _ => None,
-                }
-            })
-            .collect()
+        addresses(&self.message)
     }
+}
+
+/// The addresses in the answer section of a message.
+pub fn addresses(message: &[u8]) -> Vec<IpAddr> {
+    let Ok(records) = Records::new(message) else { return Vec::new() };
+    records
+        .flatten()
+        .filter(|r| r.section == Section::Answer)
+        .filter_map(|r| {
+            let data = &message[r.data..r.end];
+            match r.rtype {
+                qtype::A => <[u8; 4]>::try_from(data).ok().map(IpAddr::from),
+                qtype::AAAA => <[u8; 16]>::try_from(data).ok().map(IpAddr::from),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Extended DNS Errors (RFC 8914) that mean validation failed.
@@ -546,11 +551,10 @@ pub fn cname_targets(message: &[u8]) -> impl Iterator<Item = Name> + '_ {
         .filter_map(|r| Name::read(message, r.data).ok().map(|(name, _)| name))
 }
 
-/// Writes a stored answer for one client: its id, letter case, flags and EDNS,
-/// with TTLs reduced by `age`. `limit` is the largest message allowed.
-pub fn write_reply(out: &mut Vec<u8>, stored: &[u8], request: &[u8], query: &Query, age: Age, limit: usize) {
-    out.clear();
-    out.extend_from_slice(stored);
+/// Turns the stored answer in `out` into the reply for one client: its id,
+/// letter case, flags and EDNS, with TTLs reduced by `age`. `limit` is the
+/// largest message allowed.
+pub fn personalize(out: &mut Vec<u8>, request: &[u8], query: &Query, age: Age, limit: usize) {
     finish_reply(out, request, query, Some(age), limit);
 }
 
@@ -814,6 +818,12 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{testing::*, *};
+
+    fn write_reply(out: &mut Vec<u8>, stored: &[u8], request: &[u8], query: &Query, age: Age, limit: usize) {
+        out.clear();
+        out.extend_from_slice(stored);
+        personalize(out, request, query, age, limit);
+    }
 
     fn query(name: &str, qtype: u16) -> Query {
         Query {
