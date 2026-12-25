@@ -13,6 +13,7 @@ mod link;
 mod origin;
 mod relay;
 mod saved;
+mod sessions;
 mod state;
 
 use aws_lc_rs::hmac;
