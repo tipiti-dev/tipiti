@@ -240,6 +240,25 @@ mod tests {
         engine
     }
 
+    /// EasyList has many of these, and the core cannot express them.
+    #[test]
+    fn patterns_that_look_like_names_reach_the_engine() {
+        for (rule, url) in [
+            ("-ad-banner.", "https://cdn.example/top-ad-banner.js"),
+            ("_ad_leaderboard.", "https://cdn.example/x_ad_leaderboard.js"),
+            ("-housead-", "https://cdn.example/a-housead-b.js"),
+            ("||192.0.2.1^", "https://192.0.2.1/x.js"),
+        ] {
+            let engine = UrlEngine::new([rule.to_owned()], [], None);
+            let blocked_by = engine.check(url, "https://site.example/", "script", "get").blocked_by;
+            assert_eq!(
+                blocked_by.as_deref(),
+                Some(rule),
+                "{url} is blocked by {blocked_by:?} | expected: {rule}"
+            );
+        }
+    }
+
     #[test]
     fn rules_for_whole_domains_are_left_to_the_core() {
         let list = "! comment\n||ads.example^\nbare.example\n0.0.0.0 hosts.example\n::1 localhost\n\

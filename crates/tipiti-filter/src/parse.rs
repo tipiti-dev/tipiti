@@ -126,15 +126,21 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
 /// `||example.com^`, `example.com` or `0.0.0.0 example.com`, without options.
 /// The core applies these to whole connections, so the URL engine leaves them
 /// out. Both use this function, so they agree on which rules those are.
+///
+/// `-ad-banner.` and `-housead-` are URL patterns that only look like names.
+/// A word such as `localhost` counts as a name, although the core ignores it:
+/// as a pattern it would match in the middle of any URL.
 pub fn is_domain_rule(line: &str) -> bool {
     let line = line.trim();
-    let is_name =
-        |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b));
+    let is_address = |text: &str| text.parse::<std::net::IpAddr>().is_ok();
     if let Some((address, _)) = line.split_once(char::is_whitespace) {
-        return address.parse::<std::net::IpAddr>().is_ok();
+        return is_address(address);
     }
-    let domain = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'));
-    is_name(domain.unwrap_or(line))
+    if let Some(domain) = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^')) {
+        return is_domain(domain);
+    }
+    let is_part_of_name = line.starts_with(['-', '_']) || line.ends_with(['-', '_']);
+    is_address(line) || is_domain(line) && (line.contains('.') || !is_part_of_name)
 }
 
 fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
@@ -255,6 +261,13 @@ mod tests {
             ("! comment", false),
             ("two words", false),
             ("\n", false),
+            ("localhost", true),
+            ("_dmarc.example.com", true),
+            ("192.0.2.1", true),
+            ("||192.0.2.1^", false),
+            ("-ad-banner.", false),
+            ("_ad_leaderboard.", false),
+            ("-housead-", false),
         ] {
             let received = is_domain_rule(line);
             assert_eq!(received, expected, "{line:?} is a domain rule: {received} | expected: {expected}");
