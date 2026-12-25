@@ -90,7 +90,21 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
             other => return Err(format!("unexpected argument: {other:?}; see tipitid --help")),
         }
     }
+    make_absolute(&mut parsed.paths)?;
     Ok(Some(parsed))
+}
+
+/// The processes of the daemon work in different directories, so a relative
+/// path would mean another place in each of them.
+fn make_absolute(paths: &mut Paths) -> Result<(), String> {
+    let Paths { config, data, panel, proxy, cache } = paths;
+    for path in
+        [Some(config), Some(data), panel.as_mut(), proxy.as_mut(), cache.as_mut()].into_iter().flatten()
+    {
+        *path = std::path::absolute(&*path)
+            .map_err(|e| format!("invalid path: {path:?} | expected: a file or directory ({e})"))?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -295,6 +309,19 @@ mod tests {
     }
 
     #[test]
+    fn relative_paths_become_absolute() {
+        let options = ["--config", "--data", "--panel", "--cache", "--proxy-data"];
+        let arguments: Vec<_> = options.iter().flat_map(|option| [*option, "some/place"]).collect();
+        let paths = parse(&arguments).unwrap().unwrap().paths;
+        let expected = std::env::current_dir().unwrap().join("some").join("place");
+        for path in [Some(paths.config), Some(paths.data), paths.panel, paths.cache, paths.proxy] {
+            assert_eq!(path.as_ref(), Some(&expected));
+        }
+        let error = parse(&["--data", ""]).err().unwrap();
+        assert!(error.contains("invalid path: \"\""), "{error}");
+    }
+
+    #[test]
     fn setup_address_can_be_opened() {
         for (address, expected) in [
             ("0.0.0.0:8053", "<this server>:8053"),
@@ -309,7 +336,7 @@ mod tests {
     fn arguments() {
         let parsed = parse(&["check", "--config", "a.toml", "--profile", "full"]).unwrap().unwrap();
         assert_eq!((parsed.command.as_str(), parsed.profile), ("check", Profile::Full));
-        assert_eq!(parsed.paths.config, Path::new("a.toml"));
+        assert_eq!(parsed.paths.config, std::path::absolute("a.toml").unwrap());
         for (bad, expected) in [
             (&["--config"][..], "missing value after --config"),
             (&["--profile", "huge"], "invalid profile: \"huge\""),
