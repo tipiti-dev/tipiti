@@ -283,6 +283,9 @@ impl Upstreams {
 
     /// Asks the pool, then its fallbacks. Penalties are applied only when some
     /// upstream answered: if all fail together, the local link is the suspect.
+    ///
+    /// With `has_expired`, the caller would use an expired answer instead of
+    /// SERVFAIL. The result is then `Bogus` if a failed validation is the reason.
     pub async fn resolve(
         &self,
         pool: usize,
@@ -290,6 +293,7 @@ impl Upstreams {
         query: &Arc<Query>,
         client: u64,
         limits: TtlLimits,
+        has_expired: bool,
     ) -> Result<Resolved, ResolveError> {
         let deadline = Instant::now() + self.timeout;
         let mut blamed = Vec::new();
@@ -320,13 +324,20 @@ impl Upstreams {
             break;
         }
         if !matches!(result, Err(ResolveError::Exhausted)) {
-            for (upstream, outcome) in blamed {
+            for (upstream, outcome) in blamed.drain(..) {
                 upstream.record(outcome);
             }
         }
         match (result, servfail) {
             // Someone did answer, so the client may as well see it.
-            (Err(ResolveError::Exhausted), Some(resolved)) => Ok(resolved),
+            (Err(ResolveError::Exhausted), Some(resolved)) => {
+                let failed = blamed.into_iter().filter(|(_, outcome)| matches!(outcome, Outcome::Servfail));
+                let failed = failed.map(|(upstream, _)| upstream);
+                if has_expired && Box::pin(failed_validation(failed, query, limits, deadline)).await {
+                    return Err(ResolveError::Bogus);
+                }
+                Ok(resolved)
+            }
             (result, _) => result,
         }
     }
@@ -480,6 +491,34 @@ impl Upstreams {
     }
 }
 
+/// Whether one of the upstreams that said SERVFAIL did so because the answer did
+/// not pass its validation. It then answers when asked not to validate. One that
+/// cannot reach the servers of the name fails again.
+async fn failed_validation(
+    upstreams: impl Iterator<Item = Arc<Upstream>>,
+    query: &Query,
+    limits: TtlLimits,
+    deadline: Instant,
+) -> bool {
+    if query.checking_disabled {
+        return false;
+    }
+    let mut checks = tokio::task::JoinSet::new();
+    for upstream in upstreams {
+        let query = Query { checking_disabled: true, ..*query };
+        checks.spawn(timeout_at(deadline, async move {
+            let raw = upstream.exchange.exchange(&query).await;
+            raw.is_ok_and(|raw| matches!(judge(&raw, &query, limits), Judgement::Accept(_)))
+        }));
+    }
+    while let Some(check) = checks.join_next().await {
+        if matches!(check, Ok(Ok(true))) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Lets overtaken attempts finish. Cancelling them would abort handshakes that
 /// are merely slow, and the upstream would never get its connection.
 fn finish_in_background(attempts: Vec<Attempt>, query: &Arc<Query>, deadline: Instant) {
@@ -541,6 +580,8 @@ pub(crate) mod testing {
             target: &'static str,
         },
         Bogus,
+        /// Fails to validate its answer and does not say why.
+        Unverified,
         /// Never answers, like a dropped packet.
         Silent,
         Refuse,
@@ -613,6 +654,10 @@ pub(crate) mod testing {
                         raw.extend_from_slice(&[0, 15, 0, 2, 0, 6]);
                         Ok(raw)
                     }
+                    Behavior::Unverified => {
+                        let code = if query.checking_disabled { 0 } else { rcode::SERVFAIL };
+                        Ok(response(query, code, &[(qtype::A, 300, vec![10, 6, 6, 6])], &[]))
+                    }
                     Behavior::Silent => std::future::pending().await,
                     Behavior::Panic => panic!("a fake defect"),
                     Behavior::Refuse => Err(TransportError("connection refused".into())),
@@ -662,7 +707,7 @@ mod tests {
     }
 
     async fn ask(upstreams: &Upstreams) -> Result<Resolved, ResolveError> {
-        upstreams.resolve(0, Fallback::Pool, &query(), 1, LIMITS).await
+        upstreams.resolve(0, Fallback::Pool, &query(), 1, LIMITS, false).await
     }
 
     fn state(upstreams: &Upstreams, url: &str) -> HealthState {
@@ -778,7 +823,7 @@ mod tests {
         assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
         let to = |fallback| {
             let u = &upstreams;
-            async move { u.resolve(0, fallback, &query(), 1, LIMITS).await }
+            async move { u.resolve(0, fallback, &query(), 1, LIMITS, false).await }
         };
         assert_eq!(&*to(Fallback::To(2)).await.unwrap().upstream, "fake3");
         let before = (b.received(), c.received());
@@ -871,7 +916,7 @@ mod tests {
     async fn names_that_must_not_leave_a_silent_pool_get_the_whole_time() {
         let (a, b) = (FakeServer::new(1, Reply { after_ms: 4_000 }), FakeServer::new(2, FAST));
         let upstreams = pools(&[(Strategy::Strict, &[&a], Some(1)), (Strategy::Strict, &[&b], None)]);
-        let never = async || upstreams.resolve(0, Fallback::Never, &query(), 1, LIMITS).await;
+        let never = async || upstreams.resolve(0, Fallback::Never, &query(), 1, LIMITS, false).await;
         assert_eq!(&*never().await.unwrap().upstream, "fake1");
         a.set(Silent);
         for _ in 0..10 {

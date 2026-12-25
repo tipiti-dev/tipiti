@@ -20,6 +20,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 ## Choices worth knowing
 
 - **DNSSEC** is validated by the upstream. Tipiti passes the results on and does not retry a bogus answer elsewhere.
+- **SERVFAIL** gives way to an expired answer, as when no upstream can be reached. First, the upstreams that sent it are
+  asked again without validation, because many do not say why they fail. If one then has an answer, its validation failed,
+  and the expired answer stays unused.
 - **Encrypted Client Hello** keys are removed from DNS answers for devices at level `connection` or `inspect`; otherwise the
   proxy could not see the server name. Devices at level `dns` keep them.
 - **Certificates for inspected hosts use P-256**, because the proxy signs every handshake with that key and P-384 needs

@@ -573,7 +573,7 @@ impl Resolver {
             if !cached.expired {
                 if cached.refresh && settings.prefetch {
                     // Dropping it lets it run on its own.
-                    drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client));
+                    drop(self.fly(settings, &question, || Arc::new(*resolved), asked.client, true));
                 }
                 let delivery = Delivery {
                     verdict,
@@ -597,7 +597,12 @@ impl Resolver {
         let is_full = self.waiting.load(Ordering::Relaxed) >= settings.inflight_limit;
         let shared = Arc::new(*query);
         let asked_upstream = || alias.map_or_else(|| shared.clone(), Arc::new);
-        let flight = if is_full { None } else { self.fly(settings, &question, asked_upstream, asked.client) };
+        let is_cached = stale.is_some();
+        let flight = if is_full {
+            None
+        } else {
+            self.fly(settings, &question, asked_upstream, asked.client, is_cached)
+        };
         let Some(flight) = flight else {
             let local = settings.destination(resolved).is_none();
             if let Some(cached) = stale.filter(|_| !local) {
@@ -639,13 +644,15 @@ impl Resolver {
 
     /// Joins the resolution already running for this question, or prepares one
     /// that runs when the caller waits for it or drops it. `None` means that
-    /// the name is local or that too many queries wait.
+    /// the name is local or that too many queries wait. `is_cached` tells that
+    /// there is an earlier answer, expired or not.
     fn fly(
         self: &Arc<Self>,
         settings: &Arc<Settings>,
         question: &Question,
         query: impl FnOnce() -> Arc<Query>,
         client: IpAddr,
+        is_cached: bool,
     ) -> Option<Flight> {
         let query = query();
         let (pool, fallback) = settings.destination(&query)?;
@@ -669,8 +676,9 @@ impl Resolver {
         let settings = settings.clone();
         let client_hash = client_hash(client);
         Some(Flight::Own(OwnFlight(Some(Box::pin(async move {
+            let upstreams = &settings.upstreams;
             let result =
-                settings.upstreams.resolve(pool, fallback, &query, client_hash, settings.limits).await;
+                upstreams.resolve(pool, fallback, &query, client_hash, settings.limits, is_cached).await;
             let result = match result {
                 Ok(resolved) => {
                     let Answer { ref message, code, has_cname, .. } = resolved.answer;
@@ -716,7 +724,10 @@ impl Resolver {
             limit: pending.limit,
         };
         let (landed, age, outcome) = match (result, &pending.stale) {
-            (Some(Ok(landed)), _) => (landed, Age::Fresh(0), Outcome::Forwarded),
+            // SERVFAIL is what an upstream says that cannot reach anyone itself.
+            (Some(Ok(landed)), stale) if stale.is_none() || landed.code != rcode::SERVFAIL => {
+                (landed, Age::Fresh(0), Outcome::Forwarded)
+            }
             (Some(Err(error)), stale) if stale.is_none() || error == ResolveError::Bogus => {
                 return self.fail(filter, &asked, pending.verdict, out);
             }
@@ -824,24 +835,26 @@ impl Resolver {
                 let query = Query::new(name, qtype);
                 let question = Question::new(&query);
                 let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-                let fly = || self.fly(settings, &question, || Arc::new(query), client);
+                let fly = |is_cached| self.fly(settings, &question, || Arc::new(query), client, is_cached);
                 let mut message = Vec::new();
                 // Clients may need an expired answer too, so the cache has to keep it.
                 match self.cache.get(question.as_key(), settings.stale, &mut message) {
                     Some(cached) if !cached.expired => {
                         if cached.refresh && settings.prefetch {
                             // Dropping it lets it run on its own.
-                            drop(fly());
+                            drop(fly(true));
                         }
                         Some(wire::addresses(&message))
                     }
                     expired => {
-                        let result = match fly() {
+                        let result = match fly(expired.is_some()) {
                             Some(flight) => flight.land().await,
                             None => None,
                         };
                         match result {
-                            Some(Ok(landed)) => Some(wire::addresses(&landed.message)),
+                            Some(Ok(landed)) if landed.code != rcode::SERVFAIL => {
+                                Some(wire::addresses(&landed.message))
+                            }
                             Some(Err(ResolveError::Bogus)) => None,
                             _ => expired.map(|_| wire::addresses(&message)),
                         }
@@ -1090,7 +1103,9 @@ mod tests {
         let bench = bench(|_| {});
         bench.ask("example.com", qtype::A).await;
         tokio::time::sleep(Duration::from_secs(400)).await;
-        for behavior in [Behavior::Refuse, Behavior::Silent, Behavior::Reply { after_ms: 3_000 }] {
+        let servfail = Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 };
+        bench.router.set(servfail);
+        for behavior in [Behavior::Refuse, servfail, Behavior::Silent, Behavior::Reply { after_ms: 3_000 }] {
             bench.main.set(behavior);
             let started = tokio::time::Instant::now();
             let answer = bench.ask("example.com", qtype::A).await;
@@ -1113,6 +1128,10 @@ mod tests {
         bench.main.set(Behavior::Refuse);
         bench.router.set(Behavior::Refuse);
         assert_eq!(bench.resolver.addresses("example.com").await.len(), 1, "during an outage");
+        for server in [&bench.main, &bench.router] {
+            server.set(Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 });
+        }
+        assert_eq!(bench.resolver.addresses("example.com").await.len(), 1, "upstreams that say SERVFAIL");
         let answer = bench.ask("example.com", qtype::A).await;
         assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL), "the answer for a client");
         bench.main.set(Behavior::Bogus);
@@ -1158,6 +1177,24 @@ mod tests {
         bench.main.set(Behavior::Bogus);
         assert_eq!(bench.ask("example.com", qtype::A).await.code, rcode::SERVFAIL);
         assert_eq!(bench.router.received(), 0);
+    }
+
+    /// Not every upstream says why it answers with SERVFAIL.
+    #[tokio::test(start_paused = true)]
+    async fn servfail_after_a_failed_validation_hides_the_stale_copy() {
+        let bench = bench(|_| {});
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Unverified);
+        let answer = bench.ask("example.com", qtype::A).await;
+        assert_eq!((answer.code, answer.addresses().len()), (rcode::SERVFAIL, 0));
+        let none: [IpAddr; 0] = [];
+        assert_eq!(bench.resolver.addresses("example.com").await, none, "for the server itself");
+
+        // Without a copy to protect, there is nothing to find out.
+        let before = bench.main.received();
+        assert_eq!(bench.ask("unknown.com", qtype::A).await.code, rcode::SERVFAIL);
+        assert_eq!(bench.main.received() - before, 1, "queries for a name without a copy");
     }
 
     #[tokio::test(start_paused = true)]
