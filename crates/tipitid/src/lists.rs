@@ -222,14 +222,15 @@ impl Lists {
         warnings
     }
 
-    /// The enabled lists that have rules, in their files or among the lists of
-    /// the `compiled` set.
+    /// The enabled lists that have rules, in their files or among the `compiled`
+    /// lists, whose rules can be taken from the previous set.
     fn inputs(&self, config: &Config, compiled: &[Input]) -> Vec<Input> {
         let state = self.state();
         let enabled = config.filter.list.iter().filter(|l| l.enabled);
         enabled
             .filter_map(|l| {
-                let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url)?;
+                // Before the first download, the file can be from an earlier address.
+                let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url && m.updated > 0)?;
                 let input = (l.id.clone(), l.kind == ListKind::Allow, meta.version);
                 let is_readable = || self.file(&l.id).is_file() && !self.is_damaged(&l.id, meta);
                 (compiled.contains(&input) || is_readable()).then_some(input)
@@ -292,7 +293,10 @@ impl Lists {
     pub fn compile(&self, config: &Config, seed: u64) -> Option<Arc<DomainSet>> {
         self.forget_removed(config);
         let previous = self.state().index.compiled.clone();
-        let inputs = self.inputs(config, &previous.inputs);
+        // Another version can find other rules in the same lists, so it reads all.
+        let has_same_parser = previous.parser == PARSER_REVISION;
+        let reusable = if has_same_parser { &previous.inputs[..] } else { &[] };
+        let inputs = self.inputs(config, reusable);
         let damaged = self.damaged(config);
         let is_in = |inputs: &[Input], id: &String| inputs.iter().any(|(input, ..)| input == id);
         let left_out = || damaged.iter().filter(|id| !is_in(&inputs, id));
@@ -307,8 +311,6 @@ impl Lists {
             let ids = damaged.join(", ");
             format!("{effect} until the next download: the files of these lists are damaged: {ids}")
         });
-        // Another version can find other rules in the same lists.
-        let has_same_parser = previous.parser == PARSER_REVISION;
         let is_current =
             has_same_parser && previous.inputs == inputs && self.directory.join(&previous.file).is_file();
         // The set in use still has the rules that a damaged file has lost.
@@ -488,6 +490,14 @@ impl Lists {
                 let has_same_rules =
                     |m: &Meta| (m.version, m.url_version) == (found.domain_hash, found.url_hash);
                 let same = previous.filter(has_same_rules);
+                // Someone could not read the file during the download. It stays
+                // marked, so the next pass replaces it.
+                let is_unreadable =
+                    |lists: &Index| lists.lists.get(&list.id).is_some_and(|m| m.is_unreadable);
+                if same.is_some() && is_unreadable(&self.state().index) {
+                    let _ = fs::remove_file(&temporary);
+                    return Ok(None);
+                }
                 // The file in place has the same rules, so another write and
                 // sync would only wear out the disk.
                 let file_bytes = same.as_ref().map_or(Some(file_bytes), |m| m.file_bytes);
@@ -852,6 +862,67 @@ mod tests {
         upgraded.request_update(None);
         assert!(blocks(&turn(&upgraded, &fixture, 3).await.unwrap(), "c.com"));
         assert!(!plain.exists() && compressed.exists(), "expected only the compressed file of the new list");
+    }
+
+    /// Nothing but its size shows that a plain text lost its end.
+    #[tokio::test]
+    async fn a_shortened_plain_file_replaces_no_set_of_an_earlier_version() {
+        let fixture = Fixture::new("upgrade", &["||a.com^\n||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        fs::remove_file(fixture.lists.compressed_file("list0")).unwrap();
+        fs::write(fixture.lists.plain_file("list0"), "||a.com^\n").unwrap();
+        {
+            let mut state = fixture.lists.state();
+            state.index.lists.get_mut("list0").unwrap().file_bytes = None;
+            state.index.compiled.parser = 0;
+        }
+        assert!(fixture.lists.compile(&fixture.config, 2).is_none(), "half a list replaced a whole one");
+        assert!(blocks(&fixture.lists.open_compiled(), "b.com"), "the previous set is gone");
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            warnings[0].starts_with("The previous lists stay active"),
+            "warnings: {warnings:?} | expected: one that the previous lists stay active"
+        );
+        let set = turn(&fixture.lists, &fixture, 3).await.expect("a set after the download");
+        assert!(blocks(&set, "a.com") && blocks(&set, "b.com"));
+    }
+
+    #[tokio::test]
+    async fn a_file_found_damaged_during_its_download_is_replaced() {
+        let fixture = Fixture::new("report", &["||a.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let file = fixture.lists.file("list0");
+        let whole = fs::read(&file).unwrap();
+        let mut damaged = whole.clone();
+        damaged[whole.len() - 8] ^= 1;
+        fs::write(&file, &damaged).unwrap();
+
+        fixture.rewrite(0, "! same rules\n||a.com^\n");
+        fixture.lists.request_update(None);
+        let lists = &fixture.lists;
+        // The update runs first, until it waits for the disk.
+        tokio::join!(biased; lists.update_due(&fixture.config, &NoLookup, &fixture.tls), async {
+            lists.report_unreadable("list0");
+        });
+        let is_damaged = || {
+            let meta = lists.state().index.lists["list0"].clone();
+            lists.is_damaged("list0", &meta)
+        };
+        assert!(is_damaged(), "the report was forgotten, but the file is still damaged");
+        lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+        assert!(!is_damaged() && fs::read(&file).unwrap() != damaged, "the file was not replaced");
+    }
+
+    #[tokio::test]
+    async fn rules_of_an_earlier_address_do_not_return_when_the_new_one_fails() {
+        let mut fixture = Fixture::new("moved", &["||a.com^\n", "||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        fixture.config.filter.list[0].url = fixture.directory.join("missing.txt").display().to_string();
+        let set = fixture.lists.compile(&fixture.config, 2).expect("a set without the old address");
+        assert!(!blocks(&set, "a.com") && blocks(&set, "b.com"));
+        fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+        assert!(fixture.lists.warnings(&fixture.config)[0].contains("list0"), "the download did not fail");
+        assert!(fixture.lists.compile(&fixture.config, 3).is_none(), "the rules of the old address are back");
     }
 
     /// Compiled sets have names that start the same way.
