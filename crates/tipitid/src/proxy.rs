@@ -733,7 +733,8 @@ impl ProxyModule {
         url: Option<String>,
     ) {
         let who = self.resolver.identify(client);
-        let device = self.resolver.filter().policy.device_id(who).map(str::to_owned);
+        // The name, as in the DNS entries, or the device would count as two.
+        let device = self.resolver.filter().policy.device_name(who).map(str::to_owned);
         self.journal.proxy(ProxyEntry { client, device, host, kind, outcome, duration_us, reason, url });
     }
 
