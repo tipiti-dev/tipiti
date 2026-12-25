@@ -482,13 +482,12 @@ async fn off_thread<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(|e| format!("the update failed: {e}"))?
 }
 
-/// Checks that a download is a list at all, then puts it in place. Servers
-/// like to answer errors with a friendly page and status 200.
+/// Checks that a download is a list at all, then puts it in place.
 fn accept(temporary: &Path, path: &Path) -> Result<(u64, ListCount), String> {
     let file = File::options().read(true).write(true).open(temporary).map_err(|e| e.to_string())?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
     let count = count_rules(BufReader::new(&file)).map_err(|e| e.to_string())?;
-    if count.domains == 0 && !looks_like_rules(temporary) {
+    if !count.is_list {
         return Err("the download has no usable rules; the previous version stays active".into());
     }
     // The index is synced too. Without this, it could survive a power loss that
@@ -497,15 +496,6 @@ fn accept(temporary: &Path, path: &Path) -> Result<(u64, ListCount), String> {
     drop(file);
     fs::rename(temporary, path).map_err(|e| format!("cannot save the list: {e}"))?;
     Ok((bytes, count))
-}
-
-/// Lists made only of cosmetic or URL rules have no domains but are fine.
-fn looks_like_rules(path: &Path) -> bool {
-    let text = fs::read(path).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let is_page = text.trim_start().get(..1).is_some_and(|c| c == "<");
-    !is_page
-        && text.lines().any(|line| line.contains("##") || line.starts_with("||") || line.starts_with("@@"))
 }
 
 #[cfg(test)]

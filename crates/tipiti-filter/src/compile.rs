@@ -21,6 +21,9 @@ pub struct ListCount {
     pub domains: u64,
     /// Rules that domain filtering cannot express.
     pub skipped: u64,
+    /// Whether this is a list at all, and not a web page or other text. Lists
+    /// of only cosmetic or URL rules have no domains but are fine.
+    pub is_list: bool,
 }
 
 #[derive(Debug)]
@@ -399,10 +402,17 @@ pub fn count_rules(reader: impl BufRead) -> io::Result<ListCount> {
 fn read_rules(mut reader: impl BufRead, mut emit: impl FnMut(Rule<'_>)) -> io::Result<ListCount> {
     let mut count = ListCount::default();
     let mut line = Vec::new();
+    let (mut is_page, mut has_other_rules) = (None, false);
     loop {
         line.clear();
         if read_line(&mut reader, &mut line)? == 0 {
+            count.is_list = count.domains > 0 || has_other_rules && is_page != Some(true);
             return Ok(count);
+        }
+        // One rule of either kind is enough, so most lines are not looked at.
+        if count.domains == 0 && !has_other_rules {
+            is_page = is_page.or_else(|| starts_page(&line));
+            has_other_rules = looks_like_rule(&line);
         }
         let Ok(text) = std::str::from_utf8(&line) else {
             count.skipped += 1;
@@ -415,6 +425,18 @@ fn read_rules(mut reader: impl BufRead, mut emit: impl FnMut(Rule<'_>)) -> io::R
             });
         count.skipped += u64::from(!understood);
     }
+}
+
+/// Whether the first line with any text is one of a web page. Servers like to
+/// answer errors with a friendly page and status 200.
+fn starts_page(line: &[u8]) -> Option<bool> {
+    let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line).trim_ascii_start();
+    line.first().map(|first| *first == b'<')
+}
+
+/// Whether a line has the form of a URL rule or a cosmetic rule.
+fn looks_like_rule(line: &[u8]) -> bool {
+    line.starts_with(b"||") || line.starts_with(b"@@") || line.windows(2).any(|pair| pair == b"##")
 }
 
 /// Like `read_until(b'\n')`, but keeps at most [`MAX_LINE`] bytes of a line.
@@ -508,7 +530,7 @@ mod tests {
     fn allow_lists_invert_rules_and_case_is_ignored() {
         let mut compiler = Compiler::new(1, vec!["good".into()]);
         let count = compiler.add_list(0, true, &b"||Example.COM^\n||bad.com^$third-party\n"[..]).unwrap();
-        assert_eq!(count, ListCount { domains: 1, skipped: 1 });
+        assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true });
         assert!(compiler.build().unwrap().lookup(b"www.example.com", ALL).unwrap().allow);
     }
 
@@ -748,7 +770,7 @@ mod tests {
     #[test]
     fn counting_agrees_with_adding() {
         let list = b"||a.com^\n||a.com^\n# comment\n0.0.0.0 b.com c.com\nx.com##.ad\n\xff\xfe\n@@||d.com^";
-        let expected = ListCount { domains: 5, skipped: 2 };
+        let expected = ListCount { domains: 5, skipped: 2, is_list: true };
         assert_eq!(count_rules(&list[..]).unwrap(), expected);
         assert_eq!(Compiler::new(0, vec!["a".into()]).add_list(0, false, &list[..]).unwrap(), expected);
     }
@@ -857,6 +879,34 @@ mod tests {
         let mut compiler = Compiler::new(3, vec!["a".into()]);
         let text = format!("{}\n||ok.com^\n", "a".repeat(MAX_LINE * 3));
         let count = compiler.add_list(0, false, io::BufReader::with_capacity(16, text.as_bytes())).unwrap();
-        assert_eq!(count, ListCount { domains: 1, skipped: 1 });
+        assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true });
+    }
+
+    #[test]
+    fn web_pages_and_other_texts_are_not_lists() {
+        let long_page = format!("<html>{}\n||x^$script\n", "a".repeat(MAX_LINE * 3));
+        let spaces = " ".repeat(MAX_LINE * 3);
+        for (text, expected) in [
+            ("||ads.example^", true),
+            ("x.example##.ad", true),
+            ("! note\n\n||x.example/ads/*", true),
+            ("@@||x.example^$script\r\n", true),
+            ("\u{feff}! note\n##.ad\n", true),
+            ("-ad-banner.\n<x>\n##.ad", true),
+            ("", false),
+            ("Service unavailable\n", false),
+            ("<!doctype html><p>||x^", false),
+            ("<!doctype html>\n||x^$script\n#a##b", false),
+            ("\n \r\n\t <html>\n##.ad", false),
+            ("\u{feff}<html>\n##.ad", false),
+            (&long_page, false),
+            (&format!("{spaces}\n<html>\n##.ad"), false),
+        ] {
+            for size in [1, 7, 8192] {
+                let count = count_rules(io::BufReader::with_capacity(size, text.as_bytes())).unwrap();
+                let start: String = text.chars().take(40).collect();
+                assert_eq!(count.is_list, expected, "{start:?} is a list, read in parts of {size} bytes");
+            }
+        }
     }
 }
