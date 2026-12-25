@@ -63,7 +63,7 @@ enabled = true
 kind = "block"
 
 [limits]
-dns_cache = "8MiB"
+dns_cache = "5MiB"
 lists = "16MiB"
 list_download = "48MiB"
 log_memory = "1MiB"            # about 55,000 to 75,000 entries
