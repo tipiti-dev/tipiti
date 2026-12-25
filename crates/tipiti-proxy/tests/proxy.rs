@@ -688,6 +688,38 @@ async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
     assert_eq!(rules, 7, "rules in use: {rules} | expected: the 7 of both lists of the latest update");
 }
 
+/// Long lists arrive in parts, and one of them breaks off.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_in_parts_count_only_when_they_are_complete() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let begin = |generation| ToProxy::BeginRules { generation, lists: 3, resources: None };
+    let part = |generation, text: &str| ToProxy::ListPart { generation, text: text.into() };
+    let list = |generation, text: &str| ToProxy::List { generation, text: text.into() };
+    for message in [
+        begin(1),
+        part(1, "/old/*$script\n"),
+        begin(2),
+        part(2, "/a1/*$script\n/a2/*$scr"),
+        part(1, "/late/*$script\n"),
+        part(2, "ipt\n/a3/*$script\n"),
+        list(2, "/a4/*$script"),
+        part(2, "/broken1/*$script\n/broken2/*$script\n"),
+        ToProxy::DropList { generation: 1 },
+        ToProxy::DropList { generation: 2 },
+        list(2, "/c1/*$script\n"),
+        // Nothing is expected any more.
+        part(2, "/extra/*$script\n"),
+        ToProxy::DropList { generation: 2 },
+    ] {
+        core.to_proxy.send(message).unwrap();
+    }
+    core.wait("the rules", |r| r.rules > 0).await;
+    tokio::time::sleep(tipiti_proxy::REPORT_INTERVAL * 3).await;
+    let rules = core.report.lock().unwrap().rules;
+    assert_eq!(rules, 5, "rules in use: {rules} | expected: 4 of the list in parts and 1 of the last");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_change_while_running_and_the_process_ends_with_the_core() {
     let authority = FakeAuthority::new();

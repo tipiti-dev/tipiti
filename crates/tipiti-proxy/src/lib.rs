@@ -205,8 +205,14 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 pending.begin(generation, lists, resources);
                 pending.build_when_complete(&shared);
             }
+            ToProxy::ListPart { generation, text } => pending.add_part(generation, &text),
             ToProxy::List { generation, text } => {
-                if pending.add(generation, text) {
+                if pending.finish_list(generation, Some(text)) {
+                    pending.build_when_complete(&shared);
+                }
+            }
+            ToProxy::DropList { generation } => {
+                if pending.finish_list(generation, None) {
                     pending.build_when_complete(&shared);
                 }
             }
@@ -232,20 +238,39 @@ struct PendingRules {
     generation: u64,
     expected: usize,
     lists: Vec<String>,
+    /// The parts of the list that is arriving.
+    partial: String,
     resources: Option<String>,
 }
 
 impl PendingRules {
     fn begin(&mut self, generation: u64, expected: usize, resources: Option<String>) {
         *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = generation;
-        *self = Self { latest: self.latest.clone(), generation, expected, lists: Vec::new(), resources };
+        *self = Self { latest: self.latest.clone(), generation, expected, resources, ..Self::default() };
     }
 
-    /// Returns `false` for a list of another set.
-    fn add(&mut self, generation: u64, text: String) -> bool {
-        let is_current = generation == self.generation && self.lists.len() < self.expected;
+    fn expects(&self, generation: u64) -> bool {
+        generation == self.generation && self.lists.len() < self.expected
+    }
+
+    fn add_part(&mut self, generation: u64, text: &str) {
+        if self.expects(generation) {
+            self.partial.push_str(text);
+        }
+    }
+
+    /// Ends a list with its last part, or drops it. Returns `false` for a list
+    /// of another set.
+    fn finish_list(&mut self, generation: u64, last: Option<String>) -> bool {
+        let is_current = self.expects(generation);
         if is_current {
-            self.lists.push(text);
+            let mut list = std::mem::take(&mut self.partial);
+            match last {
+                Some(last) if list.is_empty() => list = last,
+                Some(last) => list.push_str(&last),
+                None => list = String::new(),
+            }
+            self.lists.push(list);
         }
         is_current
     }

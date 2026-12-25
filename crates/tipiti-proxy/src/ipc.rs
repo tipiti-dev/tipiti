@@ -14,7 +14,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Largest message from the proxy, which handles untrusted traffic.
 pub const MAX_TO_CORE: usize = 1 << 20;
-/// Largest message from the core; it has to fit a whole list.
+/// Largest message from the core; it has to fit the user's own rules and
+/// resources, and the longest line of a list.
 pub const MAX_TO_PROXY: usize = 1 << 30;
 
 /// The first line on the proxy's standard input.
@@ -52,16 +53,28 @@ pub struct Settings {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToProxy {
     Configure(Box<Settings>),
-    /// Starts a new set of rules; `lists` messages of the same generation
-    /// follow. Messages of an earlier set may still arrive in between.
+    /// Starts a new set of rules; `lists` lists of the same generation follow,
+    /// one after the other. Messages of an earlier set may still arrive in
+    /// between.
     BeginRules {
         generation: u64,
         lists: usize,
         resources: Option<String>,
     },
+    /// The next part of a long list; more of it follows.
+    ListPart {
+        generation: u64,
+        text: String,
+    },
+    /// The last part of a list, or all of it.
     List {
         generation: u64,
         text: String,
+    },
+    /// Takes the place of `List` when the core could not read the list to its
+    /// end. The parts sent so far do not count.
+    DropList {
+        generation: u64,
     },
     Decision {
         id: u64,

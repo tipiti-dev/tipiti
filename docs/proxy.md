@@ -41,6 +41,7 @@ enter.
 
 The proxy uses the enabled block lists and your own rules, in AdBlock syntax. DNS lists contain mostly domains, so add a
 browser list such as EasyList for URLs and page elements. The engine loads only while a device has the level `inspect`.
+If a list file cannot be read, the proxy uses the other lists, and the log names the one that is missing.
 
 A policy with `blocking = false` turns off inspection for its devices. The `lists` of a policy apply to domains; URL rules
 of all enabled lists apply to every inspected device.

@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    io::{self, BufRead},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -27,7 +28,7 @@ use tipiti_protocol::{
 };
 use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, Settings, ToCore, ToProxy};
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, tcp::OwnedReadHalf},
     sync::{Notify, mpsc, watch},
     time::{sleep, timeout},
@@ -51,6 +52,12 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 const FAILURES: u32 = 2;
 const FAILURE_WINDOW: u64 = 600;
 const MAX_PAIRS: usize = 1024;
+
+/// A list goes to the proxy in parts of about this many bytes.
+const PART: usize = 64 << 10;
+/// Parts that may wait for the proxy. They have a queue of their own, because
+/// the one for answers has room for many more messages.
+const PARTS_IN_FLIGHT: usize = 3;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -544,21 +551,15 @@ impl ProxyModule {
         let token = random_token();
         self.launcher.start(port, token.clone(), current.settings.name.clone()).await?;
         let accepted = timeout(START_TIMEOUT, accept(&listener, &token)).await;
-        let Ok((reader, mut writer)) = accepted else {
+        let Ok((reader, writer)) = accepted else {
             let reason = self.launcher.exit().unwrap_or_else(|| "no connection within 10 seconds".into());
             return Err(format!("the proxy process did not start: {reason}"));
         };
         drop(listener);
 
-        let (outgoing, mut queue) = mpsc::channel::<ToProxy>(256);
-        let writing = tokio::spawn(async move {
-            while let Some(message) = queue.recv().await {
-                if ipc::write(&mut writer, &message).await.is_err() {
-                    return;
-                }
-            }
-        });
-        let _stop_writing = AbortOnDrop(writing);
+        let (outgoing, queue) = mpsc::channel::<ToProxy>(256);
+        let (rule_parts, rule_queue) = mpsc::channel::<ToProxy>(PARTS_IN_FLIGHT);
+        let _stop_writing = AbortOnDrop(tokio::spawn(write_messages(writer, queue, rule_queue)));
         let (sender, mut incoming) = mpsc::channel::<ToCore>(256);
         let reading = tokio::spawn(async move {
             let mut reader = BufReader::new(reader);
@@ -614,7 +615,7 @@ impl ProxyModule {
                         generation += 1;
                         // Ends the previous transfer, which has no use any more. What it
                         // already queued has an older generation.
-                        let sending = tokio::spawn(send_rules(generation, new.clone(), outgoing.clone()));
+                        let sending = tokio::spawn(send_rules(generation, new.clone(), rule_parts.clone()));
                         _sending = Some(AbortOnDrop(sending));
                         sent_rules = Some(new);
                     }
@@ -752,14 +753,48 @@ struct Rules {
     resources: Option<Stamp>,
 }
 
-/// Sends the lists one at a time, so only one is in memory here.
-async fn send_rules(generation: u64, rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
-    async fn read(path: PathBuf) -> String {
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(path)).await;
-        String::from_utf8_lossy(&bytes.ok().and_then(Result::ok).unwrap_or_default()).into_owned()
+/// Reads a list without the rules that the core applies itself, which are most
+/// of a DNS list.
+struct UrlRules<R> {
+    reader: R,
+    line: Vec<u8>,
+}
+
+impl<R: BufRead> UrlRules<R> {
+    fn new(reader: R) -> Self {
+        Self { reader, line: Vec::new() }
     }
+
+    /// The next part, which ends with a whole line, and whether it is the last.
+    fn next_part(&mut self) -> io::Result<(String, bool)> {
+        let mut part = String::new();
+        while part.len() < PART {
+            self.line.clear();
+            if self.reader.read_until(b'\n', &mut self.line)? == 0 {
+                return Ok((part, true));
+            }
+            let line = String::from_utf8_lossy(&self.line);
+            if !tipiti_filter::is_domain_rule(&line) {
+                part.push_str(&line);
+            }
+        }
+        Ok((part, false))
+    }
+}
+
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(io::Error::other)?
+}
+
+/// Sends the lists in parts, so only a few parts are in memory here.
+async fn send_rules(generation: u64, rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
     let resources = match rules.resources {
-        Some((path, ..)) => Some(read(path).await),
+        Some((path, ..)) => {
+            let bytes = off_thread(move || std::fs::read(path)).await;
+            Some(String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned())
+        }
         None => None,
     };
     let begin = ToProxy::BeginRules { generation, lists: rules.files.len() + 1, resources };
@@ -768,12 +803,68 @@ async fn send_rules(generation: u64, rules: Rules, outgoing: mpsc::Sender<ToProx
         return;
     }
     for (path, ..) in rules.files {
-        let list = ToProxy::List { generation, text: read(path).await };
-        if outgoing.send(list).await.is_err() {
-            return;
+        let file = path.clone();
+        let open = move || std::fs::File::open(file).map(std::io::BufReader::new);
+        if let Err(error) = send_list(generation, open, &outgoing).await {
+            // Half a list could block what its missing half allows.
+            eprintln!(
+                "tipitid: the proxy works without the URL rules of {}: cannot read it: {error}",
+                path.display()
+            );
+            if outgoing.send(ToProxy::DropList { generation }).await.is_err() {
+                return;
+            }
         }
     }
     tipiti_platform::memory::trim();
+}
+
+/// Sends one list. Fails when it cannot be read to its end; then the proxy has
+/// to drop the parts it already got.
+async fn send_list<R: BufRead + Send + 'static>(
+    generation: u64,
+    open: impl FnOnce() -> io::Result<R> + Send + 'static,
+    outgoing: &mpsc::Sender<ToProxy>,
+) -> io::Result<()> {
+    let mut rules = UrlRules::new(off_thread(open).await?);
+    loop {
+        // Other threads only read. If they also waited for the queue, they
+        // would go on after a newer transfer ended this one.
+        let (reader, (text, is_last)) = off_thread(move || {
+            let part = rules.next_part()?;
+            Ok((rules, part))
+        })
+        .await?;
+        rules = reader;
+        let message = match is_last {
+            true => ToProxy::List { generation, text },
+            false => ToProxy::ListPart { generation, text },
+        };
+        // Without a receiver the process is gone, and the session ends.
+        if outgoing.send(message).await.is_err() || is_last {
+            return Ok(());
+        }
+    }
+}
+
+/// Writes messages to the proxy until nobody sends any more. Rules wait for
+/// everything else, so a long transfer delays an answer by one part at most.
+async fn write_messages(
+    mut writer: impl AsyncWrite + Unpin,
+    mut queue: mpsc::Receiver<ToProxy>,
+    mut rules: mpsc::Receiver<ToProxy>,
+) {
+    loop {
+        let message = tokio::select! {
+            biased;
+            Some(message) = queue.recv() => message,
+            Some(message) = rules.recv() => message,
+            else => return,
+        };
+        if ipc::write(&mut writer, &message).await.is_err() {
+            return;
+        }
+    }
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -889,6 +980,148 @@ mod tests {
         assert!(!local.is_reachable(guest, nas), "another network");
         assert!(local.is_reachable(IpAddr::from([127, 0, 0, 1]), nas), "this machine itself");
         assert!(local.is_reachable(guest, IpAddr::from([93, 184, 216, 34])));
+    }
+
+    /// `count` URL rules, each after a rule that only names a domain.
+    fn mixed_list(count: usize) -> String {
+        (0..count).map(|n| format!("||ads{n}.example^\n/banner{n}/*$script\n")).collect()
+    }
+
+    /// A file on a disk that fails after `text`.
+    struct FailingDisk {
+        text: io::Cursor<Vec<u8>>,
+        /// Shows whether some thread still has the file.
+        _open: Arc<()>,
+    }
+
+    impl io::Read for FailingDisk {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.text.read(buffer)? {
+                0 => Err(io::Error::other("bad sector")),
+                count => Ok(count),
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_is_read_in_parts_without_domain_rules() {
+        let mut list = b"! Title: caf\xe9\r\n\r\n".to_vec();
+        list.extend_from_slice(mixed_list(10_000).as_bytes());
+        list.extend_from_slice(b"0.0.0.0 hosts.example\r\nshop.example##.last");
+        let text = String::from_utf8_lossy(&list);
+        let expected: String =
+            text.split_inclusive('\n').filter(|line| !tipiti_filter::is_domain_rule(line)).collect();
+        let mut rules = UrlRules::new(&list[..]);
+        let mut parts = Vec::new();
+        loop {
+            let (part, is_last) = rules.next_part().unwrap();
+            assert!(part.len() < PART + 100, "a part has {} bytes | expected: about {PART}", part.len());
+            assert!(is_last || part.ends_with('\n'), "a part ends within a line: {part:?}");
+            parts.push(part);
+            if is_last {
+                break;
+            }
+        }
+        assert!(parts.len() >= 3, "parts: {} | expected: 3 or more", parts.len());
+        assert!(parts.concat() == expected, "the parts differ from the list without its domain rules");
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_is_dropped_and_the_others_arrive() {
+        let directory = std::env::temp_dir().join(format!("tipitid-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (missing, good) = (directory.join("missing.txt"), directory.join("good.txt"));
+        std::fs::write(&good, mixed_list(1)).unwrap();
+        let rules = Rules {
+            files: vec![(missing, 0, None), (good, 0, None)],
+            custom: "||own.example^\nown.example##.ad".into(),
+            resources: None,
+        };
+        let (outgoing, mut received) = mpsc::channel(16);
+        send_rules(7, rules, outgoing).await;
+        let mut messages = Vec::new();
+        while let Some(message) = received.recv().await {
+            messages.push(message);
+        }
+        let expected = [
+            ToProxy::BeginRules { generation: 7, lists: 3, resources: None },
+            // The user's own rules arrive as they are.
+            ToProxy::List { generation: 7, text: "||own.example^\nown.example##.ad".into() },
+            ToProxy::DropList { generation: 7 },
+            ToProxy::List { generation: 7, text: "/banner0/*$script\n".into() },
+        ];
+        assert_eq!(format!("{messages:?}"), format!("{expected:?}"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_read_error_in_the_middle_of_a_list_does_not_finish_it() {
+        let list = mixed_list(5_000);
+        let disk = FailingDisk { text: io::Cursor::new(list.into_bytes()), _open: Arc::default() };
+        let (outgoing, mut received) = mpsc::channel(16);
+        let result = send_list(1, move || Ok(io::BufReader::new(disk)), &outgoing).await;
+        assert_eq!(result.unwrap_err().to_string(), "bad sector");
+        drop(outgoing);
+        let mut parts = 0;
+        while let Some(message) = received.recv().await {
+            let is_part = matches!(message, ToProxy::ListPart { generation: 1, .. });
+            assert!(is_part, "expected: only ListPart | received: {message:?}");
+            parts += 1;
+        }
+        assert!(parts > 0, "parts before the error: {parts} | expected: 1 or more");
+    }
+
+    #[tokio::test]
+    async fn an_ended_transfer_leaves_no_thread_behind() {
+        let open = Arc::new(());
+        let disk =
+            FailingDisk { text: io::Cursor::new(mixed_list(100_000).into_bytes()), _open: open.clone() };
+        let (outgoing, received) = mpsc::channel(1);
+        let sending = tokio::spawn(async move {
+            let _ = send_list(1, move || Ok(io::BufReader::new(disk)), &outgoing).await;
+        });
+        let sending = AbortOnDrop(sending);
+        // The queue is full and nobody takes anything, as with a frozen proxy.
+        while received.is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        drop(sending);
+        for _ in 0..200 {
+            if Arc::strong_count(&open) == 1 {
+                return;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the list is still open after 2 s | expected: closed when the transfer ends");
+    }
+
+    #[tokio::test]
+    async fn answers_do_not_wait_for_the_rules_in_the_queue() {
+        let (outgoing, queue) = mpsc::channel(4);
+        let (rules, rule_queue) = mpsc::channel(PARTS_IN_FLIGHT);
+        for n in 0..PARTS_IN_FLIGHT {
+            let part = ToProxy::ListPart { generation: n as u64, text: "x".repeat(PART) };
+            rules.try_send(part).unwrap();
+        }
+        let is_full = rules.try_send(ToProxy::DropList { generation: 9 }).is_err();
+        assert!(is_full, "the queue accepts more than {PARTS_IN_FLIGHT} parts");
+        // Has room for less than one part, like a proxy that is busy.
+        let (near, mut far) = tokio::io::duplex(1024);
+        let writing = tokio::spawn(write_messages(near, queue, rule_queue));
+        while rules.capacity() == 0 {
+            tokio::task::yield_now().await;
+        }
+        outgoing.try_send(ToProxy::RotateCa).unwrap();
+        drop((outgoing, rules));
+        let mut order = Vec::new();
+        while let Ok(message) = ipc::read::<ToProxy>(&mut far, ipc::MAX_TO_PROXY).await {
+            order.push(match message {
+                ToProxy::ListPart { generation, .. } => format!("part {generation}"),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(order, ["part 0", "RotateCa", "part 1", "part 2"]);
+        writing.await.unwrap();
     }
 
     #[test]
