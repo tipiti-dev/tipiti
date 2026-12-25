@@ -126,13 +126,35 @@ impl ServerSocket {
 pub fn query_socket(server: SocketAddr) -> io::Result<UdpSocket> {
     let any_port: SocketAddr =
         if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
-    #[cfg(windows)]
-    randomize_port(&socket);
-    socket.set_nonblocking(true)?;
-    socket.bind(&any_port.into())?;
-    socket.connect(&server.into())?;
+    let socket = with_random_port(|_is_random| {
+        let socket = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
+        #[cfg(windows)]
+        if _is_random {
+            randomize_port(&socket);
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&any_port.into())?;
+        socket.connect(&server.into())?;
+        Ok(socket)
+    })?;
     UdpSocket::from_std(socket.into())
+}
+
+/// How often to ask for a random port.
+const RANDOM_TRIES: usize = 8;
+
+/// Calls `create` with whether the port has to be random. Windows sometimes finds
+/// no random port and reports a lack of buffers, although most ports are free.
+/// If that goes on, any port is better than a lost query.
+fn with_random_port<T>(mut create: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
+    const WSAENOBUFS: i32 = 10055;
+    for _ in 0..RANDOM_TRIES {
+        match create(true) {
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(WSAENOBUFS) => {}
+            created => return created,
+        }
+    }
+    create(false)
 }
 
 /// Windows hands out ports one after the other unless it is asked not to.
@@ -183,6 +205,26 @@ fn disable_coalescing(_: &UdpSocket, _: &UdpSocketState) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_query_is_not_lost_when_windows_finds_no_random_port() {
+        for (failures, expected) in [(0, (1, true)), (3, (4, true)), (100, (RANDOM_TRIES + 1, false))] {
+            let mut calls = 0;
+            let is_random = with_random_port(|is_random| {
+                calls += 1;
+                let has_failed = is_random && calls <= failures;
+                if has_failed { Err(io::Error::from_raw_os_error(10055)) } else { Ok(is_random) }
+            });
+            assert_eq!((calls, is_random.unwrap()), expected, "(calls, random) after {failures} failures");
+        }
+        let mut calls = 0;
+        let refused = with_random_port(|_| -> io::Result<()> {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!((calls, refused.unwrap_err().kind()), (1, io::ErrorKind::PermissionDenied));
+    }
 
     #[tokio::test]
     async fn query_sockets_have_random_ports() {
