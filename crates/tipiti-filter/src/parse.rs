@@ -123,6 +123,20 @@ pub fn parse_line<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     true
 }
 
+/// `||example.com^`, `example.com` or `0.0.0.0 example.com`, without options.
+/// The core applies these to whole connections, so the URL engine leaves them
+/// out. Both use this function, so they agree on which rules those are.
+pub fn is_domain_rule(line: &str) -> bool {
+    let line = line.trim();
+    let is_name =
+        |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b));
+    if let Some((address, _)) = line.split_once(char::is_whitespace) {
+        return address.parse::<std::net::IpAddr>().is_ok();
+    }
+    let domain = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'));
+    is_name(domain.unwrap_or(line))
+}
+
 fn parse_adblock<'a>(line: &'a str, mut emit: impl FnMut(Rule<'a>)) -> bool {
     let (allow, body) = match line.strip_prefix("@@") {
         Some(body) => (true, body),
@@ -221,6 +235,29 @@ mod tests {
             "|",
         ] {
             assert_eq!(parse(line), (false, vec![]), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn only_rules_for_whole_domains_are_domain_rules() {
+        for (line, expected) in [
+            ("||ads.example^", true),
+            (" ||ads.example^\r\n", true),
+            ("bare.example\n", true),
+            ("0.0.0.0 hosts.example", true),
+            ("::1\tlocalhost", true),
+            ("||ads.example^$third-party", false),
+            ("||ads.example", false),
+            ("||ads.example/banner^", false),
+            ("@@||good.example^", false),
+            ("/banner.js", false),
+            ("site.example##.ad", false),
+            ("! comment", false),
+            ("two words", false),
+            ("\n", false),
+        ] {
+            let received = is_domain_rule(line);
+            assert_eq!(received, expected, "{line:?} is a domain rule: {received} | expected: {expected}");
         }
     }
 }

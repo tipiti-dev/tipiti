@@ -1,6 +1,7 @@
 //! URL and cosmetic rules, backed by Brave's `adblock` engine. It needs tens
 //! of megabytes with common lists, so only the proxy process loads it.
 
+use crate::is_domain_rule;
 use adblock::{
     Engine,
     lists::{FilterSet, ParseOptions},
@@ -47,18 +48,6 @@ pub struct UrlEngine {
     pub rules: u64,
     /// Scriptlets and redirect bodies available to rules.
     pub scriptlets: usize,
-}
-
-/// `||example.com^`, `example.com` or `0.0.0.0 example.com`, without options.
-fn is_domain_rule(line: &str) -> bool {
-    let line = line.trim();
-    let is_name =
-        |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b));
-    if let Some((address, _)) = line.split_once(char::is_whitespace) {
-        return address.parse::<std::net::IpAddr>().is_ok();
-    }
-    let domain = line.strip_prefix("||").and_then(|rest| rest.strip_suffix('^'));
-    is_name(domain.unwrap_or(line))
 }
 
 fn is_rule(line: &str) -> bool {
