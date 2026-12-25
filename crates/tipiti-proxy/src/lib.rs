@@ -17,7 +17,14 @@ use aws_lc_rs::hmac;
 use ipc::{Bootstrap, Settings, ToCore, ToProxy};
 use link::Link;
 use state::Shared;
-use std::{future::Future, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use tipiti_ca::Authority;
 use tipiti_filter::url::{Scriptlet, UrlEngine};
 use tipiti_platform::{
@@ -193,13 +200,14 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 shared.settings.store(settings.clone());
                 shared.failures.store(Arc::new(services.apply(&shared, &settings).await));
             }
-            ToProxy::BeginRules { lists, resources } => {
-                pending = PendingRules { expected: lists, lists: Vec::new(), resources };
+            ToProxy::BeginRules { generation, lists, resources } => {
+                pending.begin(generation, lists, resources);
                 pending.build_when_complete(&shared);
             }
-            ToProxy::List(text) => {
-                pending.lists.push(text);
-                pending.build_when_complete(&shared);
+            ToProxy::List { generation, text } => {
+                if pending.add(generation, text) {
+                    pending.build_when_complete(&shared);
+                }
             }
             ToProxy::RotateCa => {
                 let name = shared.settings.load().name.clone();
@@ -217,17 +225,37 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
 /// Lists arrive one by one; the engine is built when all are there.
 #[derive(Default)]
 struct PendingRules {
+    /// The latest set. Builds compare with it before they take effect, because
+    /// an earlier one may finish later.
+    latest: Arc<Mutex<u64>>,
+    generation: u64,
     expected: usize,
     lists: Vec<String>,
     resources: Option<String>,
 }
 
 impl PendingRules {
+    fn begin(&mut self, generation: u64, expected: usize, resources: Option<String>) {
+        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = generation;
+        *self = Self { latest: self.latest.clone(), generation, expected, lists: Vec::new(), resources };
+    }
+
+    /// Returns `false` for a list of another set.
+    fn add(&mut self, generation: u64, text: String) -> bool {
+        let is_current = generation == self.generation && self.lists.len() < self.expected;
+        if is_current {
+            self.lists.push(text);
+        }
+        is_current
+    }
+
     fn build_when_complete(&mut self, shared: &Arc<Shared>) {
         if self.lists.len() < self.expected {
             return;
         }
-        let PendingRules { lists, resources, .. } = std::mem::take(self);
+        self.expected = 0;
+        let (lists, resources) = (std::mem::take(&mut self.lists), self.resources.take());
+        let (latest, generation) = (self.latest.clone(), self.generation);
         let shared = shared.clone();
         // Takes seconds with large lists; the previous engine works meanwhile.
         tokio::task::spawn_blocking(move || {
@@ -237,7 +265,12 @@ impl PendingRules {
                 source: s.source,
             });
             let engine = UrlEngine::new(lists, scriptlets, resources.as_deref());
-            shared.engine.store(Some(Arc::new(engine)));
+            {
+                let latest = latest.lock().unwrap_or_else(PoisonError::into_inner);
+                if *latest == generation {
+                    shared.engine.store(Some(Arc::new(engine)));
+                }
+            }
             tipiti_platform::memory::trim();
         });
     }

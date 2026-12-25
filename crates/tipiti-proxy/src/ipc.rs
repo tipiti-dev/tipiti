@@ -52,12 +52,17 @@ pub struct Settings {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToProxy {
     Configure(Box<Settings>),
-    /// Starts a new set of rules; `lists` messages follow.
+    /// Starts a new set of rules; `lists` messages of the same generation
+    /// follow. Messages of an earlier set may still arrive in between.
     BeginRules {
+        generation: u64,
         lists: usize,
         resources: Option<String>,
     },
-    List(String),
+    List {
+        generation: u64,
+        text: String,
+    },
     Decision {
         id: u64,
         decision: Decision,
@@ -151,8 +156,8 @@ mod tests {
     #[tokio::test]
     async fn frames_round_trip_and_respect_the_limit() {
         let (mut a, mut b) = tokio::io::duplex(1 << 16);
-        write(&mut a, &ToProxy::List("||a.com^".into())).await.unwrap();
-        assert!(matches!(read(&mut b, 100).await.unwrap(), ToProxy::List(text) if text == "||a.com^"));
+        write(&mut a, &ToProxy::List { generation: 1, text: "||a.com^".into() }).await.unwrap();
+        assert!(matches!(read(&mut b, 100).await.unwrap(), ToProxy::List { text, .. } if text == "||a.com^"));
         write(&mut a, &ToCore::Hello { token: "x".repeat(200) }).await.unwrap();
         assert!(read::<ToCore>(&mut b, 100).await.unwrap_err().to_string().contains("at most 100"));
     }
