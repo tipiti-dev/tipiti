@@ -35,6 +35,7 @@ On Linux, as root, `crates/tipitid/tests/gateway.sh target/debug/tipitid` tests 
 `bench/budgets.sh` checks size and memory. Programs that intercept local connections, such as AdGuard for Windows, make
 some proxy tests fail at random.
 
-Code that reads untrusted bytes has fuzz targets in `fuzz/`. `fuzz/run.sh 60` runs each for a minute and needs nightly Rust
-and `cargo-fuzz`. Turn every input that fails into a regression test. `bench/render-sites.mjs` compares real sites with and
-without inspection in Chromium; run it after changes to the proxy or the rewriter.
+Code that reads untrusted bytes has fuzz targets in `fuzz/`. `fuzz/run.sh 60` runs each for a minute and needs nightly
+Rust and `cargo-fuzz`. Turn every input that fails into a regression test. `bench/render-sites.mjs` compares real sites
+with and without inspection in Chromium; run it after changes to the proxy or the rewriter. `bench/meta-policies.mjs`
+checks in a browser where a `<meta>` policy counts; run it after changes to where the rewriter stops parsing.

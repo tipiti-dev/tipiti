@@ -411,6 +411,8 @@ impl hyper::body::Body for RewrittenBody {
                         rest
                     }
                 }
+            } else if rewriter.is_done() {
+                return Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut this.chunk)))));
             } else {
                 // Small steps bound how much a compressed page can expand at once.
                 let count = this.chunk.len().min(rewriter.step());

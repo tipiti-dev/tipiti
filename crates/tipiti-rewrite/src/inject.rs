@@ -85,6 +85,15 @@ pub fn charset(content_type: &str) -> Option<AsciiCompatibleEncoding> {
     }
 }
 
+/// Elements that can be in a head. Any other one starts the body, whether or
+/// not the page has a tag for it. The parser reads `<noscript>` as browsers
+/// that run scripts do. In others the head can last longer, but there our
+/// script does nothing, and no policy after our style affects it.
+const HEAD: [&str; 13] = [
+    "html", "head", "title", "meta", "link", "base", "style", "script", "noscript", "template", "noframes",
+    "basefont", "bgsound",
+];
+
 type Output = Arc<Mutex<Vec<u8>>>;
 type Sink = Box<dyn FnMut(&[u8]) + Send>;
 
@@ -120,6 +129,7 @@ impl PageRewriter {
         });
         let html = injection.html();
         let mut pending = Some(html);
+        let mut has_template = false;
         let settings = Settings::new_send()
             .with_encoding(charset)
             .with_strict(false)
@@ -131,11 +141,21 @@ impl PageRewriter {
                     .with_graceful_bail_out_on_memory_limit_exceeded(true),
             )
             .append_element_content_handler(element!("*", move |element| {
+                let name = element.tag_name();
+                // A template can hold any element without starting the body.
+                // Where it ends is hard to tell, so such a page is parsed as a whole.
+                has_template |= name == "template";
                 if pending.is_none() {
-                    return Ok(());
+                    if has_template || HEAD.contains(&name.as_str()) {
+                        return Ok(());
+                    }
+                    // Browsers obey a `<meta>` policy only in the head, so
+                    // nothing else needs a change. An error is the way to stop
+                    // the parser, which costs more than all other work on a page.
+                    return Err("the body starts".into());
                 }
                 // The first place where a script runs before any other.
-                match element.tag_name().as_str() {
+                match name.as_str() {
                     "html" => {}
                     "head" => element.prepend(&pending.take().unwrap_or_default(), ContentType::Html),
                     _ => element.before(&pending.take().unwrap_or_default(), ContentType::Html),
@@ -166,6 +186,12 @@ impl PageRewriter {
         STEP
     }
 
+    /// Whether the rest of the response is sent on as it arrives, so that it
+    /// needs no [`write`](Self::write).
+    pub const fn is_done(&self) -> bool {
+        self.decoder.is_none() && self.rewriter.is_none()
+    }
+
     /// Takes a piece of the response body and returns what can be sent on.
     pub fn write(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
         match &mut self.decoder {
@@ -181,6 +207,9 @@ impl PageRewriter {
                     Err(error) if self.decoded && error.to_string().contains("header") => self.ended = true,
                     Err(error) => return Err(format!("damaged gzip data: {error}")),
                 }
+                if self.rewriter.is_none() {
+                    return Ok(plain);
+                }
                 self.rewrite(&plain);
             }
         }
@@ -191,8 +220,9 @@ impl PageRewriter {
         match &mut self.rewriter {
             Some(rewriter) => {
                 if rewriter.write(plain).is_err() {
-                    // The parser has already passed on everything it held, so
-                    // the rest of the page can follow as it is.
+                    // The body starts, or the page needs too much memory. The
+                    // parser has already passed on everything it held, so the
+                    // rest of the page can follow as it is.
                     self.rewriter = None;
                 }
             }
@@ -271,9 +301,7 @@ mod tests {
 
     #[test]
     fn gzip_pages_are_decoded() {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(b"<html><head></head>hello").unwrap();
-        let packed = encoder.finish().unwrap();
+        let packed = gzip(b"<html><head></head>hello");
         let out = rewrite(&packed, Encoding::Gzip, 1 << 20).unwrap();
         assert!(String::from_utf8(out).unwrap().ends_with("</head>hello"));
         assert!(
@@ -306,6 +334,80 @@ mod tests {
             "<html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"></head>",
         );
         assert!(out.contains("content=\"script-src 'self' 'nonce-N'\""), "{out}");
+    }
+
+    const POLICY: &str = "<meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\">";
+
+    fn gzip(page: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(page).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// `bench/meta-policies.mjs` checks the same table in real browsers.
+    #[test]
+    fn every_policy_that_browsers_obey_is_adjusted() {
+        let cases: Vec<(String, bool)> =
+            serde_json::from_str(include_str!("../tests/meta-policies.json")).unwrap();
+        for (page, is_obeyed) in cases {
+            let page = page.replace("POLICY", POLICY);
+            for (encoding, bytes) in
+                [(Encoding::Identity, page.clone().into_bytes()), (Encoding::Gzip, gzip(page.as_bytes()))]
+            {
+                let out = String::from_utf8(rewrite(&bytes, encoding, 1 << 20).unwrap()).unwrap();
+                let is_adjusted = out.contains("connect-src https://a.example/g");
+                assert!(is_adjusted || !is_obeyed, "{encoding:?}, missed policy in {page} | received: {out}");
+                if !is_adjusted {
+                    assert_eq!(out.replace(&injection().html(), ""), page, "{encoding:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parsing_stops_where_the_body_starts() {
+        let head = "<!doctype html><html><head><title><p></title><noscript><img></noscript><!--<p>-->";
+        for (start, stops) in [
+            ("", false),
+            ("</head>\n", false),
+            ("<template><p></template>", false),
+            ("<body>", true),
+            ("</head><body>", true),
+            ("<p>", true),
+            ("<svg>", true),
+            ("<x-app>", true),
+        ] {
+            let page = format!("{head}{start}{POLICY}{}", "<b>rest</b>".repeat(1000));
+            // The elements at the end of the last page start the body as well.
+            let page = if stops { page } else { page.replace("<b>rest</b>", "<link>") };
+            let mut rewriter =
+                PageRewriter::new(injection(), Encoding::Identity, charset("text/html").unwrap(), 1 << 20);
+            let mut out = rewriter.write(page.as_bytes()).unwrap();
+            assert_eq!(rewriter.is_done(), stops, "whether parsing stopped at {start:?}");
+            out.extend(rewriter.write(b"<i>").unwrap());
+            out.extend(rewriter.finish().unwrap());
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(out.contains(POLICY), stops, "whether the policy after {start:?} is as it was");
+            if stops {
+                assert_eq!(out.replace(&injection().html(), ""), page + "<i>");
+            }
+        }
+    }
+
+    #[test]
+    fn gzip_is_read_to_its_end_after_parsing_stops() {
+        let page = format!("<body><p>{}", "text <b>x</b>".repeat(20_000));
+        let packed = gzip(page.as_bytes());
+        let out = String::from_utf8(rewrite(&packed, Encoding::Gzip, 1 << 20).unwrap()).unwrap();
+        assert_eq!(out.replace(&injection().html(), ""), page);
+        let mut damaged = packed.clone();
+        let checksum = damaged.len() - 8;
+        damaged[checksum] ^= 1;
+        assert!(rewrite(&damaged, Encoding::Gzip, 1 << 20).is_err(), "the checksum is verified");
+        assert!(
+            rewrite(&packed[..packed.len() - 4], Encoding::Gzip, 1 << 20).is_err(),
+            "cut data is an error"
+        );
     }
 
     #[test]

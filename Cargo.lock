@@ -1728,6 +1728,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "lol_html",
+ "serde_json",
 ]
 
 [[package]]
