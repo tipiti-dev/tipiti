@@ -8,7 +8,7 @@ import { ticks } from '../src/chart.tsx';
 import { ago, bytes, duration, milliseconds, parseBytes, percent } from '../src/format.ts';
 import { fromDetail, toDetail } from '../src/pages/dns.tsx';
 import { uniqueId } from '../src/pages/filters.tsx';
-import { passes, withRule } from '../src/pages/queries.tsx';
+import { passes, withArrivals, withRule } from '../src/pages/queries.tsx';
 import { getPath, normalizePath, setPath } from '../src/store.ts';
 
 const root = join(import.meta.dir, '../..');
@@ -149,6 +149,17 @@ test('live entries respect the filters', () => {
   expect(passes(entry, '', '10.0.0.2', '')).toBe(true);
   expect(passes(entry, '', 'phone', '')).toBe(false);
   expect(passes(entry, '', '', 'cached')).toBe(false);
+});
+
+test('entries that arrive while the log loads stay', () => {
+  const entries = (...ids: number[]) => ids.map((id) => ({ id }) as QueryEntry);
+  const ids = (page: number[], shown: number[], newestBefore: number) =>
+    withArrivals(entries(...page), entries(...shown), newestBefore).map((entry) => entry.id);
+  expect(ids([5, 4], [7, 6, 5, 3], 5)).toEqual([7, 6, 5, 4]);
+  expect(ids([7, 6], [7, 6, 5], 5)).toEqual([7, 6]);
+  // Other filters or a cleared log: what was shown before goes.
+  expect(ids([2], [6, 5], 6)).toEqual([2]);
+  expect(ids([], [7, 6, 5], 6)).toEqual([7]);
 });
 
 test('work stops while the page is hidden and starts again', () => {
