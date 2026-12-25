@@ -937,7 +937,11 @@ impl DiskLog {
         {
             let _ = tipiti_platform::files::create_private_directory(&self.directory);
             let path = segment_path(&self.directory, id);
-            self.current = OpenOptions::new().create(true).append(true).open(path).ok();
+            self.current = OpenOptions::new().create(true).read(true).append(true).open(path).ok();
+            // Otherwise the first new entry would be lost together with that line.
+            if self.current.as_mut().is_some_and(ends_inside_line) {
+                self.buffer.insert(0, b'\n');
+            }
         }
         // A full disk loses log entries, never DNS service.
         if let Some(file) = &mut self.current
@@ -976,6 +980,13 @@ impl DiskLog {
     fn segments(&self) -> Vec<(u64, PathBuf)> {
         self.files.iter().map(|(id, _)| (*id, segment_path(&self.directory, *id))).collect()
     }
+}
+
+/// Whether a crash cut off the last line.
+fn ends_inside_line(file: &mut File) -> bool {
+    let mut last = [0];
+    let is_read = file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last)).is_ok();
+    is_read && last != *b"\n"
 }
 
 /// Adds matching entries older than `before`, newest first.
@@ -1503,6 +1514,29 @@ mod tests {
             let filter = QueryFilter { search: search.into(), client: client.into(), ..Default::default() };
             let text = String::from_utf8_lossy(&line);
             assert_eq!(may_match(&filter, &line), expected, "search {search:?}, client {client:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_first_entry_after_a_crash_is_not_lost() {
+        let test = TestJournal::new("cut-line", |c| c.limits.log_disk = ByteSize::mib(1));
+        fs::create_dir_all(&test.directory).unwrap();
+        let path = segment_path(&test.directory, 5);
+        let whole = line(&entry(5, "old.example"));
+        for (end, separator) in [("", ""), ("{\"id\":6,\"ti", "\n")] {
+            let before = [&whole[..], end.as_bytes()].concat();
+            fs::write(&path, &before).unwrap();
+            let mut log = DiskLog::open(test.directory.clone(), 1 << 20);
+            for (id, name) in [(7, "first.example"), (8, "second.example")] {
+                log.write(&entry(id, name));
+                log.flush();
+            }
+            let new = [line(&entry(7, "first.example")), line(&entry(8, "second.example"))].concat();
+            let expected = [&before[..], separator.as_bytes(), &new[..]].concat();
+            let received = fs::read(&path).unwrap();
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            assert_eq!(text(&received), text(&expected), "the segment after {end:?}");
+            assert_eq!(log.used(), received.len() as u64, "bytes counted after {end:?}");
         }
     }
 
