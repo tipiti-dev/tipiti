@@ -530,6 +530,17 @@ impl Resolver {
         let flight = if is_full { None } else { self.fly(settings, key, &resolved, asked.client) };
         let Some(flight) = flight else {
             let local = settings.destination(&resolved).is_none();
+            if let Some(cached) = stale.filter(|_| !local) {
+                let landed = Landed {
+                    message: cached.message,
+                    code: cached.code,
+                    has_cname: cached.has_cname,
+                    upstream: Arc::from(""),
+                };
+                let (age, outcome) = (Age::Stale(STALE_TTL), Outcome::Stale);
+                self.deliver(settings, filter, &asked, verdict, alias, &landed, age, outcome, out);
+                return Step::Reply;
+            }
             let (outcome, code) =
                 if local { (Outcome::Local, rcode::NXDOMAIN) } else { (Outcome::Refused, rcode::SERVFAIL) };
             wire::write_local(out, request, query, code, LocalData::Empty, LOCAL_TTL, limit);
@@ -749,18 +760,27 @@ impl Resolver {
                 let query = Query::new(name, qtype);
                 let key = Key::new(&query);
                 let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-                // Clients may still need an expired answer, so the cache has to keep it.
-                let message = match self.cache.get(&key, settings.stale) {
+                // Clients may need an expired answer too, so the cache has to keep it.
+                let cached = self.cache.get(&key, settings.stale);
+                let message = match cached {
                     Some(cached) if !cached.expired => {
                         if cached.refresh && settings.prefetch {
                             self.fly(settings, key, &query, client);
                         }
                         cached.message
                     }
-                    _ => {
-                        let mut flight = self.fly(settings, key, &query, client)?;
-                        let result = flight.wait_for(Option::is_some).await.ok()?.clone();
-                        result?.ok()?.message
+                    expired => {
+                        let result = match self.fly(settings, key, &query, client) {
+                            Some(mut flight) => {
+                                flight.wait_for(Option::is_some).await.ok().and_then(|r| (*r).clone())
+                            }
+                            None => None,
+                        };
+                        match result {
+                            Some(Ok(landed)) => landed.message,
+                            Some(Err(error)) if *error == ResolveError::Bogus => return None,
+                            _ => expired?.message,
+                        }
                     }
                 };
                 let answer = Answer {
@@ -1031,15 +1051,34 @@ mod tests {
 
     /// The proxy and list downloads look names up in the same cache.
     #[tokio::test(start_paused = true)]
-    async fn lookups_of_the_server_leave_expired_answers_to_clients() {
+    async fn lookups_of_the_server_use_and_keep_expired_answers() {
         let bench = bench(|_| {});
         bench.ask("example.com", qtype::A).await;
         tokio::time::sleep(Duration::from_secs(400)).await;
         bench.main.set(Behavior::Refuse);
         bench.router.set(Behavior::Refuse);
-        assert_eq!(bench.resolver.addresses("example.com").await, [] as [IpAddr; 0], "an expired answer");
+        assert_eq!(bench.resolver.addresses("example.com").await.len(), 1, "during an outage");
         let answer = bench.ask("example.com", qtype::A).await;
         assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL), "the answer for a client");
+        bench.main.set(Behavior::Bogus);
+        let none: [IpAddr; 0] = [];
+        assert_eq!(bench.resolver.addresses("example.com").await, none, "after a forged answer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_answers_help_when_too_many_queries_wait() {
+        let bench = bench(|c| c.limits.inflight = 1);
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Silent);
+        let resolver = bench.resolver.clone();
+        let query = Query::new("other.com".parse().unwrap(), qtype::A);
+        let first = resolver.begin(&query.encode(1, false), CLIENT.parse().unwrap(), true, &mut Vec::new());
+        assert!(matches!(first, Step::Wait(_)), "the only query that may wait");
+        let answer = bench.ask("example.com", qtype::A).await;
+        assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL));
+        assert_eq!(bench.last_outcome(), Outcome::Stale);
+        assert_eq!(bench.ask("unknown.com", qtype::A).await.code, rcode::SERVFAIL);
     }
 
     #[tokio::test(start_paused = true)]
