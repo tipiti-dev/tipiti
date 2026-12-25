@@ -31,6 +31,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   if they belong to two devices. The common public address shows the same in most homes, and a store for each device would
   need more memory and more full handshakes. A TLS 1.3 ticket is used once, as RFC 8446 recommends.
 - **A blocked name is blocked in the proxy too**, whatever the device's level, because the proxy resolves names for it.
+- **The redirection of transparent mode is renewed every second**, so the supervisor sends the two messages to the kernel
+  itself: one transaction that restarts the timeout, and the question who listens on the proxy's port. `nft` still
+  installs and removes the rules, and it renews them when the kernel refuses the message. Without the kernel's
+  `inet_diag`, which OpenWrt has as `kmod-inet-diag`, `/proc/net/tcp` names the owner of the port.
 - **Domain sets** store 64-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
   so a domain takes about 8 bytes in most sets and 7 in large ones.
 - **The query log in memory** consists of encoded blocks of 16 KiB that need nothing from outside. The oldest block leaves

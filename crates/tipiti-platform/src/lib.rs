@@ -8,6 +8,8 @@ pub mod interfaces;
 pub mod listen;
 pub mod memory;
 pub mod neighbors;
+#[cfg(target_os = "linux")]
+mod netlink;
 pub mod pipe;
 pub mod privileges;
 pub mod redirect;
