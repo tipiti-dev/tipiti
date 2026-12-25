@@ -170,6 +170,7 @@ pub struct DomainSet {
     seed: u64,
     sections: [Section; SECTIONS],
     combo_size: usize,
+    combo_count: usize,
     combo_masks_at: usize,
     lists: Vec<String>,
 }
@@ -270,12 +271,47 @@ impl DomainSet {
         }
         let names = std::str::from_utf8(names).map_err(|_| invalid("list names"))?;
         let lists = names.lines().map(str::to_owned).collect();
-        Ok(Self { seed: read_u64(&bytes, 16), sections, combo_size, combo_masks_at, lists, bytes })
+        Ok(Self {
+            seed: read_u64(&bytes, 16),
+            sections,
+            combo_size,
+            combo_count,
+            combo_masks_at,
+            lists,
+            bytes,
+        })
+    }
+
+    /// What the hashes depend on.
+    pub(crate) fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// The lists of each combo.
+    pub(crate) fn combos(&self) -> impl ExactSizeIterator<Item = u64> {
+        let masks = &self.bytes[self.combo_masks_at..][..self.combo_count * 8];
+        masks.as_chunks().0.iter().map(|mask| u64::from_le_bytes(*mask))
+    }
+
+    /// Every key of a section in order. `masks` has the wanted lists for each
+    /// combo; keys without any are left out.
+    pub(crate) fn keys<'a>(&'a self, section: usize, masks: &'a [u64]) -> Keys<'a> {
+        Keys { set: self, section: self.sections[section], masks, next: 0, bucket: 0 }
+    }
+
+    /// Entries before a bucket.
+    fn bucket_start(&self, section: &Section, bucket: usize) -> usize {
+        let at = section.directory_at + bucket * 4;
+        self.bytes[at..at + 4].iter().rev().fold(0, |offset, byte| offset << 8 | usize::from(*byte))
     }
 
     /// Ids of the lists, in bit order.
     pub fn lists(&self) -> &[String] {
         &self.lists
+    }
+
+    pub(crate) fn section_len(&self, section: usize) -> usize {
+        self.sections[section].count
     }
 
     pub fn len(&self) -> usize {
@@ -358,28 +394,45 @@ impl DomainSet {
     }
 }
 
+/// Keys of one section of a set, with their lists. See [`DomainSet::keys`].
+pub(crate) struct Keys<'a> {
+    set: &'a DomainSet,
+    section: Section,
+    masks: &'a [u64],
+    /// The next entry, and a bucket that is not after it.
+    next: usize,
+    bucket: usize,
+}
+
+impl Iterator for Keys<'_> {
+    type Item = (u64, u64);
+
+    fn next(&mut self) -> Option<(u64, u64)> {
+        let (section, rest) = (&self.section, rest_size(self.section.bits));
+        while self.next < section.count {
+            let entry = section.entries_at + self.next * (rest + self.set.combo_size);
+            while self.set.bucket_start(section, self.bucket + 1) <= self.next {
+                self.bucket += 1;
+            }
+            self.next += 1;
+            let mask = self.masks[read_combo(&self.set.bytes[entry + rest..][..self.set.combo_size])];
+            if mask != 0 {
+                // As in `find`, this reads no further than the directory.
+                let low = read_u64(&self.set.bytes, entry) & (u64::MAX >> (64 - rest * 8));
+                return Some(((self.bucket as u64) << (32 - section.bits) << 32 | low, mask));
+            }
+        }
+        None
+    }
+}
+
 /// What tests of the compiler look at.
 #[cfg(test)]
 impl DomainSet {
     /// Every key of each section with its lists, in the order of the file.
     pub(crate) fn rules(&self) -> [Vec<(u64, u64)>; SECTIONS] {
-        self.sections.map(|section| {
-            let (rest, stride) = (rest_size(section.bits), rest_size(section.bits) + self.combo_size);
-            let start = |bucket| read_u64(&self.bytes, section.directory_at + bucket * 4) as u32 as usize;
-            let mut rules = Vec::new();
-            let buckets = if section.count == 0 { 0 } else { 1usize << section.bits };
-            for bucket in 0..buckets {
-                let end = if bucket + 1 == buckets { section.count } else { start(bucket + 1) };
-                for n in start(bucket)..end {
-                    let entry = &self.bytes[section.entries_at + n * stride..][..stride];
-                    let low = entry[..rest].iter().rev().fold(0, |key, byte| key << 8 | u64::from(*byte));
-                    let key = (bucket as u64) << (32 - section.bits) << 32 | low;
-                    let mask = read_u64(&self.bytes, self.combo_masks_at + read_combo(&entry[rest..]) * 8);
-                    rules.push((key, mask));
-                }
-            }
-            rules
-        })
+        let masks: Vec<u64> = self.combos().collect();
+        std::array::from_fn(|section| self.keys(section, &masks).collect())
     }
 
     pub(crate) fn lists_with(&self, section: usize, key: u64) -> u64 {

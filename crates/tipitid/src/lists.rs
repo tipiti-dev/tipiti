@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tipiti_filter::{Compiler, DomainSet, ListCount};
+use tipiti_filter::{Compiler, DomainSet, PARSER_REVISION};
 use tipiti_protocol::{
     api::ListStatus,
     config::{Config, ListConfig, ListKind},
@@ -62,12 +62,17 @@ struct Meta {
     is_unreadable: bool,
 }
 
+/// `(id, allow list, version)` of a list in a compiled set.
+type Input = (String, bool, u64);
+
 /// Identifies the inputs of the compiled set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Compiled {
     file: String,
-    /// `(id, allow list, version)`.
-    inputs: Vec<(String, bool, u64)>,
+    /// [`PARSER_REVISION`] of the program that compiled it.
+    #[serde(default)]
+    parser: u32,
+    inputs: Vec<Input>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -217,15 +222,17 @@ impl Lists {
         warnings
     }
 
-    fn inputs(&self, config: &Config) -> Vec<(String, bool, u64)> {
+    /// The enabled lists that have rules, in their files or among the lists of
+    /// the `compiled` set.
+    fn inputs(&self, config: &Config, compiled: &[Input]) -> Vec<Input> {
         let state = self.state();
         let enabled = config.filter.list.iter().filter(|l| l.enabled);
         enabled
-            .filter(|l| self.file(&l.id).is_file())
             .filter_map(|l| {
                 let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url)?;
-                (!self.is_damaged(&l.id, meta))
-                    .then(|| (l.id.clone(), l.kind == ListKind::Allow, meta.version))
+                let input = (l.id.clone(), l.kind == ListKind::Allow, meta.version);
+                let is_readable = || self.file(&l.id).is_file() && !self.is_damaged(&l.id, meta);
+                (compiled.contains(&input) || is_readable()).then_some(input)
             })
             .collect()
     }
@@ -279,40 +286,54 @@ impl Lists {
 
     /// Compiles the enabled lists if their content changed. `None` means that
     /// the set in use is still right, or that the new one was rejected.
-    /// Reads and sorts whole lists, so call it off the async threads.
+    /// Reads and sorts whole lists, so call it off the async threads. `seed`
+    /// names the file, and hashes are made with it unless the set takes over
+    /// lists of the previous one.
     pub fn compile(&self, config: &Config, seed: u64) -> Option<Arc<DomainSet>> {
         self.forget_removed(config);
-        let damaged = self.damaged(config);
-        let inputs = self.inputs(config);
         let previous = self.state().index.compiled.clone();
-        let warning = |effect| {
-            let is_one = !damaged.is_empty();
-            is_one.then(|| format!("{effect}: the files of these lists are damaged: {}", damaged.join(", ")))
-        };
-        if previous.inputs.iter().any(|(id, ..)| damaged.contains(id)) {
-            // The set in use still has the rules that the file has lost.
-            self.state().compile_error = warning("The previous lists stay active until the next download");
+        let inputs = self.inputs(config, &previous.inputs);
+        let damaged = self.damaged(config);
+        let is_in = |inputs: &[Input], id: &String| inputs.iter().any(|(input, ..)| input == id);
+        let left_out = || damaged.iter().filter(|id| !is_in(&inputs, id));
+        let warning = (!damaged.is_empty()).then(|| {
+            let effect = if left_out().any(|id| is_in(&previous.inputs, id)) {
+                "The previous lists stay active"
+            } else if left_out().next().is_some() {
+                "Some rules are missing"
+            } else {
+                "DNS still has all rules"
+            };
+            let ids = damaged.join(", ");
+            format!("{effect} until the next download: the files of these lists are damaged: {ids}")
+        });
+        // Another version can find other rules in the same lists.
+        let has_same_parser = previous.parser == PARSER_REVISION;
+        let is_current =
+            has_same_parser && previous.inputs == inputs && self.directory.join(&previous.file).is_file();
+        // The set in use still has the rules that a damaged file has lost.
+        if is_current || left_out().any(|id| is_in(&previous.inputs, id)) {
+            self.state().compile_error = warning;
             return None;
         }
-        let incomplete = warning("Some rules are missing until the next download");
-        if previous.inputs == inputs && self.directory.join(&previous.file).is_file() {
-            self.state().compile_error = incomplete;
-            return None;
+        let mut earlier = None;
+        if has_same_parser && inputs.iter().any(|input| previous.inputs.contains(input)) {
+            let Ok(set) = DomainSet::open(&self.directory.join(&previous.file)) else {
+                self.state().index.compiled = Compiled::default();
+                return self.compile(config, seed);
+            };
+            earlier = Some((set, &previous.inputs[..]));
         }
         // The old file may still be mapped, so each set gets its own name.
         let file = format!("domains-{seed:016x}.bin");
-        let result = self.compile_to(&self.directory.join(&file), &inputs, config.limits.lists.bytes(), seed);
+        let limit = config.limits.lists.bytes();
+        let result = self.compile_to(&self.directory.join(&file), &inputs, earlier, limit, seed);
         tipiti_platform::memory::trim();
         let mut state = self.state();
         match result {
-            Ok((set, counts)) => {
-                for ((id, ..), count) in inputs.iter().zip(counts) {
-                    if let Some(meta) = state.index.lists.get_mut(id) {
-                        (meta.domains, meta.skipped) = (count.domains, count.skipped);
-                    }
-                }
-                state.compile_error = incomplete;
-                state.index.compiled = Compiled { file: file.clone(), inputs };
+            Ok(set) => {
+                state.compile_error = warning;
+                state.index.compiled = Compiled { file: file.clone(), parser: PARSER_REVISION, inputs };
                 drop(state);
                 self.save_index();
                 self.remove_old_sets(&file);
@@ -331,25 +352,37 @@ impl Lists {
         }
     }
 
+    /// Takes the rules of lists that did not change from the earlier set.
     fn compile_to(
         &self,
         path: &Path,
-        inputs: &[(String, bool, u64)],
+        inputs: &[Input],
+        earlier: Option<(DomainSet, &[Input])>,
         limit: u64,
         seed: u64,
-    ) -> Result<(DomainSet, Vec<ListCount>), String> {
-        let mut compiler =
-            Compiler::new(seed, inputs.iter().map(|(id, ..)| id.clone()).collect()).limit(limit);
-        let mut counts = Vec::new();
+    ) -> Result<DomainSet, String> {
+        let ids = inputs.iter().map(|(id, ..)| id.clone()).collect();
+        let mut compiler = Compiler::new(seed, ids).limit(limit);
+        let mut kept = Vec::new();
+        if let Some((set, compiled)) = earlier {
+            let place = |input| inputs.iter().position(|i| i == input).map(|index| index as u8);
+            let places: Vec<_> = compiled.iter().map(place).collect();
+            if compiler.keep(set, &places) {
+                kept = places;
+            }
+        }
         for (index, (id, allow, _)) in inputs.iter().enumerate() {
-            let count =
-                store::open(&self.file(id)).and_then(|list| compiler.add_list(index as u8, *allow, list));
-            counts.push(count.map_err(|error| {
+            let index = index as u8;
+            if kept.contains(&Some(index)) {
+                continue;
+            }
+            let added = store::open(&self.file(id)).and_then(|list| compiler.add_list(index, *allow, list));
+            added.map_err(|error| {
                 self.report_unreadable(id);
                 format!("cannot read list {id:?}: {error}")
-            })?);
+            })?;
         }
-        Ok((compiler.write(path).map_err(|e| e.to_string())?, counts))
+        compiler.write(path).map_err(|e| e.to_string())
     }
 
     /// Windows cannot delete a mapped file; the next compilation tries again.
@@ -733,27 +766,31 @@ mod tests {
         fs::write(fixture.lists.file("list0"), "||a.com^\n").unwrap();
         fs::remove_file(&fixture.config.filter.list[0].url).unwrap();
         fixture.rewrite(1, "||d.com^\n");
-        assert!(fixture.update(2).await.is_none(), "a set with half a list replaced a whole one");
-        assert!(blocks(&fixture.lists.open_compiled(), "b.com"), "b.com is not blocked | expected: blocked");
-        let warnings = fixture.lists.warnings(&fixture.config);
-        assert!(
-            warnings[0].starts_with("The previous lists stay active") && warnings[0].contains("list0"),
-            "warnings: {warnings:?} | expected: one about the damaged file of list0"
-        );
+        let warns = |fixture: &Fixture, start: &str| {
+            let warnings = fixture.lists.warnings(&fixture.config);
+            assert!(
+                warnings[0].starts_with(start) && warnings[0].contains("list0"),
+                "warnings: {warnings:?} | expected: one about list0 that starts with {start:?}"
+            );
+        };
+        // The set in use still has its rules, so other lists can change.
+        let set = fixture.update(2).await.expect("a set with the other list");
+        assert!(["a.com", "b.com", "d.com"].iter().all(|name| blocks(&set, name)) && !blocks(&set, "c.com"));
+        warns(&fixture, "DNS still has all rules");
+        fixture.config.filter.list[0].kind = ListKind::Allow;
+        assert!(fixture.lists.compile(&fixture.config, 3).is_none(), "half a list replaced a whole one");
+        warns(&fixture, "The previous lists stay active");
+        fixture.config.filter.list[0].kind = ListKind::Block;
         let now = unix_seconds();
         assert_eq!(fixture.lists.due(&fixture.config, now + 5).len(), 0, "downloads without a pause");
         assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5).len(), 1);
 
         // Without an earlier set, the intact lists are better than none.
         fixture.lists.state().index.compiled = Compiled::default();
-        let set = fixture.lists.compile(&fixture.config, 3).expect("a set of the intact lists");
+        let set = fixture.lists.compile(&fixture.config, 4).expect("a set of the intact lists");
         assert!(blocks(&set, "d.com") && !blocks(&set, "a.com"));
-        assert!(fixture.lists.compile(&fixture.config, 4).is_none(), "compiled again without a reason");
-        let warnings = fixture.lists.warnings(&fixture.config);
-        assert!(
-            warnings[0].starts_with("Some rules are missing") && warnings[0].contains("list0"),
-            "warnings: {warnings:?} | expected: one about the missing rules of list0"
-        );
+        assert!(fixture.lists.compile(&fixture.config, 5).is_none(), "compiled again without a reason");
+        warns(&fixture, "Some rules are missing");
         // Nothing would tell the proxy that half of a plain text is missing.
         fixture.lists.state().index.lists.get_mut("list0").unwrap().url_version = 0;
         #[cfg(feature = "proxy")]
@@ -761,7 +798,7 @@ mod tests {
 
         // Lists that are not in use need no file.
         fixture.config.filter.list[0].enabled = false;
-        fixture.lists.compile(&fixture.config, 5);
+        fixture.lists.compile(&fixture.config, 6);
         assert!(!fixture.lists.warnings(&fixture.config).iter().any(|w| w.contains("list0")));
     }
 
@@ -971,6 +1008,66 @@ mod tests {
         fixture.config.filter.list[0].enabled = false;
         let set = fixture.lists.compile(&fixture.config, 2).unwrap();
         assert!(!blocks(&set, "a.com") && blocks(&set, "b.com"));
+    }
+
+    /// Every kind of change gives the set that a full compilation gives.
+    #[tokio::test]
+    async fn unchanged_lists_come_from_the_previous_set() {
+        const SEED: u64 = 1;
+        let texts = ["||a.com^\n||x.com^\n", "||b.com^\n||x.com^\n", "||c.com^\n@@||x.com^\n"];
+        let mut fixture = Fixture::new("reuse", &texts);
+        drop(fixture.update(SEED).await.unwrap());
+        let read_set = |fixture: &Fixture| {
+            let file = fixture.lists.state().index.compiled.file.clone();
+            fs::read(fixture.directory.join("data").join(file)).unwrap()
+        };
+        type Change = fn(&mut Fixture);
+        let changes: [(&str, Change); 6] = [
+            ("another text", |f| f.rewrite(1, "||new.com^\n||x.com^\n")),
+            ("an allow list", |f| f.config.filter.list[0].kind = ListKind::Allow),
+            ("a disabled list", |f| f.config.filter.list[2].enabled = false),
+            ("an enabled list", |f| f.config.filter.list[2].enabled = true),
+            ("another order", |f| f.config.filter.list.reverse()),
+            ("a removed list", |f| drop(f.config.filter.list.remove(0))),
+        ];
+        for (seed, (what, change)) in (2..).zip(changes) {
+            change(&mut fixture);
+            fixture.update(seed).await.unwrap_or_else(|| panic!("{what}: not compiled"));
+            let quick = read_set(&fixture);
+            fixture.lists.state().index.compiled = Compiled::default();
+            fixture.lists.compile(&fixture.config, SEED).unwrap();
+            // Both hash with the seed of the first set.
+            assert!(read_set(&fixture) == quick, "{what}: another set than from a full compilation");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_of_another_parser_is_compiled_from_the_files() {
+        let fixture = Fixture::new("parser", &["||a.com^\n", "||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        // Stands for rules that only this version finds in the unchanged file.
+        let file = fixture.lists.file("list0");
+        let text = &b"||a.com^\n||found.com^\n"[..];
+        let stored = store::store(text, false, 1 << 20, &file).unwrap();
+        {
+            let mut state = fixture.lists.state();
+            state.index.lists.get_mut("list0").unwrap().file_bytes = Some(stored.file_bytes);
+            state.index.compiled.parser = PARSER_REVISION - 1;
+        }
+        let set = fixture.lists.compile(&fixture.config, 2).expect("a set although no list changed");
+        assert!(blocks(&set, "found.com") && blocks(&set, "b.com"));
+        assert!(fixture.lists.compile(&fixture.config, 3).is_none(), "compiled again without a reason");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_previous_set_leads_to_a_full_compilation() {
+        let fixture = Fixture::new("reuse-bad", &["||a.com^\n", "||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let file = fixture.lists.state().index.compiled.file.clone();
+        fs::write(fixture.directory.join("data").join(file), "from another version").unwrap();
+        fixture.rewrite(1, "||c.com^\n");
+        let set = fixture.update(2).await.expect("a set from the files of the lists");
+        assert!(blocks(&set, "a.com") && blocks(&set, "c.com") && !blocks(&set, "b.com"));
     }
 
     #[tokio::test]

@@ -40,6 +40,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **The query log in memory** consists of encoded blocks of 16 KiB that need nothing from outside. The oldest block leaves
   as a whole. Full blocks never change, so statistics and searches share them and read without the lock that DNS needs. A
   block that leaves meanwhile stays in memory, outside `limits.log_memory`, until its last reader is done.
+- **Lists that did not change** go from the previous domain set into the next one without being read. Hashes then keep the
+  seed of that set, until no list can be taken over or the set is unreadable. The seed is random, stays in the private data
+  directory and only has to be unknown to the authors of lists, so its age does not matter.
 - **Downloaded lists** stay on disk as gzip, with the bytes that the server sent, because OpenWrt keeps them on a RAM disk.
   The checksum of gzip also finds damage. A list that comes uncompressed is compressed with the fastest level.
 - **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a
