@@ -37,7 +37,11 @@ impl Activity {
     }
 
     /// Runs `work` until it ends or until nothing moved for `idle`.
-    pub async fn until_idle<T>(&self, idle: Duration, work: impl Future<Output = T>) -> Option<T> {
+    ///
+    /// `work` has to be pinned by the caller. Every asynchronous function that
+    /// takes a future by value has room for it twice, and through a few of
+    /// them each connection would pay for the state of its work four times.
+    pub async fn until_idle<T>(&self, idle: Duration, work: impl Future<Output = T> + Unpin) -> Option<T> {
         let watch = async {
             loop {
                 let limit =
@@ -162,6 +166,7 @@ pub fn raise_descriptor_limit() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::pin;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional, duplex};
 
     const IDLE: Duration = Duration::from_secs(600);
@@ -172,7 +177,7 @@ mod tests {
         let (origin, mut far) = duplex(64);
         let (mut near, activity) = Watched::new(near);
         let copy = tokio::spawn(async move {
-            activity.until_idle(IDLE, copy_bidirectional(&mut near, &mut far)).await.is_some()
+            activity.until_idle(IDLE, pin!(copy_bidirectional(&mut near, &mut far))).await.is_some()
         });
         (client, origin, copy)
     }
@@ -203,6 +208,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn finished_work_is_returned() {
         let (_, activity) = Watched::new(duplex(1).0);
-        assert_eq!(activity.until_idle(IDLE, async { 7 }).await, Some(7));
+        assert_eq!(activity.until_idle(IDLE, pin!(async { 7 })).await, Some(7));
     }
 }

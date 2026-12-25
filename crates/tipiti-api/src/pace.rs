@@ -180,14 +180,16 @@ where
         let answer = handle(request);
         async move { Ok::<_, Infallible>(answer.await.map(|body| AnswerBody { body, _answering: answering })) }
     });
-    let connection = http1::Builder::new()
-        // Would also count the time between requests.
-        .header_read_timeout(None)
-        .max_buf_size(32 << 10)
-        .serve_connection(TokioIo::new(stream), service);
+    let mut connection = std::pin::pin!(
+        http1::Builder::new()
+            // Would also count the time between requests.
+            .header_read_timeout(None)
+            .max_buf_size(32 << 10)
+            .serve_connection(TokioIo::new(stream), service)
+    );
     tokio::select! {
         // A client that does not read its answers would otherwise stay forever.
-        result = activity.until_idle(IDLE, connection) => result.unwrap_or(Ok(())).map_err(io::Error::other),
+        result = activity.until_idle(IDLE, connection.as_mut()) => result.unwrap_or(Ok(())).map_err(io::Error::other),
         () = pace.head_is_overdue() => Err(io::ErrorKind::TimedOut.into()),
     }
 }

@@ -364,11 +364,11 @@ fn prepare_rewrite(
 /// Connects both sides after an upgrade. The connection's handler ends now,
 /// so the slot has to move along.
 fn join_upgrade(client: OnUpgrade, origin: OnUpgrade, held: Held) {
-    tokio::spawn(held.run(async move {
+    tokio::spawn(held.run(Box::pin(async move {
         if let (Ok(client), Ok(origin)) = tokio::join!(client, origin) {
             let _ = relay(&mut TokioIo::new(client), &mut TokioIo::new(origin)).await;
         }
-    }));
+    })));
 }
 
 /// A response body that is rewritten piece by piece while it is sent.

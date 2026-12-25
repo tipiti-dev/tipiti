@@ -115,7 +115,7 @@ pub struct Held {
 
 impl Held {
     /// Runs `work` until it ends or the client's connection is idle too long.
-    pub async fn run(self, work: impl Future<Output = ()>) {
+    pub async fn run(self, work: impl Future<Output = ()> + Unpin) {
         self.activity.until_idle(IDLE, work).await;
     }
 }

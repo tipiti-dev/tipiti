@@ -389,7 +389,7 @@ mod tests {
                         relay(&mut far, &mut near).await
                     }
                 };
-                activity.until_idle(LONG, copy).await.is_some()
+                activity.until_idle(LONG, std::pin::pin!(copy)).await.is_some()
             });
             closing.write_all(&[1; 1000]).await.unwrap();
             // The relay already waits for the stuck side by then.
@@ -657,7 +657,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_tests {
     use super::{tests::pattern, *};
-    use std::time::Duration;
+    use std::{pin::pin, time::Duration};
     use tipiti_platform::pipe::testing;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -696,7 +696,8 @@ mod kernel_tests {
     async fn exchange_over_sockets(is_slow: bool, seed: u64) {
         let ((client, near), (origin, mut far)) = (tcp_pair().await, tcp_pair().await);
         let (mut near, activity) = Watched::new(near);
-        let work = tokio::spawn(async move { activity.until_idle(LONG, relay(&mut near, &mut far)).await });
+        let work =
+            tokio::spawn(async move { activity.until_idle(LONG, pin!(relay(&mut near, &mut far))).await });
         let (up, down) = (pattern(2_000_001, seed), pattern(3_000_003, seed + 1));
         let exchange = async |stream: TcpStream, send: &[u8], is_slow| {
             let (reader, mut writer) = stream.into_split();
