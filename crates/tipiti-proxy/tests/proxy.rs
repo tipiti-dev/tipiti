@@ -592,18 +592,18 @@ async fn slow_clients_do_not_make_the_proxy_buffer() {
     let response = sender.send_request(get("/endless", "empty")).await.unwrap();
     // Nobody reads the body, so the origin must come to a halt. A slow machine
     // needs a while to fill the buffers of the system, which hold most of it.
-    let mut sent = 0;
-    for _ in 0..30 {
+    // A busy one also pauses in between, so one quiet second is not a halt.
+    let (mut sent, mut quiet_seconds) = (0, 0);
+    for _ in 0..40 {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let before = std::mem::replace(&mut sent, ENDLESS.load(Ordering::Relaxed));
         assert!(sent < 24 << 20, "{sent} bytes left the origin");
-        if sent == before {
+        quiet_seconds = if sent == before { quiet_seconds + 1 } else { 0 };
+        if quiet_seconds == 3 {
             break;
         }
     }
-    let before = sent;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(ENDLESS.load(Ordering::Relaxed), before, "the origin keeps sending");
+    assert_eq!(quiet_seconds, 3, "the origin keeps sending: {sent} bytes so far");
     drop(response);
 }
 
