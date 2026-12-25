@@ -5,7 +5,7 @@ use quinn_udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io::{self, IoSliceMut},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use tokio::{io::Interest, net::UdpSocket};
 
@@ -121,6 +121,61 @@ impl ServerSocket {
     }
 }
 
+/// A socket connected to a DNS server. Its port is random, because a forged
+/// answer must match it. Must run inside a Tokio runtime.
+pub fn query_socket(server: SocketAddr) -> io::Result<UdpSocket> {
+    let any_port: SocketAddr =
+        if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let socket = with_random_port(|_is_random| {
+        let socket = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
+        #[cfg(windows)]
+        if _is_random {
+            randomize_port(&socket);
+        }
+        socket.set_nonblocking(true)?;
+        socket.bind(&any_port.into())?;
+        socket.connect(&server.into())?;
+        Ok(socket)
+    })?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// How often to ask for a random port.
+const RANDOM_TRIES: usize = 8;
+
+/// Calls `create` with whether the port has to be random. Windows sometimes finds
+/// no random port and reports a lack of buffers, although most ports are free.
+/// If that goes on, any port is better than a lost query.
+fn with_random_port<T>(mut create: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
+    const WSAENOBUFS: i32 = 10055;
+    for _ in 0..RANDOM_TRIES {
+        match create(true) {
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(WSAENOBUFS) => {}
+            created => return created,
+        }
+    }
+    create(false)
+}
+
+/// Windows hands out ports one after the other unless it is asked not to.
+#[cfg(windows)]
+fn randomize_port(socket: &Socket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SO_RANDOMIZE_PORT, SOL_SOCKET, setsockopt};
+    let on: i32 = 1;
+    // SAFETY: the socket is open, and the pointer and length describe `on`.
+    // An answer still has to match the id if a system lacks this option.
+    unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            SOL_SOCKET,
+            SO_RANDOMIZE_PORT,
+            (&raw const on).cast(),
+            size_of::<i32>() as i32,
+        );
+    }
+}
+
 /// `quinn-udp` lets the kernel merge datagrams of one flow, which suits QUIC.
 /// Here every datagram is its own query and buffers hold only one.
 #[cfg(target_os = "linux")]
@@ -150,6 +205,42 @@ fn disable_coalescing(_: &UdpSocket, _: &UdpSocketState) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_query_is_not_lost_when_windows_finds_no_random_port() {
+        for (failures, expected) in [(0, (1, true)), (3, (4, true)), (100, (RANDOM_TRIES + 1, false))] {
+            let mut calls = 0;
+            let is_random = with_random_port(|is_random| {
+                calls += 1;
+                let has_failed = is_random && calls <= failures;
+                if has_failed { Err(io::Error::from_raw_os_error(10055)) } else { Ok(is_random) }
+            });
+            assert_eq!((calls, is_random.unwrap()), expected, "(calls, random) after {failures} failures");
+        }
+        let mut calls = 0;
+        let refused = with_random_port(|_| -> io::Result<()> {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!((calls, refused.unwrap_err().kind()), (1, io::ErrorKind::PermissionDenied));
+    }
+
+    #[tokio::test]
+    async fn query_sockets_have_random_ports() {
+        for server in ["127.0.0.1:53", "[::1]:53"] {
+            // Some containers have no IPv6.
+            let Ok(first) = query_socket(server.parse().unwrap()) else { continue };
+            let mut sockets = vec![first];
+            sockets.extend((1..50).map(|_| query_socket(server.parse().unwrap()).unwrap()));
+            let mut ports: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap().port()).collect();
+            let neighbours = ports.windows(2).filter(|pair| pair[0].abs_diff(pair[1]) <= 2).count();
+            assert!(neighbours < 5, "ports {ports:?} | expected: random, not one after the other");
+            ports.sort_unstable();
+            ports.dedup();
+            assert_eq!(ports.len(), sockets.len(), "every query has a port of its own");
+        }
+    }
 
     #[tokio::test]
     async fn wildcard_socket_replies_from_the_queried_address() {
