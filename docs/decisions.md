@@ -8,7 +8,7 @@
 | `rama` for the proxy | `hyper` and `tokio-rustls` | Both are needed anyway for the API and upstreams. |
 | `axum`, `rust-embed` | `hyper` with a route table | The table also generates the OpenAPI description. |
 | React | Preact 11 | Same programming model at a fraction of the size: the whole panel is 26 KB compressed. |
-| SQLite for logs | JSON lines in segments | Appends and deletes whole files; reads only on request. No C library, no write amplification on flash. |
+| SQLite for logs | Encoded blocks in segments | Appends and deletes whole files; reads only on request. No C library, no write amplification on flash. |
 | `ring` | `aws-lc-rs` | rustls prefers it, and it supports post-quantum key exchange. Costs about 1 MB. |
 | TPROXY | `redirect` in nftables | One table and no policy routing, so there is less to clean up. The original address comes from connection tracking. |
 | Argon2 for the password | PBKDF2-SHA256, 600,000 rounds | Argon2 needs tens of megabytes per login, more than the whole daemon uses. |
@@ -42,6 +42,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   block that leaves meanwhile stays in memory, outside `limits.log_memory`, until its last reader is done.
 - **Downloaded lists** stay on disk as gzip, with the bytes that the server sent, because OpenWrt keeps them on a RAM disk.
   The checksum of gzip also finds damage. A list that comes uncompressed is compressed with the fastest level.
+- **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a
+  block of its own, so a crash costs the last one at most. An entry takes 13 to 40 bytes instead of about 214 as JSON, and
+  half of what `gzip` for each write would take. Files with JSON lines from older versions stay readable until the limit
+  removes them. An older version ignores the new files after a downgrade: it does not show, count or delete them.
 - **Compiled URL rules** are a memory-mapped file too. `adblock` does not check the offsets in it, and a checksum finds
   damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
   next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the
