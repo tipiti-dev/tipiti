@@ -7,7 +7,7 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
 };
-use tipiti_filter::{ListCount, count_rules};
+use tipiti_filter::{Inspection, inspect_list};
 
 /// What was found in a list while it was stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +16,7 @@ pub struct Stored {
     pub bytes: u64,
     /// Bytes of the file.
     pub file_bytes: u64,
-    pub count: ListCount,
+    pub found: Inspection,
 }
 
 /// Refuses to read more than the limit.
@@ -66,24 +66,24 @@ pub fn store(source: impl Read, is_gzip: bool, limit: u64, path: &Path) -> Resul
         check(Tee { from: source, to: &mut encoder }, limit)
             .and_then(|checked| encoder.finish().map(|_| checked))
     };
-    let (bytes, count) = checked.map_err(|error| match error.kind() {
+    let (bytes, found) = checked.map_err(|error| match error.kind() {
         io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
             format!("the download is damaged: {error}")
         }
         _ => error.to_string(),
     })?;
-    if !count.is_list {
+    if !found.count.is_list {
         return Err("the download has no usable rules; the previous version stays active".into());
     }
     let file = file.into_inner().map_err(|e| e.to_string())?;
     let file_bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    Ok(Stored { bytes, file_bytes, count })
+    Ok(Stored { bytes, file_bytes, found })
 }
 
-fn check(text: impl Read, limit: u64) -> io::Result<(u64, ListCount)> {
+fn check(text: impl Read, limit: u64) -> io::Result<(u64, Inspection)> {
     let mut text = BufReader::new(Limited { from: text, remaining: limit });
-    let count = count_rules(&mut text)?;
-    Ok((limit - text.get_ref().remaining, count))
+    let found = inspect_list(&mut text)?;
+    Ok((limit - text.get_ref().remaining, found))
 }
 
 /// Opens a stored list, or the plain text of an earlier version. A damaged
@@ -137,7 +137,7 @@ mod tests {
     fn lists_come_back_as_they_were_whatever_the_server_sent() {
         let (file, text) = (TestFile::new("same.gz"), sample());
         let plain = store(text.as_bytes(), false, LIMIT, &file.0).unwrap();
-        assert_eq!((plain.bytes, plain.count.domains), (text.len() as u64, 20_000));
+        assert_eq!((plain.bytes, plain.found.count.domains), (text.len() as u64, 20_000));
         assert_eq!(plain.file_bytes, fs::metadata(&file.0).unwrap().len());
         assert!(plain.file_bytes < plain.bytes / 3, "{} bytes for {}", plain.file_bytes, plain.bytes);
         assert!(file.read().unwrap() == text, "a list compressed here is another one now");
@@ -145,7 +145,7 @@ mod tests {
         let (first, second) = text.split_at(text.len() / 3);
         for sent in [gzip(&text), [gzip(first), gzip(second)].concat()] {
             let stored = store(&sent[..], true, LIMIT, &file.0).unwrap();
-            assert_eq!((stored.bytes, &stored.count), (plain.bytes, &plain.count));
+            assert_eq!((stored.bytes, stored.found), (plain.bytes, plain.found));
             assert!(fs::read(&file.0).unwrap() == sent, "expected the bytes that the server sent");
             assert!(file.read().unwrap() == text, "a list compressed by the server is another one now");
         }

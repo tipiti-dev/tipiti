@@ -7,6 +7,6 @@ mod set;
 #[cfg(feature = "url")]
 pub mod url;
 
-pub use compile::{CompileError, Compiler, ListCount, count_rules};
+pub use compile::{CompileError, Compiler, Inspection, ListCount, inspect_list};
 pub use parse::{Rule, Scope, is_domain_rule, parse_line};
 pub use set::{DomainSet, FormatError, Hit};

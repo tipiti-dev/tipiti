@@ -1,11 +1,12 @@
 use crate::{
-    parse::{Rule, parse_line},
+    parse::{Rule, is_domain_rule, parse_line},
     set::{
         CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, MAGIC, PRECEDENCE, SECTIONS, VERSION, bucket,
         combo_size, directory_size, name_hash, rest_size, scope_key,
     },
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fmt, fs,
     io::{self, BufRead, Seek, SeekFrom, Write},
@@ -110,10 +111,11 @@ impl Compiler {
 
     /// Reads a list line by line. With `allow`, every rule becomes an exception.
     pub fn add_list(&mut self, list: u8, allow: bool, reader: impl BufRead) -> io::Result<ListCount> {
-        let count = read_rules(reader, |mut rule| {
+        let add = |mut rule: Rule<'_>| {
             rule.allow |= allow;
             self.add_rule(list, rule);
-        })?;
+        };
+        let count = read_rules(reader, add, |_| {})?;
         // Free the duplicates before the next list needs memory.
         self.runs.iter_mut().flatten().filter(|run| run.list == list).for_each(Run::settle);
         Ok(count)
@@ -393,19 +395,73 @@ impl Combos {
     }
 }
 
-/// Counts the rules of a list as [`Compiler::add_list`] does, without keeping them.
-pub fn count_rules(reader: impl BufRead) -> io::Result<ListCount> {
-    read_rules(reader, |_| {})
+/// What one pass over a list finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inspection {
+    pub count: ListCount,
+    /// Hash of the lines with domain rules. With the same hash, a list gives
+    /// the same rules to a [`DomainSet`].
+    pub domain_hash: u64,
+    /// Hash of the lines for the URL engine, without comments.
+    pub url_hash: u64,
 }
 
-/// Passes on every domain rule of a list, line by line.
-fn read_rules(mut reader: impl BufRead, mut emit: impl FnMut(Rule<'_>)) -> io::Result<ListCount> {
+/// Counts the rules of a list as [`Compiler::add_list`] does and hashes them,
+/// without keeping them.
+pub fn inspect_list(reader: impl BufRead) -> io::Result<Inspection> {
+    let (mut domain_hash, mut url_hash) = (Xxh3::new(), Xxh3::new());
+    let count = read_rules(
+        reader,
+        |_| {},
+        |piece| match piece {
+            Piece::Line { text, has_domains } => {
+                if has_domains {
+                    domain_hash.update(text.as_bytes());
+                    domain_hash.update(b"\n");
+                }
+                // Most lines are `||name^`, and their name was checked already.
+                let is_name = has_domains && text.starts_with("||") && text.ends_with('^');
+                let is_left_out = is_name && !text.starts_with("||*") || is_domain_rule(text);
+                if !is_left_out && !is_comment(text) {
+                    url_hash.update(text.as_bytes());
+                    url_hash.update(b"\n");
+                }
+            }
+            Piece::Excess(bytes) => url_hash.update(bytes),
+        },
+    )?;
+    Ok(Inspection { count, domain_hash: domain_hash.digest(), url_hash: url_hash.digest() })
+}
+
+/// Comments with a date change in every edition of a list. The URL engine may
+/// take `#text` for a rule, so that is none.
+fn is_comment(line: &str) -> bool {
+    match line.as_bytes() {
+        [b'!', ..] | [b'#'] => true,
+        [b'#', next, ..] => next.is_ascii_whitespace(),
+        _ => false,
+    }
+}
+
+enum Piece<'a> {
+    /// A line, or its first [`MAX_LINE`] bytes, as the proxy reads it.
+    Line { text: &'a str, has_domains: bool },
+    /// Some of the bytes after those, which come before their line.
+    Excess(&'a [u8]),
+}
+
+/// Passes on every domain rule of a list, line by line, and all of its text.
+fn read_rules(
+    mut reader: impl BufRead,
+    mut emit: impl FnMut(Rule<'_>),
+    mut see: impl FnMut(Piece<'_>),
+) -> io::Result<ListCount> {
     let mut count = ListCount::default();
     let mut line = Vec::new();
     let (mut is_page, mut has_other_rules) = (None, false);
     loop {
         line.clear();
-        if read_line(&mut reader, &mut line)? == 0 {
+        if read_line(&mut reader, &mut line, |bytes| see(Piece::Excess(bytes)))? == 0 {
             count.is_list = count.domains > 0 || has_other_rules && is_page != Some(true);
             return Ok(count);
         }
@@ -414,16 +470,16 @@ fn read_rules(mut reader: impl BufRead, mut emit: impl FnMut(Rule<'_>)) -> io::R
             is_page = is_page.or_else(|| starts_page(&line));
             has_other_rules = looks_like_rule(&line);
         }
-        let Ok(text) = std::str::from_utf8(&line) else {
-            count.skipped += 1;
-            continue;
-        };
+        let domains_before = count.domains;
+        let text = std::str::from_utf8(&line).map_or_else(|_| String::from_utf8_lossy(&line), Cow::Borrowed);
         let understood = line.len() < MAX_LINE
-            && parse_line(text, |rule| {
+            && matches!(text, Cow::Borrowed(_))
+            && parse_line(&text, |rule| {
                 emit(rule);
                 count.domains += 1;
             });
         count.skipped += u64::from(!understood);
+        see(Piece::Line { text: &text, has_domains: count.domains > domains_before });
     }
 }
 
@@ -439,9 +495,13 @@ fn looks_like_rule(line: &[u8]) -> bool {
     line.starts_with(b"||") || line.starts_with(b"@@") || line.windows(2).any(|pair| pair == b"##")
 }
 
-/// Like `read_until(b'\n')`, but keeps at most [`MAX_LINE`] bytes of a line.
-/// Returns how many bytes were consumed.
-fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
+/// Like `read_until(b'\n')`, but keeps at most [`MAX_LINE`] bytes of a line and
+/// passes on the others. Returns how many bytes were consumed.
+fn read_line(
+    reader: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    mut excess: impl FnMut(&[u8]),
+) -> io::Result<usize> {
     let mut consumed = 0;
     loop {
         let buffer = match reader.fill_buf() {
@@ -454,7 +514,11 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usize>
         }
         let newline = buffer.iter().position(|&b| b == b'\n');
         let part = newline.unwrap_or(buffer.len());
-        line.extend_from_slice(&buffer[..part.min(MAX_LINE - line.len())]);
+        let (kept, rest) = buffer[..part].split_at(part.min(MAX_LINE - line.len()));
+        line.extend_from_slice(kept);
+        if !rest.is_empty() {
+            excess(rest);
+        }
         let used = newline.map_or(part, |at| at + 1);
         reader.consume(used);
         consumed += used;
@@ -771,7 +835,7 @@ mod tests {
     fn counting_agrees_with_adding() {
         let list = b"||a.com^\n||a.com^\n# comment\n0.0.0.0 b.com c.com\nx.com##.ad\n\xff\xfe\n@@||d.com^";
         let expected = ListCount { domains: 5, skipped: 2, is_list: true };
-        assert_eq!(count_rules(&list[..]).unwrap(), expected);
+        assert_eq!(inspect_list(&list[..]).unwrap().count, expected);
         assert_eq!(Compiler::new(0, vec!["a".into()]).add_list(0, false, &list[..]).unwrap(), expected);
     }
 
@@ -882,6 +946,75 @@ mod tests {
         assert_eq!(count, ListCount { domains: 1, skipped: 1, is_list: true });
     }
 
+    fn inspect(text: &str, buffer: usize) -> Inspection {
+        inspect_list(io::BufReader::with_capacity(buffer, text.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn hashes_change_only_with_the_rules_they_stand_for() {
+        let list = "! v1\n# v1\n||a.com^\nb.com##.ad\n/banner/*$script\n0.0.0.0 c.com\n#\nd.com\n";
+        let before = inspect(list, 100);
+        // Lines split at every place must give the same hashes.
+        for size in 1..60 {
+            assert_eq!(inspect(list, size), before, "read in parts of {size} bytes");
+        }
+        for (what, from, to, domains, urls) in [
+            ("a comment", "! v1", "! version 2", false, false),
+            ("a comment of a hosts file", "# v1", "# version 2\n#\t3", false, false),
+            ("a domain rule", "||a.com^", "||z.com^", true, false),
+            ("a domain in a hosts file", "c.com", "c.com e.com", true, false),
+            ("one domain less", "d.com\n", "", true, false),
+            ("a cosmetic rule", ".ad", ".ae", false, true),
+            ("a URL rule", "$script", "", false, true),
+            ("a commented rule", "#\n", "#/x/\n", false, true),
+            // DNS cannot decide by the kind of request, so another part applies it.
+            ("only subdomains", "||a.com^", "||*.a.com^", true, true),
+            ("an option", "||a.com^", "||a.com^$third-party", true, true),
+            ("an exception", "||a.com^", "@@||a.com^", true, true),
+        ] {
+            let after = inspect(&list.replacen(from, to, 1), 100);
+            let changed = (after.domain_hash != before.domain_hash, after.url_hash != before.url_hash);
+            assert_eq!(changed, (domains, urls), "(domain hash, URL hash) changed with {what}");
+        }
+    }
+
+    /// The hash covers the lines that the proxy gets, and it uses `is_domain_rule`.
+    #[test]
+    fn the_url_hash_leaves_out_exactly_the_rules_of_the_core() {
+        let empty = inspect("", 10).url_hash;
+        for line in [
+            "||a.com^",
+            "  ||a.com^\r",
+            "||a.com^|",
+            "||*.a.com^",
+            "||*^",
+            "||1.2.3.4^",
+            "||a.com^$important",
+            "|a.com^",
+            "@@||a.com^",
+            "a.com",
+            "*.a.com",
+            "a.com # note",
+            "0.0.0.0 a.com",
+            "0.0.0.0 a.com *",
+            "address=/a.com/",
+            "localhost",
+            "-ad-banner.",
+            "\u{feff}||a.com^",
+        ] {
+            let (is_left_out, expected) = (inspect(line, 10).url_hash == empty, is_domain_rule(line));
+            assert_eq!(is_left_out, expected, "{line:?} is left out: {is_left_out} | expected: {expected}");
+        }
+    }
+
+    #[test]
+    fn hashes_cover_the_end_of_overlong_lines() {
+        let list = |end: &str| format!("/{}{end}\n||a.com^\n", "x".repeat(MAX_LINE * 2));
+        let before = inspect(&list("a"), 100);
+        assert_eq!(inspect(&list("a"), 9000), before);
+        assert_ne!(inspect(&list("b"), 100).url_hash, before.url_hash);
+    }
+
     #[test]
     fn web_pages_and_other_texts_are_not_lists() {
         let long_page = format!("<html>{}\n||x^$script\n", "a".repeat(MAX_LINE * 3));
@@ -903,7 +1036,7 @@ mod tests {
             (&format!("{spaces}\n<html>\n##.ad"), false),
         ] {
             for size in [1, 7, 8192] {
-                let count = count_rules(io::BufReader::with_capacity(size, text.as_bytes())).unwrap();
+                let count = inspect(text, size).count;
                 let start: String = text.chars().take(40).collect();
                 assert_eq!(count.is_list, expected, "{start:?} is a list, read in parts of {size} bytes");
             }

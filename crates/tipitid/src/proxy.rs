@@ -795,7 +795,12 @@ impl ProxyModule {
             files: lists
                 .files(config)
                 .into_iter()
-                .filter_map(|(id, version, path)| Some(ListFile { id, version, stamp: stamp(path)? }))
+                .filter_map(|(id, version, path)| {
+                    // Most updates change only rules for whole domains, which give the
+                    // file another size and time but not another version.
+                    let stamp = if version == 0 { stamp(path)? } else { (path, 0, None) };
+                    Some(ListFile { id, version, stamp })
+                })
                 .collect(),
             custom: config.filter.rules.join("\n"),
             resources: stamp(self.resources.clone()),
@@ -828,7 +833,7 @@ impl Rules {
             .files
             .iter()
             .map(|ListFile { id, version, stamp: (_, size, modified) }| {
-                // Catches a file that changed without a new version.
+                // Tells files of unknown version apart.
                 let modified = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
                 (id, version, size, modified.map(|t| (t.as_secs(), t.subsec_nanos())))
             })
