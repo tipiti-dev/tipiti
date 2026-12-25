@@ -33,6 +33,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
   next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the
   program's version.
+- **Bulk data of tunnels** stays in the kernel on Linux: `splice` moves it from one connection to the other through a pipe.
+  A pipe that still holds data when its connection ends is closed and never used again, or the bytes of one user would
+  reach another. There are at most 64 pipes, and fewer when the process may open less than 4,096 files. Without a pipe, or
+  when the system or a system call filter refuses `splice`, the proxy copies the data as on other systems.
 
 ## Dependencies
 

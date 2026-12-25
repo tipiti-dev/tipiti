@@ -72,6 +72,16 @@ impl<S> Watched<S> {
         });
         (Self { stream, activity: activity.clone() }, activity)
     }
+
+    pub fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
+    /// Records that bytes moved past this type, straight to or from the
+    /// stream inside it.
+    pub fn touch(&self) {
+        self.activity.touch();
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
