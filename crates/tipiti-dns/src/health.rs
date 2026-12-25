@@ -81,6 +81,19 @@ impl Health {
         }
     }
 
+    /// The same when this upstream has no open connection, so that its answer
+    /// has to wait for a handshake, which took `handshake` the last time.
+    /// Otherwise every pause would end with connections to two upstreams.
+    pub fn cold_hedge_delay(&self, handshake: Duration) -> Duration {
+        let answer = self.hedge_delay();
+        // One that just failed or stayed silent gets no extra time.
+        if self.failures > 0 || self.overtaken > 0 {
+            return answer;
+        }
+        // Half as long again, because no two handshakes take the same time.
+        (answer + handshake + handshake / 2).clamp(DEFAULT_HEDGE, MAX_HEDGE)
+    }
+
     /// `jitter` is random; it spreads retries of upstreams that failed together.
     pub fn record(&mut self, outcome: Outcome, now: Millis, jitter: u32) {
         self.last_used = now;
@@ -285,6 +298,28 @@ mod tests {
         assert_eq!(health.p95_us(), 20_000, "one outlier in 32 is above the 95th percentile");
         assert_eq!(after(&[Outcome::Success { latency_us: 100 }; 9]).hedge_delay(), MIN_HEDGE);
         assert_eq!(after(&[Outcome::Success { latency_us: 9_000_000 }; 200]).hedge_delay(), MAX_HEDGE);
+    }
+
+    #[test]
+    fn a_closed_connection_gets_time_for_its_handshake() {
+        let ms = Duration::from_millis;
+        let answers = |ms: u32| after(&[Outcome::Success { latency_us: ms * 1_000 }; 32]);
+        for (health, handshake, expected) in [
+            (answers(20), ms(100), ms(170)),
+            (answers(20), ms(20), DEFAULT_HEDGE),
+            (answers(100), ms(3_000), MAX_HEDGE),
+            (Health::default(), ms(100), ms(300)),
+        ] {
+            let usual = health.hedge_delay();
+            assert_eq!(health.cold_hedge_delay(handshake), expected, "usual {usual:?}, {handshake:?}");
+        }
+        for trouble in [Outcome::Failure, Outcome::Overtaken] {
+            let mut health = answers(20);
+            health.record(trouble, 0, 0);
+            assert_eq!(health.cold_hedge_delay(ms(500)), ms(20), "after {trouble:?}");
+            health.record(Outcome::Success { latency_us: 20_000 }, 0, 0);
+            assert!(health.cold_hedge_delay(ms(500)) > ms(20), "after {trouble:?} and an answer");
+        }
     }
 
     fn candidates(list: &[(u8, u32, u16)]) -> Vec<Candidate> {

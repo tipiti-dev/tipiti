@@ -16,6 +16,14 @@ pub struct Shared {
     current: Mutex<Option<(Endpoint, Connection)>>,
 }
 
+impl Shared {
+    /// No while someone else connects, too: that takes just as long.
+    pub fn is_open(&self) -> bool {
+        let is_open = |(_, c): &(Endpoint, Connection)| c.close_reason().is_none();
+        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_open))
+    }
+}
+
 pub fn client_config(roots: Arc<RootCertStore>) -> ClientConfig {
     let mut tls = super::client_tls(roots, &[b"doq"]);
     // Early data could be replayed.
@@ -72,7 +80,7 @@ pub async fn exchange(
             match current.as_ref().filter(|(_, c)| c.close_reason().is_none()) {
                 Some((_, connection)) => (connection.clone(), true),
                 None => {
-                    let (endpoint, connection) = Box::pin(connect(connector)).await?;
+                    let (endpoint, connection) = Box::pin(connector.measured(connect(connector))).await?;
                     *current = Some((endpoint, connection.clone()));
                     (connection, false)
                 }

@@ -34,11 +34,20 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Something that answers queries. [`Transport`] is the real one.
 pub trait Exchange: Send + Sync {
     fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>>;
+
+    /// How long a handshake will probably delay the next query, if at all.
+    fn expected_handshake(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl Exchange for Transport {
     fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
         Transport::exchange(self, query)
+    }
+
+    fn expected_handshake(&self) -> Option<Duration> {
+        Transport::expected_handshake(self)
     }
 }
 
@@ -350,7 +359,10 @@ impl Upstreams {
                     + match pool.strategy {
                         _ if candidates[index].rank >= 2 => DESPERATE_DELAY,
                         Strategy::Parallel => Duration::ZERO,
-                        Strategy::Hedged => upstream.health(|h| h.hedge_delay()),
+                        Strategy::Hedged => match upstream.exchange.expected_handshake() {
+                            Some(handshake) => upstream.health(|h| h.cold_hedge_delay(handshake)),
+                            None => upstream.health(|h| h.hedge_delay()),
+                        },
                         // These strategies choose who answers, so they wait longer before moving on.
                         Strategy::Strict | Strategy::Weighted | Strategy::Sticky => upstream
                             .health(|h| h.hedge_delay() * 4)
@@ -543,15 +555,26 @@ pub(crate) mod testing {
     pub struct FakeState {
         pub behavior: Mutex<Behavior>,
         pub received: AtomicU64,
+        /// Milliseconds of the handshake that the next query has to wait for.
+        pub handshake_ms: AtomicU64,
         address: u8,
     }
 
     impl FakeServer {
         pub fn new(address: u8, behavior: Behavior) -> Self {
-            Self(Arc::new(FakeState { behavior: Mutex::new(behavior), received: AtomicU64::new(0), address }))
+            Self(Arc::new(FakeState {
+                behavior: Mutex::new(behavior),
+                received: AtomicU64::new(0),
+                handshake_ms: AtomicU64::new(0),
+                address,
+            }))
         }
         pub fn set(&self, behavior: Behavior) {
             *self.0.behavior.lock().unwrap() = behavior;
+        }
+        /// Closes the connection, so that the next query needs a handshake.
+        pub fn disconnect(&self, handshake_ms: u64) {
+            self.0.handshake_ms.store(handshake_ms, Ordering::Relaxed);
         }
         pub fn received(&self) -> u64 {
             self.0.received.load(Ordering::Relaxed)
@@ -564,6 +587,8 @@ pub(crate) mod testing {
                 self.0.received.fetch_add(1, Ordering::Relaxed);
                 let behavior = *self.0.behavior.lock().unwrap();
                 let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+                wait(self.0.handshake_ms.load(Ordering::Relaxed)).await;
+                self.0.handshake_ms.store(0, Ordering::Relaxed);
                 match behavior {
                     Behavior::Reply { after_ms } => {
                         wait(after_ms).await;
@@ -593,6 +618,10 @@ pub(crate) mod testing {
                     Behavior::Refuse => Err(TransportError("connection refused".into())),
                 }
             })
+        }
+
+        fn expected_handshake(&self) -> Option<Duration> {
+            Some(self.0.handshake_ms.load(Ordering::Relaxed)).filter(|&ms| ms > 0).map(Duration::from_millis)
         }
     }
 
@@ -897,5 +926,51 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         upstreams.probe_idle().await;
         assert_eq!((a.received(), b.received(), c.received()), (2, 1, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_after_a_pause_does_not_bring_in_the_second_upstream() {
+        let (a, b) = (FakeServer::new(1, FAST), FakeServer::new(2, Reply { after_ms: 30 }));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], None)]);
+        // A busy period, in which the first answers in 10 ms.
+        for _ in 0..40 {
+            ask(&upstreams).await.unwrap();
+        }
+        for pause in 1..=8 {
+            tokio::time::sleep(Duration::from_secs(33)).await;
+            a.disconnect(70);
+            b.disconnect(70);
+            let before = a.received() + b.received();
+            ask(&upstreams).await.unwrap();
+            assert_eq!(a.received() + b.received() - before, 1, "upstreams asked after pause {pause}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_upstream_without_a_connection_costs_time_only_once() {
+        let (a, b) = (FakeServer::new(1, FAST), FakeServer::new(2, Reply { after_ms: 30 }));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], None)]);
+        for _ in 0..40 {
+            ask(&upstreams).await.unwrap();
+        }
+        a.set(Silent);
+        a.disconnect(70);
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            // The handshake never ends, so every query finds no connection.
+            a.disconnect(70);
+            let started = Instant::now();
+            assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+            waits.push(started.elapsed().as_millis());
+        }
+        // 150 ms before the second is asked, its usual 15 ms, and at last nothing.
+        assert_eq!(waits, [150 + 30, 15 + 30, 15 + 30, 30], "milliseconds until the answer");
+
+        // A refused connection is skipped at once, however long handshakes take.
+        let (a, b) = (FakeServer::new(1, Refuse), FakeServer::new(2, FAST));
+        let upstreams = pools(&[(Strategy::Hedged, &[&a, &b], None)]);
+        let started = Instant::now();
+        assert_eq!(&*ask(&upstreams).await.unwrap().upstream, "fake2");
+        assert_eq!(started.elapsed(), Duration::from_millis(10), "time until the answer");
     }
 }

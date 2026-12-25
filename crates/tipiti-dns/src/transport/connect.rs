@@ -3,7 +3,10 @@ use crate::wire::{Answer, Name, Query, TtlLimits, qtype};
 use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tipiti_protocol::config::UpstreamUrl;
@@ -65,6 +68,8 @@ pub struct Connector {
     pub url: UpstreamUrl,
     pinned: Vec<IpAddr>,
     resolved: Mutex<Option<Resolved>>,
+    /// Microseconds that the last handshake took; 0 before the first.
+    handshake_us: AtomicU32,
     resources: Resources,
 }
 
@@ -73,7 +78,30 @@ impl Connector {
         if let Ok(ip) = url.host.parse() {
             pinned = vec![ip];
         }
-        Self { url, pinned, resolved: Mutex::new(None), resources: resources.clone() }
+        let resources = resources.clone();
+        Self { url, pinned, resolved: Mutex::new(None), handshake_us: AtomicU32::new(0), resources }
+    }
+
+    /// How long the last handshake took.
+    pub fn handshake(&self) -> Option<Duration> {
+        match self.handshake_us.load(Ordering::Relaxed) {
+            0 => None,
+            micros => Some(Duration::from_micros(micros.into())),
+        }
+    }
+
+    /// Runs `connect` and remembers how long it took. Finding the address is
+    /// rare and may be slow, so it happens before.
+    pub async fn measured<T>(
+        &self,
+        connect: impl Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, TransportError> {
+        self.addresses().await?;
+        let started = Instant::now();
+        let connection = connect.await?;
+        let micros = started.elapsed().as_micros().clamp(1, u32::MAX.into()) as u32;
+        self.handshake_us.store(micros, Ordering::Relaxed);
+        Ok(connection)
     }
 
     #[cfg(feature = "quic")]

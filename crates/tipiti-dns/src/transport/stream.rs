@@ -29,6 +29,13 @@ pub struct Shared {
     current: AsyncMutex<Option<Connection>>,
 }
 
+impl Shared {
+    /// No while someone else connects, too: that takes just as long.
+    pub fn is_open(&self) -> bool {
+        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(Connection::is_open))
+    }
+}
+
 /// Removes the entry of a cancelled query.
 struct Pending<'a> {
     waiting: &'a Waiting,
@@ -137,9 +144,9 @@ pub async fn exchange(
                 Some(connection) => (connection.clone(), true),
                 None => {
                     let connection = if padded {
-                        Connection::start(Box::pin(connector.tls(&[b"dot"])).await?)
+                        Connection::start(Box::pin(connector.measured(connector.tls(&[b"dot"]))).await?)
                     } else {
-                        Connection::start(Box::pin(connector.tcp()).await?)
+                        Connection::start(Box::pin(connector.measured(connector.tcp())).await?)
                     };
                     *current = Some(connection.clone());
                     (connection, false)
