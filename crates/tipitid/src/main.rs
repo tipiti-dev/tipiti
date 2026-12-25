@@ -188,10 +188,8 @@ fn workers(config: &Path) -> usize {
         .ok()
         .and_then(|text| toml::from_str::<Config>(&text).ok())
         .map_or(0, |c| c.server.workers);
-    match configured {
-        0 => std::thread::available_parallelism().map_or(1, |n| n.get().min(2)),
-        n => n.into(),
-    }
+    // One is enough for a household, because slow work has threads of its own.
+    configured.max(1).into()
 }
 
 /// With one worker, the calling thread does all the work. Otherwise it would
@@ -331,6 +329,17 @@ mod tests {
         }
         let error = parse(&["--data", ""]).err().unwrap();
         assert!(error.contains("invalid path: \"\""), "{error}");
+    }
+
+    #[test]
+    fn the_configuration_can_ask_for_more_than_one_worker() {
+        let path = std::env::temp_dir().join(format!("tipiti-workers-{}.toml", std::process::id()));
+        for (text, expected) in [("", 1), ("[server]\nworkers = 0", 1), ("[server]\nworkers = 3", 3)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(workers(&path), expected, "{text:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(workers(&path), 1, "without a configuration file");
     }
 
     #[test]
