@@ -541,6 +541,20 @@ async fn invalid_origin_certificates_still_fail_for_the_client() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn protocols_other_than_http_pass_through() {
+    let authority = FakeAuthority::new();
+    let port = origin(Some(authority.server("site.example", false, &[b"imap", b"http/1.1"]))).await;
+    let core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    for (protocol, inspected) in [(&b"imap"[..], false), (b"http/1.1", true)] {
+        let roots = core.device_roots(&authority, true);
+        let stream = core.tls(roots, "site.example", port, &[protocol]).await.unwrap();
+        let name = protocol.escape_ascii();
+        assert_eq!(is_ours(&stream), inspected, "whether a connection for {name} was inspected");
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(protocol));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn refused_certificates_are_reported() {
     let authority = FakeAuthority::new();
     let port = origin(Some(authority.server("site.example", false, &[]))).await;

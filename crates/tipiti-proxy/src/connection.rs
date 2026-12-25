@@ -34,7 +34,7 @@ use tokio::{
     sync::Mutex,
     time::timeout,
 };
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an idle keep-alive connection may stay open.
@@ -264,14 +264,29 @@ pub fn server_config(
     Ok(Arc::new(config))
 }
 
-async fn inspect(
+/// How an inspected connection goes on after both handshakes.
+#[allow(clippy::large_enum_variant, reason = "it exists once, only between two calls")]
+enum Prepared<S> {
+    Requests {
+        client: TlsStream<Rewind<S>>,
+        http2: bool,
+        route: Arc<Route>,
+        origin: Arc<Origin>,
+    },
+    /// It cannot be inspected.
+    Pass(Rewind<S>, Vec<IpAddr>),
+    /// The client did not accept the certificate.
+    Refused,
+}
+
+async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     context: &Context,
-    stream: Rewind<impl AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>,
+    stream: Rewind<S>,
     hello: &ClientHello,
     name: String,
     addresses: Vec<IpAddr>,
     port: u16,
-) -> io::Result<()> {
+) -> io::Result<Prepared<S>> {
     let shared = &context.shared;
     // Offer the origin only what both the client and this proxy understand.
     let mut alpn: Vec<Vec<u8>> =
@@ -279,7 +294,7 @@ async fn inspect(
     if alpn.is_empty() {
         if !hello.alpn.is_empty() {
             // Something other than HTTP, such as a mail or push protocol.
-            return pass(context, stream, &addresses, port).await;
+            return Ok(Prepared::Pass(stream, addresses));
         }
         alpn.push(b"http/1.1".to_vec());
     }
@@ -288,7 +303,7 @@ async fn inspect(
     let origin = match origin::connect_tls(shared, &addresses, port, &name, &alpn).await {
         Ok(origin) => origin,
         Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(error),
-        Err(_) => return pass(context, stream, &addresses, port).await,
+        Err(_) => return Ok(Prepared::Pass(stream, addresses)),
     };
     let negotiated = origin.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     let http2 = negotiated.as_deref() == Some(b"h2");
@@ -298,7 +313,7 @@ async fn inspect(
     let accepted = timeout(HANDSHAKE_TIMEOUT, TlsAcceptor::from(config).accept(stream)).await;
     let Ok(Ok(client)) = accepted else {
         shared.link.tell(ToCore::HandshakeFailed { client: context.client, host: name });
-        return Ok(());
+        return Ok(Prepared::Refused);
     };
     context.count(Action::Inspect);
 
@@ -315,7 +330,26 @@ async fn inspect(
     // A later connection must speak the protocol that the client already uses.
     let target = Target { addresses, port, name, alpn: Some(negotiated.into_iter().collect()) };
     let origin = Arc::new(Origin::with_stream(target, origin).await.map_err(io::Error::other)?);
-    let shared = shared.clone();
+    Ok(Prepared::Requests { client, http2, route, origin })
+}
+
+async fn inspect(
+    context: &Context,
+    stream: Rewind<impl AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>,
+    hello: &ClientHello,
+    name: String,
+    addresses: Vec<IpAddr>,
+    port: u16,
+) -> io::Result<()> {
+    // Boxed on its own, because handshakes need most of the room, and the
+    // connection may stay idle for long after them.
+    let prepared = Box::pin(prepare(context, stream, hello, name, addresses, port)).await?;
+    let (client, http2, route, origin) = match prepared {
+        Prepared::Requests { client, http2, route, origin } => (client, http2, route, origin),
+        Prepared::Pass(stream, addresses) => return pass(context, stream, &addresses, port).await,
+        Prepared::Refused => return Ok(()),
+    };
+    let shared = context.shared.clone();
     let service = service_fn(move |request| {
         let (shared, route, origin) = (shared.clone(), route.clone(), origin.clone());
         async move { Ok::<_, Infallible>(exchange::handle(&shared, &route, &origin, request).await) }
@@ -456,6 +490,20 @@ mod tests {
             ("a connection with requests", requests),
         ] {
             assert!(size < 2560, "the future of {kind} has {size} bytes | expected: less than 2560");
+        }
+    }
+
+    #[test]
+    fn idle_connections_keep_no_room_for_handshakes() {
+        type Arguments = (&'static Context, Rewind<Watched<TcpStream>>, &'static ClientHello);
+        let connection = future_size(|(context, stream, hello): Arguments| {
+            inspect(context, stream, hello, String::new(), vec![], 0)
+        });
+        let request = future_size(|(origin, shared, request): (&'static Origin, &'static Shared, _)| {
+            origin.send(shared, request)
+        });
+        for (what, size, limit) in [("connection", connection, 6144), ("request", request, 1024)] {
+            assert!(size < limit, "the future of a {what} has {size} bytes | expected: less than {limit}");
         }
     }
 
