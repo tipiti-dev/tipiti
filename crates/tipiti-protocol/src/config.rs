@@ -458,7 +458,7 @@ impl Default for LimitsConfig {
             dns_cache: ByteSize::mib(8),
             lists: ByteSize::mib(16),
             list_download: ByteSize::mib(48),
-            log_memory: ByteSize::mib(4),
+            log_memory: ByteSize::mib(1),
             log_disk: ByteSize(0),
             tcp_connections: 256,
             inflight: 2048,

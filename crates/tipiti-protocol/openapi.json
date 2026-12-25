@@ -385,7 +385,7 @@
               "list_download": "48MiB",
               "lists": "16MiB",
               "log_disk": "0",
-              "log_memory": "4MiB",
+              "log_memory": "1MiB",
               "tcp_connections": 256
             }
           },
@@ -971,7 +971,7 @@
           },
           "log_memory": {
             "$ref": "#/components/schemas/ByteSize",
-            "default": "4MiB"
+            "default": "1MiB"
           },
           "tcp_connections": {
             "default": 256,
