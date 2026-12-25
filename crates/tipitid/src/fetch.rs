@@ -1,14 +1,13 @@
 //! A small HTTPS client for list downloads. It resolves names through the
 //! daemon itself, so updates work even when this machine uses Tipiti for DNS.
 
+use crate::store::{Stored, store};
 use bytes::Bytes;
-use flate2::write::GzDecoder;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, Response, StatusCode, Uri, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use std::{
-    fs::File,
-    io::{self, Write},
+    io::{self, Read},
     net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -16,6 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
@@ -23,6 +23,9 @@ use tokio_rustls::TlsConnector;
 const MAX_REDIRECTS: usize = 5;
 /// Longest silence during a transfer.
 const STALL: Duration = Duration::from_secs(30);
+/// Bytes read at once, and the longest head of a response. By default this
+/// grows to 400 KiB on a fast connection, for each part that waits to be stored.
+const READ_BUFFER: usize = 64 << 10;
 
 /// Validators from the previous download.
 #[derive(Clone, Debug, Default)]
@@ -34,7 +37,7 @@ pub struct Validators {
 #[derive(Debug)]
 pub enum Fetched {
     NotModified,
-    Saved(Validators),
+    Saved(Validators, Stored),
 }
 
 /// Resolves a host name for a download.
@@ -42,43 +45,23 @@ pub trait Lookup: Sync {
     fn addresses(&self, host: &str) -> impl Future<Output = Vec<IpAddr>> + Send;
 }
 
-/// Refuses to write more than the limit, also after decompression.
-struct LimitedFile {
-    file: io::BufWriter<File>,
-    remaining: u64,
+/// Parts of a body as they arrive, or why it ended early.
+struct Parts {
+    queue: mpsc::Receiver<Result<Bytes, String>>,
+    part: Bytes,
 }
 
-impl Write for LimitedFile {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes.len() as u64)
-            .ok_or_else(|| io::Error::other("the list is larger than limits.list_download"))?;
-        self.file.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-enum Sink {
-    Plain(LimitedFile),
-    Gzip(Box<GzDecoder<LimitedFile>>),
-}
-
-impl Sink {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Plain(file) => file.write_all(bytes),
-            Self::Gzip(decoder) => decoder.write_all(bytes),
+impl Read for Parts {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.part.is_empty() {
+            match self.queue.blocking_recv() {
+                Some(part) => self.part = part.map_err(io::Error::other)?,
+                None => return Ok(0),
+            }
         }
-    }
-    fn finish(self) -> io::Result<()> {
-        match self {
-            Self::Plain(mut file) => file.flush(),
-            Self::Gzip(decoder) => decoder.finish()?.flush(),
-        }
+        let length = buffer.len().min(self.part.len());
+        buffer[..length].copy_from_slice(&self.part.split_to(length));
+        Ok(length)
     }
 }
 
@@ -86,7 +69,7 @@ fn header(response: &Response<Incoming>, name: &str) -> Option<String> {
     response.headers().get(name)?.to_str().ok().map(str::to_owned)
 }
 
-/// Downloads `url` to `path`, following redirects.
+/// Downloads `url` and stores the list at `path`, following redirects.
 pub async fn fetch(
     lookup: &impl Lookup,
     tls: &TlsConnector,
@@ -171,8 +154,8 @@ async fn send(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     request: Request<Empty<Bytes>>,
 ) -> Result<Response<Incoming>, String> {
-    let (mut sender, connection) =
-        http1::handshake(TokioIo::new(stream)).await.map_err(|e| format!("HTTP: {e}"))?;
+    let handshake = http1::Builder::new().max_buf_size(READ_BUFFER).handshake(TokioIo::new(stream)).await;
+    let (mut sender, connection) = handshake.map_err(|e| format!("HTTP: {e}"))?;
     // Ends by itself once the response body is read or dropped.
     tokio::spawn(connection);
     sender.send_request(request).await.map_err(|e| format!("HTTP: {e}"))
@@ -189,25 +172,32 @@ async fn save(response: Response<Incoming>, limit: u64, path: &Path) -> Result<F
         ));
     }
     let gzip = header(&response, "content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip"));
-    let file = File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let file = LimitedFile { file: io::BufWriter::new(file), remaining: limit };
-    let mut sink = if gzip { Sink::Gzip(Box::new(GzDecoder::new(file))) } else { Sink::Plain(file) };
+    // Decompressing and checking a list could delay DNS answers here.
+    let (parts, queue) = mpsc::channel(1);
+    let path = path.to_owned();
+    let storing =
+        tokio::task::spawn_blocking(move || store(Parts { queue, part: Bytes::new() }, gzip, limit, &path));
     let mut body = response.into_body();
     loop {
         // An interrupted transfer is an error here, never a short list.
-        let frame = timeout(STALL, body.frame()).await.map_err(|_| "the download stalled".to_owned())?;
-        match frame {
-            None => break,
-            Some(Err(error)) => return Err(format!("the download was interrupted: {error}")),
-            Some(Ok(frame)) => {
-                if let Some(data) = frame.data_ref() {
-                    sink.write(data).map_err(|e| e.to_string())?;
-                }
-            }
+        let part = match timeout(STALL, body.frame()).await {
+            Err(_) => Err("the download stalled".to_owned()),
+            Ok(Some(Err(error))) => Err(format!("the download was interrupted: {error}")),
+            Ok(Some(Ok(frame))) => match frame.into_data() {
+                Ok(data) => Ok(data),
+                Err(_trailers) => continue,
+            },
+            Ok(None) => break,
+        };
+        let is_last = part.is_err();
+        // Without a receiver, storing has failed already.
+        if parts.send(part).await.is_err() || is_last {
+            break;
         }
     }
-    sink.finish().map_err(|e| format!("the download is damaged: {e}"))?;
-    Ok(Fetched::Saved(validators))
+    drop(parts);
+    let stored = storing.await.map_err(|e| format!("the update failed: {e}"))??;
+    Ok(Fetched::Saved(validators, stored))
 }
 
 pub fn tls_connector() -> TlsConnector {
@@ -257,10 +247,11 @@ mod tests {
         validators: Validators,
         limit: u64,
     ) -> (Result<Fetched, String>, String) {
-        let file = std::env::temp_dir().join(format!("tipiti-fetch-{port}{}", path.replace('/', "-")));
+        let file = std::env::temp_dir().join(format!("tipiti-fetch-{port}{}.gz", path.replace('/', "-")));
         let url = format!("http://list.example:{port}{path}");
         let result = fetch(&LoopbackLookup, &tls_connector(), &url, &validators, limit, &file).await;
-        let content = std::fs::read_to_string(&file).unwrap_or_default();
+        let mut content = String::new();
+        let _ = crate::store::open(&file).and_then(|mut list| list.read_to_string(&mut content));
         let _ = std::fs::remove_file(file);
         (result, content)
     }
@@ -273,7 +264,7 @@ mod tests {
         ])
         .await;
         let (result, content) = get(port, "/old", Validators::default(), 100).await;
-        let Ok(Fetched::Saved(validators)) = result else { panic!("{result:?}") };
+        let Ok(Fetched::Saved(validators, _)) = result else { panic!("{result:?}") };
         assert_eq!((content.as_str(), validators.etag.as_deref()), ("||ads.x^\n", Some("\"v1\"")));
         assert!(matches!(get(port, "/new", validators, 100).await.0, Ok(Fetched::NotModified)));
     }

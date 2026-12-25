@@ -4,17 +4,17 @@
 use crate::{
     fetch::{self, Fetched, Lookup, Validators},
     journal::{unix_micros, unix_seconds},
+    store::{self, Stored},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::BufReader,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tipiti_filter::{Compiler, DomainSet, ListCount, count_rules};
+use tipiti_filter::{Compiler, DomainSet, ListCount};
 use tipiti_protocol::{
     api::ListStatus,
     config::{Config, ListConfig, ListKind},
@@ -36,7 +36,11 @@ struct Meta {
     /// Differs for every downloaded version, even within one second.
     #[serde(default)]
     version: u64,
+    /// Size of the text.
     bytes: u64,
+    /// Size of the file. Earlier versions saved the text as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_bytes: Option<u64>,
     domains: u64,
     skipped: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,6 +53,9 @@ struct Meta {
     failures: u32,
     #[serde(skip)]
     retry_at: u64,
+    /// The file could not be read to its end.
+    #[serde(skip)]
+    is_unreadable: bool,
 }
 
 /// Identifies the inputs of the compiled set.
@@ -97,8 +104,19 @@ impl Lists {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn file(&self, id: &str) -> PathBuf {
+    fn compressed_file(&self, id: &str) -> PathBuf {
+        self.directory.join(format!("{id}.txt.gz"))
+    }
+
+    /// Where earlier versions saved the text of a list.
+    fn plain_file(&self, id: &str) -> PathBuf {
         self.directory.join(format!("{id}.txt"))
+    }
+
+    /// The saved file of a list, if it has one.
+    fn file(&self, id: &str) -> PathBuf {
+        let (compressed, plain) = (self.compressed_file(id), self.plain_file(id));
+        if compressed.is_file() || !plain.is_file() { compressed } else { plain }
     }
 
     /// Waits for the disk, so call it off the async threads.
@@ -113,11 +131,24 @@ impl Lists {
         move || drop(tipiti_platform::files::write_atomic(&path, &bytes))
     }
 
-    /// Whether the file of a downloaded list is missing or has another size than
-    /// when it was saved. A power loss can cut off the end of a file.
+    /// Whether the file of a downloaded list is missing, could not be read or has
+    /// another size than when it was saved. A power loss can cut off the end of
+    /// a file.
     fn is_damaged(&self, id: &str, meta: &Meta) -> bool {
-        let is_downloaded = meta.updated > 0;
-        is_downloaded && !fs::metadata(self.file(id)).is_ok_and(|file| file.len() == meta.bytes)
+        let (is_downloaded, size) = (meta.updated > 0, meta.file_bytes.unwrap_or(meta.bytes));
+        let is_whole = || fs::metadata(self.file(id)).is_ok_and(|file| file.len() == size);
+        is_downloaded && (meta.is_unreadable || !is_whole())
+    }
+
+    /// Remembers that a file could not be read, so that the list is downloaded
+    /// again: at once, unless that has just happened.
+    pub fn report_unreadable(&self, id: &str) {
+        if let Some(meta) = self.state().index.lists.get_mut(id) {
+            meta.is_unreadable = true;
+            meta.failures = meta.failures.max(1);
+            meta.retry_at = meta.retry_at.max(meta.checked + FIRST_RETRY);
+        }
+        self.wake.notify_one();
     }
 
     /// Ids, versions and paths of downloaded lists that are enabled, for the
@@ -220,10 +251,11 @@ impl Lists {
     fn forget_removed(&self, config: &Config) {
         let is_configured = |id: &str| config.filter.list.iter().any(|list| list.id == id);
         for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let is_list = path.extension().is_some_and(|end| end == "txt" || end == "tmp");
-            if is_list && !path.file_stem().and_then(|id| id.to_str()).is_some_and(is_configured) {
-                let _ = fs::remove_file(path);
+            let name = entry.file_name();
+            // Ids have no dots.
+            let Some((id, end)) = name.to_str().and_then(|name| name.split_once('.')) else { continue };
+            if ["txt.gz", "txt", "tmp"].contains(&end) && !is_configured(id) {
+                let _ = fs::remove_file(entry.path());
             }
         }
         let mut state = self.state();
@@ -300,9 +332,12 @@ impl Lists {
             Compiler::new(seed, inputs.iter().map(|(id, ..)| id.clone()).collect()).limit(limit);
         let mut counts = Vec::new();
         for (index, (id, allow, _)) in inputs.iter().enumerate() {
-            let read = |error| format!("cannot read list {id:?}: {error}");
-            let file = File::open(self.file(id)).map_err(read)?;
-            counts.push(compiler.add_list(index as u8, *allow, BufReader::new(file)).map_err(read)?);
+            let count =
+                store::open(&self.file(id)).and_then(|list| compiler.add_list(index as u8, *allow, list));
+            counts.push(count.map_err(|error| {
+                self.report_unreadable(id);
+                format!("cannot read list {id:?}: {error}")
+            })?);
         }
         Ok((compiler.write(path).map_err(|e| e.to_string())?, counts))
     }
@@ -312,7 +347,7 @@ impl Lists {
         for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
             let name = entry.file_name();
             // The id of a list can start with `domains-` too.
-            let is_set = |n: &str| n.starts_with("domains-") && !n.ends_with(".txt");
+            let is_set = |n: &str| n.starts_with("domains-") && (n.ends_with(".bin") || n.ends_with(".tmp"));
             if name.to_str().is_some_and(|n| is_set(n) && n != current) {
                 let _ = fs::remove_file(entry.path());
             }
@@ -396,20 +431,25 @@ impl Lists {
         lookup: &impl Lookup,
         tls: &TlsConnector,
     ) -> Result<Option<Meta>, String> {
-        let path = self.file(&list.id);
         let previous = self.state().index.lists.get(&list.id).cloned();
-        let previous =
-            previous.filter(|m| m.url == list.url && path.is_file() && !self.is_damaged(&list.id, m));
+        let previous = previous
+            .filter(|m| m.url == list.url && self.file(&list.id).is_file() && !self.is_damaged(&list.id, m));
         let validators = previous
             .as_ref()
             .map(|m| Validators { etag: m.etag.clone(), modified: m.modified.clone() })
             .unwrap_or_default();
-        let temporary = path.with_extension("tmp");
+        let temporary = self.directory.join(format!("{}.tmp", list.id));
         let result = self.download(list, limit, lookup, tls, &validators, &temporary).await;
         let outcome = match result {
-            Ok(Some(validators)) => {
-                let (downloaded, current) = (temporary.clone(), path.clone());
-                off_thread(move || accept(&downloaded, &current)).await.map(|(bytes, count)| {
+            Ok(Some((validators, Stored { bytes, file_bytes, count }))) => {
+                let (new, current) = (temporary.clone(), self.compressed_file(&list.id));
+                let plain = self.plain_file(&list.id);
+                let replaced = off_thread(move || {
+                    replace(&new, &current).map_err(|e| format!("cannot save the list: {e}"))?;
+                    let _ = fs::remove_file(plain);
+                    Ok(())
+                });
+                replaced.await.map(|()| {
                     let now = unix_seconds();
                     Some(Meta {
                         url: list.url.clone(),
@@ -417,6 +457,7 @@ impl Lists {
                         updated: now,
                         version: unix_micros(),
                         bytes,
+                        file_bytes: Some(file_bytes),
                         domains: count.domains,
                         skipped: count.skipped,
                         etag: validators.etag,
@@ -440,11 +481,11 @@ impl Lists {
         tls: &TlsConnector,
         validators: &Validators,
         temporary: &Path,
-    ) -> Result<Option<Validators>, String> {
+    ) -> Result<Option<(Validators, Stored)>, String> {
         if list.url.starts_with("http://") || list.url.starts_with("https://") {
             return Ok(match fetch::fetch(lookup, tls, &list.url, validators, limit, temporary).await? {
                 Fetched::NotModified => None,
-                Fetched::Saved(validators) => Some(validators),
+                Fetched::Saved(validators, stored) => Some((validators, stored)),
             });
         }
         let read = |error| format!("cannot read {}: {error}", list.url);
@@ -461,10 +502,11 @@ impl Lists {
             return Ok(None);
         }
         let (source, copy) = (list.url.clone(), temporary.to_owned());
-        off_thread(move || fs::copy(source, copy).map_err(|e| e.to_string()))
-            .await
-            .map_err(|error| format!("cannot read {}: {error}", list.url))?;
-        Ok(Some(Validators { etag: None, modified: stamp }))
+        let stored = off_thread(move || {
+            let file = File::open(&source).map_err(|error| format!("cannot read {source}: {error}"))?;
+            store::store(file, false, limit, &copy)
+        });
+        Ok(Some((Validators { etag: None, modified: stamp }, stored.await?)))
     }
 
     /// Waits until a list is due, an update is requested or `wake` is called.
@@ -482,20 +524,12 @@ async fn off_thread<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(|e| format!("the update failed: {e}"))?
 }
 
-/// Checks that a download is a list at all, then puts it in place.
-fn accept(temporary: &Path, path: &Path) -> Result<(u64, ListCount), String> {
-    let file = File::options().read(true).write(true).open(temporary).map_err(|e| e.to_string())?;
-    let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    let count = count_rules(BufReader::new(&file)).map_err(|e| e.to_string())?;
-    if !count.is_list {
-        return Err("the download has no usable rules; the previous version stays active".into());
-    }
+/// Puts a stored list in place of the previous one.
+fn replace(temporary: &Path, path: &Path) -> std::io::Result<()> {
     // The index is synced too. Without this, it could survive a power loss that
     // the end of the list does not.
-    file.sync_all().map_err(|e| format!("cannot save the list: {e}"))?;
-    drop(file);
-    fs::rename(temporary, path).map_err(|e| format!("cannot save the list: {e}"))?;
-    Ok((bytes, count))
+    File::options().write(true).open(temporary)?.sync_all()?;
+    fs::rename(temporary, path)
 }
 
 #[cfg(test)]
@@ -710,6 +744,58 @@ mod tests {
         assert!(!fixture.lists.warnings(&fixture.config).iter().any(|w| w.contains("list0")));
     }
 
+    /// A changed bit leaves the size as it was, so only reading finds it.
+    #[tokio::test]
+    async fn a_file_with_a_wrong_checksum_is_downloaded_again() {
+        let mut fixture = Fixture::new("checksum", &["||a.com^\n", "||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let file = fixture.lists.file("list0");
+        let mut bytes = fs::read(&file).unwrap();
+        let checksum_at = bytes.len() - 8;
+        bytes[checksum_at] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        // Allowing instead of blocking compiles the list again.
+        fixture.config.filter.list[0].kind = ListKind::Allow;
+
+        assert!(fixture.lists.compile(&fixture.config, 2).is_none(), "a damaged list was used");
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            warnings[0].starts_with("The previous lists stay active: cannot read list \"list0\""),
+            "warnings: {warnings:?} | expected: one that list0 cannot be read"
+        );
+        let now = unix_seconds();
+        assert_eq!(fixture.lists.due(&fixture.config, now).len(), 0, "a download right after the last one");
+        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY).len(), 1);
+
+        fixture.lists.state().index.lists.get_mut("list0").unwrap().retry_at = now;
+        let set = turn(&fixture.lists, &fixture, 3).await.expect("the list to be downloaded and compiled");
+        assert!(set.lookup(b"a.com", u64::MAX).unwrap().allow && blocks(&set, "b.com"));
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn plain_files_of_earlier_versions_stay_in_use_until_the_list_changes() {
+        let fixture = Fixture::new("plain", &["||a.com^\n||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let (compressed, plain) = (fixture.lists.file("list0"), fixture.lists.plain_file("list0"));
+        fs::remove_file(&compressed).unwrap();
+        fs::write(&plain, "||a.com^\n||b.com^\n").unwrap();
+        fixture.lists.state().index.lists.get_mut("list0").unwrap().file_bytes = None;
+        fixture.lists.state().index.compiled = Compiled::default();
+        fixture.lists.save_index();
+
+        let data = fixture.directory.join("data");
+        let upgraded = Lists::open(data).unwrap();
+        let set = turn(&upgraded, &fixture, 2).await.expect("a set of the plain file");
+        assert!(blocks(&set, "a.com") && blocks(&set, "b.com"));
+        assert!(plain.exists() && !compressed.exists(), "an unchanged list was downloaded again");
+
+        fixture.rewrite(0, "||c.com^\n");
+        upgraded.request_update(None);
+        assert!(blocks(&turn(&upgraded, &fixture, 3).await.unwrap(), "c.com"));
+        assert!(!plain.exists() && compressed.exists(), "expected only the compressed file of the new list");
+    }
+
     /// Compiled sets have names that start the same way.
     #[tokio::test]
     async fn a_list_id_may_start_like_the_name_of_a_compiled_set() {
@@ -816,6 +902,7 @@ mod tests {
         // A crash can leave part of a download.
         let partial = fixture.directory.join("data").join("list0.tmp");
         fs::write(&partial, "||a").unwrap();
+        fs::write(fixture.lists.plain_file("list0"), "||a.com^\n").unwrap();
         let removed = fixture.config.filter.list.remove(0);
         fixture.config.filter.list[0].enabled = false;
 
@@ -823,6 +910,7 @@ mod tests {
         assert!(!blocks(&set, "a.com") && !blocks(&set, "b.com") && blocks(&set, "c.com"));
         let left = ["list0", "list1", "list2"].map(|id| fixture.lists.file(id).exists());
         assert_eq!(left, [false, true, true], "files of a removed, a disabled and an active list");
+        assert!(!fixture.lists.plain_file("list0").exists(), "the file of an earlier version is still there");
         assert!(!partial.exists(), "a partial download of a removed list is still there");
         let reopened = Lists::open(fixture.directory.join("data")).unwrap();
         let known: Vec<_> = reopened.state().index.lists.keys().cloned().collect();

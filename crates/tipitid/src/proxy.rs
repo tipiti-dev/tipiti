@@ -659,7 +659,9 @@ impl ProxyModule {
                         // Ends the previous transfer, which has no use any more. What it
                         // already queued has an older generation.
                         let (ask, asked) = oneshot::channel();
-                        let sending = send_rules(generation, new.clone(), rule_parts.clone(), asked);
+                        let lists = lists.clone();
+                        let unreadable = move |id: &str| lists.report_unreadable(id);
+                        let sending = send_rules(generation, new.clone(), rule_parts.clone(), asked, unreadable);
                         _sending = Some(AbortOnDrop(tokio::spawn(sending)));
                         offer = Some(ask);
                         sent_rules = Some(new);
@@ -871,12 +873,14 @@ async fn off_thread<T: Send + 'static>(
 }
 
 /// Offers a set of rules and, once the proxy has asked, sends the lists in
-/// parts, so only a few parts are in memory here.
+/// parts, so only a few parts are in memory here. Calls `unreadable` with the
+/// id of a list that cannot be read to its end.
 async fn send_rules(
     generation: u64,
     rules: Rules,
     outgoing: mpsc::Sender<ToProxy>,
     asked: oneshot::Receiver<()>,
+    unreadable: impl Fn(&str),
 ) {
     let inputs = rules.inputs();
     let resources = match rules.resources {
@@ -895,10 +899,11 @@ async fn send_rules(
     if outgoing.send(custom).await.is_err() {
         return;
     }
-    for ListFile { stamp: (path, ..), .. } in rules.files {
+    for ListFile { id, stamp: (path, ..), .. } in rules.files {
         let file = path.clone();
-        let open = move || std::fs::File::open(file).map(std::io::BufReader::new);
+        let open = move || crate::store::open(&file);
         if let Err(error) = send_list(generation, open, &outgoing).await {
+            unreadable(&id);
             // Half a list could block what its missing half allows.
             eprintln!(
                 "tipitid: the proxy works without the URL rules of {}: cannot read it: {error}",
@@ -1200,7 +1205,7 @@ mod tests {
         let rules = Rules { custom: "/own/".into(), ..Rules::default() };
         let (outgoing, mut received) = mpsc::channel(16);
         let (ask, asked) = oneshot::channel();
-        let sending = tokio::spawn(send_rules(1, rules, outgoing, asked));
+        let sending = tokio::spawn(send_rules(1, rules, outgoing, asked, |_: &str| {}));
         let first = received.recv().await;
         assert!(
             matches!(first, Some(ToProxy::BeginRules { .. })),
@@ -1252,7 +1257,9 @@ mod tests {
         let (outgoing, mut received) = mpsc::channel(16);
         let (ask, asked) = oneshot::channel();
         ask.send(()).unwrap();
-        send_rules(7, rules, outgoing, asked).await;
+        let reported = Mutex::new(Vec::new());
+        send_rules(7, rules, outgoing, asked, |id: &str| lock(&reported).push(id.to_owned())).await;
+        assert_eq!(*lock(&reported), ["missing"], "lists to download again");
         let mut messages = Vec::new();
         while let Some(message) = received.recv().await {
             messages.push(message);

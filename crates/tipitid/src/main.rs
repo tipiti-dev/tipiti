@@ -12,6 +12,7 @@ mod proxy;
 #[path = "proxy_absent.rs"]
 mod proxy;
 mod services;
+mod store;
 #[cfg(feature = "proxy")]
 mod supervisor;
 
