@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tipiti_filter::{Compiler, DomainSet, ListCount};
+use tipiti_filter::{Compiler, DomainSet, ListCount, count_rules};
 use tipiti_protocol::{
     api::ListStatus,
     config::{Config, ListConfig, ListKind},
@@ -401,8 +401,7 @@ async fn off_thread<T: Send + 'static>(
 fn accept(temporary: &Path, path: &Path) -> Result<(u64, ListCount), String> {
     let file = File::open(temporary).map_err(|e| e.to_string())?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    let mut counter = Compiler::new(0, vec![String::new()]);
-    let count = counter.add_list(0, false, BufReader::new(file)).map_err(|e| e.to_string())?;
+    let count = count_rules(BufReader::new(file)).map_err(|e| e.to_string())?;
     if count.domains == 0 && !looks_like_rules(temporary) {
         return Err("the download has no usable rules; the previous version stays active".into());
     }
