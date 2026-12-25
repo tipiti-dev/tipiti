@@ -10,13 +10,23 @@ pub fn available() -> u64 {
     imp::available().unwrap_or(0)
 }
 
-/// Keeps glibc from giving each thread its own heap, which holds on to freed
-/// memory. Call it before starting threads. Other systems need nothing.
+/// Buffers of at least this size always go back to the system when freed. Lists
+/// need several megabytes. At 256 KiB, the tables behind the statistics page
+/// would be mapped anew for every request, which doubles its cost.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MAPPED_FROM: libc::c_int = 1 << 20;
+
+/// Keeps glibc from holding on to freed memory. Call it before starting
+/// threads. Other systems need nothing.
 pub fn share_heaps() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: mallopt has no preconditions.
+    // SAFETY: mallopt has no preconditions. A value that it refuses changes nothing.
     unsafe {
+        // By default each thread gets a heap of its own.
         libc::mallopt(libc::M_ARENA_MAX, 2);
+        // By default the first large buffer that is freed raises this limit to
+        // its size, and later ones come from the heap and stay there.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED_FROM);
     }
 }
 
@@ -112,5 +122,22 @@ mod tests {
         assert!(resident > 100 << 10, "{resident}");
         assert_eq!(super::resident(Some(u32::MAX - 1)), 0);
         assert!(super::available() > resident);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn large_buffers_go_back_to_the_system() {
+        const SIZE: usize = 24 << 20;
+        super::share_heaps();
+        // Without the fixed limit, freeing this one keeps the next on the heap.
+        drop(std::hint::black_box(vec![1u8; SIZE]));
+        let before = super::resident(None);
+        let large = std::hint::black_box(vec![1u8; SIZE]);
+        // A small allocation behind the buffer keeps the heap from shrinking.
+        let small = std::hint::black_box(vec![1u8; 64]);
+        drop(large);
+        let kept = super::resident(None).saturating_sub(before);
+        drop(small);
+        assert!(kept < SIZE as u64 / 4, "memory kept after freeing {SIZE} bytes: {kept} | expected: little");
     }
 }
