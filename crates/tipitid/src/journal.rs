@@ -22,7 +22,7 @@ use tipiti_protocol::{
     api::{Bucket, Count, Counters, Outcome, QueryEntry, QueryPage, Reason, Stats},
     config::{Config, LogMode},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 /// One day of one-minute buckets.
 const BUCKETS: usize = 24 * 60;
@@ -30,7 +30,10 @@ const MAX_SEEN: usize = 1024;
 const TOP: usize = 10;
 /// The disk log is split so that dropping old entries is deleting a file.
 const SEGMENTS: u64 = 8;
+/// When this much waits for the disk, it is written at once.
 const WRITE_BUFFER: usize = 128 << 10;
+/// Entries that wait for a slow disk take no more memory than this.
+const MAX_PENDING: u64 = 1 << 20;
 /// How much of a segment is read at a time.
 const BLOCK: u64 = 64 << 10;
 /// Enough to find a whole entry from any position, unless a URL is very long.
@@ -521,7 +524,7 @@ pub struct Journal {
     waiting: Waiting,
     seen: Mutex<HashMap<IpAddr, Seen>>,
     live: broadcast::Sender<Arc<QueryEntry>>,
-    disk: Mutex<DiskLog>,
+    disk: DiskLog,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -546,7 +549,7 @@ impl Journal {
             waiting: Waiting::default(),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
-            disk: Mutex::new(disk),
+            disk,
         })
     }
 
@@ -554,10 +557,11 @@ impl Journal {
         self.waiting.lock(&self.recent)
     }
 
+    /// Does not wait for the disk: files change at the next [`Self::flush`].
     pub fn configure(&self, config: &Config) {
         *lock(&self.settings) = Settings { mode: config.log.queries, anonymize: config.log.anonymize };
         self.recent().set_limit(config.limits.log_memory.as_usize());
-        lock(&self.disk).set_limit(config.limits.log_disk.bytes());
+        self.disk.set_limit(config.limits.log_disk.bytes());
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>> {
@@ -569,7 +573,7 @@ impl Journal {
     }
 
     pub fn disk_used(&self) -> u64 {
-        lock(&self.disk).used()
+        self.disk.used()
     }
 
     pub fn seen(&self) -> Vec<(IpAddr, Seen)> {
@@ -609,13 +613,11 @@ impl Journal {
         let id = unix_micros().max(recent.last_id + 1);
         recent.last_id = id;
         let entry = build(&mut recent, id, settings);
-        let mut disk = lock(&self.disk);
-        if disk.is_enabled() || self.live.receiver_count() > 0 {
+        if self.disk.is_enabled() || self.live.receiver_count() > 0 {
             let full = Arc::new(recent.entry(&entry));
-            disk.write(&full);
+            self.disk.write(&full);
             let _ = self.live.send(full);
         }
-        drop(disk);
         recent.push(entry);
     }
 
@@ -660,25 +662,38 @@ impl Journal {
             next = lock(&self.recent).search(number, filter, &mut oldest, &mut entries);
         }
         if entries.len() < filter.limit {
-            let segments = {
-                let mut disk = lock(&self.disk);
-                disk.flush();
-                disk.segments()
-            };
-            read_segments(&segments, filter, oldest, &mut entries);
+            self.disk.flush();
+            read_segments(&self.disk.segments(), filter, oldest, &mut entries);
         }
         let next = if entries.len() == filter.limit { entries.last().map(|e| e.id) } else { None };
         QueryPage { entries, next }
     }
 
+    /// Deletes files, so call it off the async threads.
     pub fn clear(&self) -> io::Result<()> {
-        self.recent().clear();
-        lock(&self.disk).clear()
+        self.disk.clear_with(|| {
+            let mut recent = self.recent();
+            recent.clear();
+            recent
+        })
     }
 
-    /// Writes buffered entries. Does nothing when there are none.
+    /// Writes the entries that wait for the disk, so call it off the async
+    /// threads. Does nothing when there are none.
     pub fn flush(&self) {
-        lock(&self.disk).flush();
+        self.disk.flush();
+    }
+
+    /// Writes entries to the disk within `delay`, until the process ends. Rests
+    /// while there are none.
+    pub async fn write_disk_log(self: Arc<Self>, delay: Duration) {
+        loop {
+            self.disk.is_waiting.notified().await;
+            let _ = tokio::time::timeout(delay, self.disk.is_urgent.notified()).await;
+            let journal = self.clone();
+            // One after another, so that a slow disk occupies one thread at most.
+            let _ = tokio::task::spawn_blocking(move || journal.flush()).await;
+        }
     }
 
     /// Reads the whole log in memory, so call it off the async threads.
@@ -862,15 +877,41 @@ impl Observer for Journal {
     }
 }
 
-/// Entries as JSON lines, in numbered files named after their first id.
+/// Entries as JSON lines, in numbered files named after their first id. New
+/// entries wait in memory until [`Self::flush`]. Only that, a clear and a search
+/// wait for the disk.
 struct DiskLog {
+    /// Every DNS answer needs it while the disk log is on.
+    pending: Mutex<Pending>,
+    /// Locked while the disk works. Whoever needs other locks too takes this one
+    /// first. That also keeps the entries in order.
+    files: Mutex<Files>,
+    /// Entries or a new limit wait for a flush.
+    is_waiting: Notify,
+    /// They should not wait for more.
+    is_urgent: Notify,
+}
+
+#[derive(Default)]
+struct Pending {
+    limit: u64,
+    lines: Vec<u8>,
+    first_id: u64,
+    /// Size of the lines that a flush is writing.
+    writing: usize,
+    /// Size of all files after the last flush.
+    written: u64,
+    /// Entries that found no room since the last flush.
+    lost: u64,
+}
+
+struct Files {
     directory: PathBuf,
+    /// The last one that was not 0.
     limit: u64,
     /// `(first id, size)`, oldest first.
-    files: VecDeque<(u64, u64)>,
+    sizes: VecDeque<(u64, u64)>,
     current: Option<File>,
-    buffer: Vec<u8>,
-    buffer_first_id: u64,
 }
 
 fn segment_path(directory: &Path, id: u64) -> PathBuf {
@@ -879,7 +920,118 @@ fn segment_path(directory: &Path, id: u64) -> PathBuf {
 
 impl DiskLog {
     fn open(directory: PathBuf, limit: u64) -> Self {
-        let mut files: Vec<(u64, u64)> = fs::read_dir(&directory)
+        let log = Self {
+            pending: Mutex::new(Pending { limit, ..Pending::default() }),
+            files: Mutex::new(Files::open(directory)),
+            is_waiting: Notify::new(),
+            is_urgent: Notify::new(),
+        };
+        log.flush();
+        log
+    }
+
+    fn is_enabled(&self) -> bool {
+        lock(&self.pending).limit > 0
+    }
+
+    fn set_limit(&self, limit: u64) {
+        let old = std::mem::replace(&mut lock(&self.pending).limit, limit);
+        if old != limit {
+            self.is_waiting.notify_one();
+            self.is_urgent.notify_one();
+        }
+    }
+
+    fn used(&self) -> u64 {
+        let pending = lock(&self.pending);
+        pending.written + (pending.writing + pending.lines.len()) as u64
+    }
+
+    fn last_id(&self) -> u64 {
+        lock(&self.files).last_id()
+    }
+
+    fn segments(&self) -> Vec<(u64, PathBuf)> {
+        lock(&self.files).segments()
+    }
+
+    fn write(&self, entry: &QueryEntry) {
+        let mut pending = lock(&self.pending);
+        let before = pending.lines.len();
+        pending.add(entry);
+        let after = pending.lines.len();
+        drop(pending);
+        if before == 0 && after > 0 {
+            self.is_waiting.notify_one();
+        }
+        if before < WRITE_BUFFER && after >= WRITE_BUFFER {
+            self.is_urgent.notify_one();
+        }
+    }
+
+    fn flush(&self) {
+        self.flush_with(|| {});
+    }
+
+    /// `pause` runs when the lines are about to be written, as if the disk were slow.
+    fn flush_with(&self, pause: impl FnOnce()) {
+        let mut files = lock(&self.files);
+        let (lines, first_id, limit, lost) = {
+            let mut pending = lock(&self.pending);
+            let lines = std::mem::take(&mut pending.lines);
+            pending.writing = lines.len();
+            (lines, pending.first_id, pending.limit, std::mem::take(&mut pending.lost))
+        };
+        pause();
+        files.append(lines, first_id, limit);
+        {
+            let mut pending = lock(&self.pending);
+            pending.writing = 0;
+            pending.written = files.used();
+        }
+        if lost > 0 {
+            eprintln!("tipitid: the disk is too slow for the query log: {lost} entries were not written");
+        }
+    }
+
+    /// Waits for a flush under way, so that its entries leave too. `clear_memory`
+    /// returns the lock of the log in memory, so that no entry can come between.
+    fn clear_with<T>(&self, clear_memory: impl FnOnce() -> T) -> io::Result<()> {
+        let mut files = lock(&self.files);
+        let memory = clear_memory();
+        lock(&self.pending).lines = Vec::new();
+        drop(memory);
+        let result = files.clear();
+        lock(&self.pending).written = files.used();
+        result
+    }
+}
+
+impl Pending {
+    fn add(&mut self, entry: &QueryEntry) {
+        if self.limit == 0 {
+            return;
+        }
+        let before = self.lines.len();
+        if serde_json::to_writer(&mut self.lines, entry).is_err() {
+            self.lines.truncate(before);
+            return;
+        }
+        self.lines.push(b'\n');
+        if before == 0 {
+            self.first_id = entry.id;
+        } else if self.lines.len() as u64 > MAX_PENDING.min(self.limit / 4) {
+            // A slow disk loses log entries, never DNS service. All lines go to
+            // one file, which must stay a small part of the log.
+            self.lines.truncate(before);
+            self.lost += 1;
+        }
+    }
+}
+
+impl Files {
+    fn open(directory: PathBuf) -> Self {
+        let mut sizes: Vec<(u64, u64)> = fs::read_dir(&directory)
             .into_iter()
             .flatten()
             .flatten()
@@ -889,37 +1041,17 @@ impl DiskLog {
                 Some((id, entry.metadata().ok()?.len()))
             })
             .collect();
-        files.sort_unstable();
-        let mut log = Self {
-            directory,
-            limit: 0,
-            files: files.into(),
-            current: None,
-            buffer: Vec::new(),
-            buffer_first_id: 0,
-        };
-        log.set_limit(limit);
-        log
-    }
-
-    fn is_enabled(&self) -> bool {
-        self.limit > 0
-    }
-
-    fn set_limit(&mut self, limit: u64) {
-        self.flush();
-        self.limit = limit;
-        self.current = None;
-        self.enforce_limit();
+        sizes.sort_unstable();
+        Self { directory, limit: 0, sizes: sizes.into(), current: None }
     }
 
     fn used(&self) -> u64 {
-        self.files.iter().map(|(_, size)| size).sum::<u64>() + self.buffer.len() as u64
+        self.sizes.iter().map(|(_, size)| size).sum()
     }
 
     /// Ids must keep growing across restarts, even if the clock went back.
     fn last_id(&self) -> u64 {
-        let Some(&(first, _)) = self.files.back() else { return 0 };
+        let Some(&(first, _)) = self.sizes.back() else { return 0 };
         let mut last = None;
         let _ = File::open(segment_path(&self.directory, first)).and_then(|mut file| {
             let end = file.seek(SeekFrom::End(0))?;
@@ -933,57 +1065,52 @@ impl DiskLog {
         last.unwrap_or(first)
     }
 
-    fn write(&mut self, entry: &QueryEntry) {
-        if !self.is_enabled() {
-            return;
+    /// Writes whole lines and applies the limit. A limit of 0 means that the log
+    /// was turned off after these lines came.
+    fn append(&mut self, lines: Vec<u8>, first_id: u64, limit: u64) {
+        if limit > 0 {
+            self.limit = limit;
         }
-        if self.buffer.is_empty() {
-            self.buffer_first_id = entry.id;
+        if !lines.is_empty() {
+            self.write(lines, first_id);
         }
-        if serde_json::to_writer(&mut self.buffer, entry).is_ok() {
-            self.buffer.push(b'\n');
-        }
-        if self.buffer.len() >= WRITE_BUFFER {
-            self.flush();
+        self.enforce_limit();
+        if limit == 0 {
+            self.current = None;
         }
     }
 
-    fn flush(&mut self) {
-        if self.buffer.is_empty() {
-            return;
-        }
+    fn write(&mut self, mut lines: Vec<u8>, first_id: u64) {
         let segment_limit = self.limit / SEGMENTS;
-        if self.files.back().is_none_or(|(_, size)| *size >= segment_limit) {
+        if self.sizes.back().is_none_or(|(_, size)| *size >= segment_limit) {
             self.current = None;
-            self.files.push_back((self.buffer_first_id, 0));
+            self.sizes.push_back((first_id, 0));
         }
         if self.current.is_none()
-            && let Some(&(id, _)) = self.files.back()
+            && let Some(&(id, _)) = self.sizes.back()
         {
             let _ = tipiti_platform::files::create_private_directory(&self.directory);
             let path = segment_path(&self.directory, id);
             self.current = OpenOptions::new().create(true).read(true).append(true).open(path).ok();
             // Otherwise the first new entry would be lost together with that line.
             if self.current.as_mut().is_some_and(ends_inside_line) {
-                self.buffer.insert(0, b'\n');
+                lines.insert(0, b'\n');
             }
         }
         // A full disk loses log entries, never DNS service.
         if let Some(file) = &mut self.current
-            && file.write_all(&self.buffer).is_ok()
-            && let Some((_, size)) = self.files.back_mut()
+            && file.write_all(&lines).is_ok()
+            && let Some((_, size)) = self.sizes.back_mut()
         {
-            *size += self.buffer.len() as u64;
+            *size += lines.len() as u64;
         }
-        self.buffer.clear();
-        self.enforce_limit();
     }
 
     fn enforce_limit(&mut self) {
         // With the disk log off, existing files stay until the user clears the log.
-        while self.is_enabled() && self.used() > self.limit {
-            let Some((id, _)) = self.files.pop_front() else { return };
-            if self.files.is_empty() {
+        while self.limit > 0 && self.used() > self.limit {
+            let Some((id, _)) = self.sizes.pop_front() else { return };
+            if self.sizes.is_empty() {
                 self.current = None;
             }
             let _ = fs::remove_file(segment_path(&self.directory, id));
@@ -991,19 +1118,18 @@ impl DiskLog {
     }
 
     fn clear(&mut self) -> io::Result<()> {
-        self.buffer.clear();
         self.current = None;
-        while let Some(&(id, _)) = self.files.front() {
+        while let Some(&(id, _)) = self.sizes.front() {
             match fs::remove_file(segment_path(&self.directory, id)) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => self.files.pop_front(),
+                _ => self.sizes.pop_front(),
             };
         }
         Ok(())
     }
 
     fn segments(&self) -> Vec<(u64, PathBuf)> {
-        self.files.iter().map(|(id, _)| (*id, segment_path(&self.directory, *id))).collect()
+        self.sizes.iter().map(|(id, _)| (*id, segment_path(&self.directory, *id))).collect()
     }
 }
 
@@ -1160,6 +1286,20 @@ mod tests {
                 upstream: None,
                 detail: None,
             });
+            // As `write_disk_log` would do.
+            if lock(&self.journal.disk.pending).lines.len() >= WRITE_BUFFER {
+                self.journal.flush();
+            }
+        }
+
+        /// The domains in the files, oldest first.
+        fn on_disk(&self) -> Vec<String> {
+            let mut lines = Vec::new();
+            for (_, path) in self.journal.disk.segments() {
+                lines.extend(fs::read(path).unwrap());
+            }
+            let entries = serde_json::Deserializer::from_slice(&lines).into_iter::<QueryEntry>();
+            entries.map(|entry| entry.unwrap().domain).collect()
         }
 
         fn all(&self, filter: QueryFilter) -> Vec<String> {
@@ -1239,6 +1379,174 @@ mod tests {
         let size: u64 =
             fs::read_dir(&test.directory).unwrap().map(|f| f.unwrap().metadata().unwrap().len()).sum();
         assert!(size <= limit && size > limit / 2, "{size}");
+    }
+
+    #[test]
+    fn nothing_waits_for_a_write_and_the_order_stays() {
+        let test = TestJournal::new("during-write", |c| c.limits.log_disk = ByteSize::mib(1));
+        test.add("1.example", Outcome::Cached);
+        let mut used = test.journal.disk_used();
+        assert!(used > 0, "bytes of an entry that waits");
+        test.journal.disk.flush_with(|| {
+            // These would hang if they needed the lock of the files.
+            assert_eq!(test.journal.disk_used(), used, "bytes while they are written");
+            test.add("2.example", Outcome::Cached);
+            test.add("3.example", Outcome::Cached);
+            used = test.journal.disk_used();
+            test.journal.configure(&test.config);
+        });
+        assert_eq!(test.on_disk(), ["1.example"]);
+        assert_eq!(test.journal.disk_used(), used, "bytes on disk and of the entries that wait");
+        test.journal.flush();
+        assert_eq!(test.on_disk(), ["1.example", "2.example", "3.example"]);
+        assert_eq!(test.journal.disk_used(), used, "bytes on disk");
+    }
+
+    /// Runs `other` in a second thread while a flush is stuck, and lets the flush
+    /// end only after `other` had time to overtake it.
+    fn during_a_slow_write(test: &TestJournal, other: impl FnOnce() + Send) {
+        std::thread::scope(|scope| {
+            test.journal.disk.flush_with(|| {
+                let (sender, started) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    sender.send(()).unwrap();
+                    other();
+                });
+                started.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+        });
+    }
+
+    #[test]
+    fn a_flush_at_shutdown_waits_for_the_one_under_way() {
+        let test = TestJournal::new("shutdown", |c| c.limits.log_disk = ByteSize::mib(1));
+        test.add("1.example", Outcome::Cached);
+        during_a_slow_write(&test, || {
+            test.add("2.example", Outcome::Cached);
+            test.journal.flush();
+            assert_eq!(test.on_disk(), ["1.example", "2.example"], "on disk when the last flush returns");
+        });
+    }
+
+    #[test]
+    fn clearing_the_log_also_deletes_what_is_being_written() {
+        let test = TestJournal::new("clear-write", |c| c.limits.log_disk = ByteSize::mib(1));
+        test.add("1.example", Outcome::Cached);
+        during_a_slow_write(&test, || {
+            test.add("2.example", Outcome::Cached);
+            test.journal.clear().unwrap();
+        });
+        assert_eq!(test.all(QueryFilter::default()), [""; 0], "entries after clearing");
+        assert_eq!(fs::read_dir(&test.directory).unwrap().count(), 0, "files after clearing");
+        assert_eq!(test.journal.disk_used(), 0, "bytes used after clearing");
+        test.add("3.example", Outcome::Cached);
+        test.journal.flush();
+        assert_eq!(test.on_disk(), ["3.example"]);
+    }
+
+    #[test]
+    fn entries_that_wait_for_a_slow_disk_have_a_limit() {
+        let limit = 1 << 20;
+        for (log_disk, most) in [(limit, limit as usize / 4), (64 * limit, MAX_PENDING as usize)] {
+            let test = TestJournal::new(&format!("pending-{log_disk}"), |c| {
+                c.limits.log_disk = ByteSize(log_disk);
+            });
+            let long = "x".repeat(10_000);
+            let fitting = most / (line(&entry(unix_micros(), &format!("100.{long}"))).len());
+            test.journal.disk.write(&entry(1, "first.example"));
+            test.journal.disk.flush_with(|| {
+                for n in 0..fitting + 20 {
+                    test.journal.disk.write(&entry(unix_micros(), &format!("{:03}.{long}", n)));
+                    let waiting = lock(&test.journal.disk.pending).lines.len();
+                    assert!(waiting <= most, "{waiting} bytes wait | expected: at most {most}");
+                }
+                assert_eq!(lock(&test.journal.disk.pending).lost, 20, "entries without room");
+            });
+            test.journal.flush();
+            assert_eq!(lock(&test.journal.disk.pending).lost, 0, "lost entries after they were reported");
+            test.journal.disk.write(&entry(unix_micros(), "last.example"));
+            test.journal.flush();
+            let found = test.on_disk();
+            assert_eq!(found.len(), fitting + 2, "entries on disk, all but the lost ones");
+            assert_eq!((&*found[0], &*found[fitting + 1]), ("first.example", "last.example"));
+            // Larger than the limit, but alone.
+            test.journal.disk.write(&entry(unix_micros(), &"x".repeat(most)));
+            test.journal.flush();
+            assert_eq!(test.on_disk().last().map(String::len), Some(most), "bytes of the longest name");
+            assert!(test.journal.disk_used() <= log_disk);
+        }
+    }
+
+    #[test]
+    fn a_new_disk_limit_applies_at_the_next_flush() {
+        let mut test = TestJournal::new("new-limit", |c| c.limits.log_disk = ByteSize::mib(4));
+        let set = |test: &mut TestJournal, limit| {
+            test.config.limits.log_disk = limit;
+            test.journal.configure(&test.config);
+            test.journal.flush();
+        };
+        for n in 0..20_000 {
+            test.add(&format!("host{n}.example"), Outcome::Cached);
+        }
+        set(&mut test, ByteSize::mib(1));
+        let used = test.journal.disk_used();
+        assert!((1 << 19..=1 << 20).contains(&used), "{used} bytes used | expected: up to 1 MiB");
+        test.add("last.example", Outcome::Cached);
+        set(&mut test, ByteSize(0));
+        let kept = test.on_disk();
+        assert_eq!(kept.last().unwrap(), "last.example", "the newest entry from before the log was off");
+        test.add("off.example", Outcome::Cached);
+        test.journal.flush();
+        assert_eq!(test.on_disk(), kept, "files with the log off");
+        assert!(lock(&test.journal.disk.files).current.is_none(), "an open file with the log off");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_rests_until_there_is_something_to_write() {
+        let delay = Duration::from_secs(5);
+        let mut test = TestJournal::new("writer", |c| c.limits.log_disk = ByteSize::mib(1));
+        let writer = tokio::spawn(test.journal.clone().write_disk_log(delay));
+        // Returns the time until the disk has everything.
+        async fn time_to_write(test: &TestJournal) -> Duration {
+            let start = tokio::time::Instant::now();
+            loop {
+                let pending = lock(&test.journal.disk.pending).lines.len();
+                if pending == 0 && lock(&test.journal.disk.files).limit == test.config.limits.log_disk.0 {
+                    return start.elapsed();
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "{pending} bytes still wait after a minute"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        for _ in 0..2 {
+            tokio::time::sleep(3 * delay).await;
+            assert!(!test.directory.exists(), "the writer must not touch the disk without entries");
+        }
+        for name in ["1.example", "2.example"] {
+            test.add(name, Outcome::Cached);
+            let time = time_to_write(&test).await;
+            assert!(
+                (delay..delay * 2).contains(&time),
+                "{name} on disk after {time:?} | expected: {delay:?}"
+            );
+        }
+        assert_eq!(test.on_disk(), ["1.example", "2.example"]);
+
+        while lock(&test.journal.disk.pending).lines.len() < WRITE_BUFFER {
+            test.journal.disk.write(&entry(unix_micros(), &"x".repeat(1_000)));
+        }
+        let time = time_to_write(&test).await;
+        assert!(time < delay / 2, "a full buffer on disk after {time:?} | expected: at once");
+
+        test.config.limits.log_disk = ByteSize::mib(2);
+        test.journal.configure(&test.config);
+        let time = time_to_write(&test).await;
+        assert!(time < delay / 2, "a new limit applied after {time:?} | expected: at once");
+        writer.abort();
     }
 
     /// Numbers that look random but are the same in every run.
@@ -1551,7 +1859,7 @@ mod tests {
         for (end, separator) in [("", ""), ("{\"id\":6,\"ti", "\n")] {
             let before = [&whole[..], end.as_bytes()].concat();
             fs::write(&path, &before).unwrap();
-            let mut log = DiskLog::open(test.directory.clone(), 1 << 20);
+            let log = DiskLog::open(test.directory.clone(), 1 << 20);
             for (id, name) in [(7, "first.example"), (8, "second.example")] {
                 log.write(&entry(id, name));
                 log.flush();
