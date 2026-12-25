@@ -523,6 +523,14 @@ mod proxy {
             (&log["entries"][0]["domain"], &log["entries"][0]["kind"]),
             (&json!("sub.ads.example"), &json!("TLS"))
         );
+        // DNS and proxy entries belong to the same device, under its name.
+        daemon.resolve("good.example");
+        let log = daemon.api("GET", "/queries", None).json();
+        for kind in ["TLS", "A"] {
+            let entry = log["entries"].as_array().unwrap().iter().find(|entry| entry["kind"] == kind);
+            let entry = entry.unwrap_or_else(|| panic!("no entry of kind {kind}: {log}"));
+            assert_eq!(entry["device"], "Me", "device of the newest {kind} entry");
+        }
 
         let pem = daemon.api("GET", "/proxy/ca", None);
         assert!(pem.body.starts_with("-----BEGIN CERTIFICATE-----"), "{}", pem.body);
