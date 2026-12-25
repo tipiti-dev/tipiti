@@ -206,8 +206,9 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 shared.failures.store(Arc::new(services.apply(&shared, &settings).await));
             }
             ToProxy::BeginRules { generation, lists, inputs, resources } => {
-                pending.begin(generation, lists, &inputs, resources);
-                pending.reuse_or_ask(&shared);
+                if pending.begin(generation, lists, &inputs, resources) {
+                    pending.reuse_or_ask(&shared);
+                }
             }
             ToProxy::ListPart { generation, text } => pending.add_part(generation, &text),
             ToProxy::List { generation, text } => {
@@ -281,11 +282,17 @@ fn lock_resources(resources: &Resources) -> MutexGuard<'_, Option<Arc<str>>> {
 }
 
 impl PendingRules {
-    fn begin(&mut self, generation: u64, expected: usize, inputs: &str, resources: Option<String>) {
+    /// Expects the lists of a new set. Returns `false` for a set older than
+    /// the current one: the core may have queued it before it was cancelled.
+    fn begin(&mut self, generation: u64, expected: usize, inputs: &str, resources: Option<String>) -> bool {
+        if generation < self.generation {
+            return false;
+        }
         *self.latest.lock() = generation;
         let key = Some(saved::key(inputs, resources.as_deref()));
         let (latest, resources) = (self.latest.clone(), Arc::new(Mutex::new(resources.map(Arc::from))));
         *self = Self { latest, generation, expected, key, resources, ..Self::default() };
+        true
     }
 
     fn expects(&self, generation: u64) -> bool {
@@ -401,6 +408,18 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_set_that_arrives_late_is_ignored() {
+        let mut pending = PendingRules::default();
+        assert!(pending.begin(2, 1, "new", None));
+        assert!(!pending.begin(1, 1, "old", None), "the older set replaced the newer one");
+        assert!(!pending.finish_list(1, Some("/old.js".into())));
+        assert!(pending.finish_list(2, Some("/new.js".into())), "the newer set lost its list");
+        assert_eq!(pending.lists, ["/new.js"]);
+        assert!(pending.latest.is(2));
+        assert!(pending.begin(3, 1, "newest", None));
+    }
 
     #[test]
     fn reused_rules_release_the_resources_and_a_build_still_gets_them() {
