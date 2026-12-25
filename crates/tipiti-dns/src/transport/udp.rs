@@ -1,10 +1,8 @@
 use super::{Connector, TransportError, random, stream};
 use crate::wire::{HEADER, Name, Query, UDP_PAYLOAD};
-use std::{
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
-};
-use tokio::{net::UdpSocket, time::timeout};
+use std::{net::SocketAddr, time::Duration};
+use tipiti_platform::udp::query_socket;
+use tokio::time::timeout;
 
 /// UDP loses packets. Without a second try, one lost packet would cost the
 /// whole timeout when there is no other upstream to ask.
@@ -24,10 +22,7 @@ pub async fn exchange(connector: &Connector, query: &Query) -> Result<Vec<u8>, T
 /// Each query uses its own socket, so an attacker has to guess the source
 /// port as well as the id.
 pub async fn exchange_with(server: SocketAddr, query: &Query) -> Result<Vec<u8>, TransportError> {
-    let any: SocketAddr =
-        if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = UdpSocket::bind(any).await?;
-    socket.connect(server).await?;
+    let socket = query_socket(server)?;
     let id = random() as u16;
     let request = query.encode(id, false);
     socket.send(&request).await?;
@@ -59,6 +54,7 @@ pub async fn exchange_with(server: SocketAddr, query: &Query) -> Result<Vec<u8>,
 mod tests {
     use super::*;
     use crate::wire::{LocalData, qtype, rcode, write_local};
+    use tokio::net::UdpSocket;
 
     #[tokio::test]
     async fn a_lost_packet_is_sent_again() {

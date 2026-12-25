@@ -5,7 +5,7 @@ use quinn_udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io::{self, IoSliceMut},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use tokio::{io::Interest, net::UdpSocket};
 
@@ -121,6 +121,39 @@ impl ServerSocket {
     }
 }
 
+/// A socket connected to a DNS server. Its port is random, because a forged
+/// answer must match it. Must run inside a Tokio runtime.
+pub fn query_socket(server: SocketAddr) -> io::Result<UdpSocket> {
+    let any_port: SocketAddr =
+        if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    let socket = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(windows)]
+    randomize_port(&socket);
+    socket.set_nonblocking(true)?;
+    socket.bind(&any_port.into())?;
+    socket.connect(&server.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Windows hands out ports one after the other unless it is asked not to.
+#[cfg(windows)]
+fn randomize_port(socket: &Socket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SO_RANDOMIZE_PORT, SOL_SOCKET, setsockopt};
+    let on: i32 = 1;
+    // SAFETY: the socket is open, and the pointer and length describe `on`.
+    // An answer still has to match the id if a system lacks this option.
+    unsafe {
+        setsockopt(
+            socket.as_raw_socket() as _,
+            SOL_SOCKET,
+            SO_RANDOMIZE_PORT,
+            (&raw const on).cast(),
+            size_of::<i32>() as i32,
+        );
+    }
+}
+
 /// `quinn-udp` lets the kernel merge datagrams of one flow, which suits QUIC.
 /// Here every datagram is its own query and buffers hold only one.
 #[cfg(target_os = "linux")]
@@ -150,6 +183,22 @@ fn disable_coalescing(_: &UdpSocket, _: &UdpSocketState) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn query_sockets_have_random_ports() {
+        for server in ["127.0.0.1:53", "[::1]:53"] {
+            // Some containers have no IPv6.
+            let Ok(first) = query_socket(server.parse().unwrap()) else { continue };
+            let mut sockets = vec![first];
+            sockets.extend((1..50).map(|_| query_socket(server.parse().unwrap()).unwrap()));
+            let mut ports: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap().port()).collect();
+            let neighbours = ports.windows(2).filter(|pair| pair[0].abs_diff(pair[1]) <= 2).count();
+            assert!(neighbours < 5, "ports {ports:?} | expected: random, not one after the other");
+            ports.sort_unstable();
+            ports.dedup();
+            assert_eq!(ports.len(), sockets.len(), "every query has a port of its own");
+        }
+    }
 
     #[tokio::test]
     async fn wildcard_socket_replies_from_the_queried_address() {
