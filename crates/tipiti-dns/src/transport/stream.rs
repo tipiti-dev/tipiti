@@ -9,13 +9,26 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
-    time::timeout,
+    time::{Duration, Instant, timeout},
 };
 
-type Waiting = Arc<Mutex<Option<HashMap<u16, oneshot::Sender<Vec<u8>>>>>>;
+/// What an open connection waits for.
+#[derive(Default)]
+struct Unanswered {
+    queries: HashMap<u16, oneshot::Sender<Vec<u8>>>,
+    /// When the oldest query since the last answer was sent. Queries that were
+    /// given up count too, because they tell the same about the connection.
+    silent_since: Option<Instant>,
+}
+
+/// `None` when the connection is closed.
+type Waiting = Arc<Mutex<Option<Unanswered>>>;
 const QUEUE: usize = 64;
 /// Ids in flight on one connection; far more than one household needs.
 const MAX_PENDING: usize = 1024;
+/// A connection that owes an answer for this long gets no new queries. A lost
+/// path reports no error for many minutes.
+const MAX_SILENCE: Duration = Duration::from_secs(5);
 
 /// Handle to a running connection.
 #[derive(Clone)]
@@ -45,7 +58,7 @@ struct Pending<'a> {
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         if let Some(waiting) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-            waiting.remove(&self.id);
+            waiting.queries.remove(&self.id);
         }
     }
 }
@@ -68,7 +81,7 @@ impl Connection {
     fn start(stream: impl AsyncRead + AsyncWrite + Send + 'static) -> Self {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (outgoing, mut queue) = mpsc::channel::<Vec<u8>>(QUEUE);
-        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
+        let waiting: Waiting = Arc::new(Mutex::new(Some(Unanswered::default())));
         let shared = waiting.clone();
         tokio::spawn(async move {
             let write = async {
@@ -86,11 +99,12 @@ impl Connection {
                         break;
                     }
                     let id = u16::from_be_bytes([message[0], message[1]]);
-                    let sender = shared
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .as_mut()
-                        .and_then(|waiting| waiting.remove(&id));
+                    let sender =
+                        shared.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|waiting| {
+                            let sender = waiting.queries.remove(&id);
+                            waiting.silent_since = (!waiting.queries.is_empty()).then(Instant::now);
+                            sender
+                        });
                     if let Some(sender) = sender {
                         let _ = sender.send(message);
                     }
@@ -104,7 +118,9 @@ impl Connection {
     }
 
     fn is_open(&self) -> bool {
-        !self.outgoing.is_closed() && self.waiting.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_silent = |since: Instant| since.elapsed() >= MAX_SILENCE;
+        !self.outgoing.is_closed() && waiting.as_ref().is_some_and(|w| !w.silent_since.is_some_and(is_silent))
     }
 
     async fn exchange(&self, query: &Query, padded: bool) -> Result<Vec<u8>, TransportError> {
@@ -113,14 +129,15 @@ impl Connection {
         let id = {
             let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
             let waiting = waiting.as_mut().ok_or_else(closed)?;
-            if waiting.len() >= MAX_PENDING {
+            if waiting.queries.len() >= MAX_PENDING {
                 return Err(TransportError("too many queries on one connection".into()));
             }
             let mut id = super::random() as u16;
-            while waiting.contains_key(&id) {
+            while waiting.queries.contains_key(&id) {
                 id = id.wrapping_add(1);
             }
-            waiting.insert(id, sender);
+            waiting.queries.insert(id, sender);
+            waiting.silent_since.get_or_insert_with(Instant::now);
             id
         };
         let _pending = Pending { waiting: &self.waiting, id };
@@ -173,4 +190,61 @@ pub async fn exchange_once(
         return Err(TransportError("answer has the wrong id".into()));
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::qtype;
+    use tokio::time::sleep;
+
+    /// Sends a query and gives up after `patience`, as the resolver does.
+    async fn ask(connection: &Connection, patience: Duration) -> bool {
+        let query = Query::new("example.com".parse().unwrap(), qtype::A);
+        timeout(patience, connection.exchange(&query, false)).await.is_ok_and(|answer| answer.is_ok())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_stopped_answering_gets_no_new_queries() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(near);
+        // Answers the first query, then only takes them, like a lost path.
+        tokio::spawn(async move {
+            let query = read_frame(&mut far).await.unwrap();
+            far.write_all(&framed(&query)).await.unwrap();
+            while read_frame(&mut far).await.is_ok() {}
+        });
+        assert!(ask(&connection, MAX_SILENCE).await, "the first query is answered");
+        sleep(MAX_SILENCE * 2).await;
+        assert!(connection.is_open(), "a pause without queries is no silence");
+
+        let second = Duration::from_secs(1);
+        for n in 1..5 {
+            assert!(!ask(&connection, second).await, "query {n} is lost");
+            assert!(connection.is_open(), "too early to tell after {n} s");
+        }
+        assert!(!ask(&connection, second).await);
+        assert!(!connection.is_open(), "still open after {MAX_SILENCE:?} without an answer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_lost_query_does_not_condemn_a_connection_that_answers_others() {
+        let (near, mut far) = tokio::io::duplex(1 << 16);
+        let connection = Connection::start(near);
+        tokio::spawn(async move {
+            read_frame(&mut far).await.unwrap();
+            while let Ok(query) = read_frame(&mut far).await {
+                far.write_all(&framed(&query)).await.unwrap();
+            }
+        });
+        let answered = async {
+            for _ in 0..10 {
+                sleep(Duration::from_secs(1)).await;
+                assert!(ask(&connection, MAX_SILENCE).await);
+                assert!(connection.is_open(), "it just answered");
+            }
+        };
+        let (lost, ()) = tokio::join!(ask(&connection, MAX_SILENCE * 3), answered);
+        assert!(!lost, "the first query is never answered");
+    }
 }
