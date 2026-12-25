@@ -290,7 +290,15 @@ impl Upstreams {
             let share = if route.len() > 0 { left / 2 } else { left };
             let give_up = Instant::now() + share;
             match self
-                .ask_pool(&self.pools[index], query, client, limits, give_up, &mut blamed, &mut servfail)
+                .ask_pool(
+                    &self.pools[index],
+                    query,
+                    client,
+                    limits,
+                    (give_up, deadline),
+                    &mut blamed,
+                    &mut servfail,
+                )
                 .await
             {
                 PoolResult::Done(resolved) => result = Ok(resolved),
@@ -318,7 +326,7 @@ impl Upstreams {
         query: &Query,
         client: u64,
         limits: TtlLimits,
-        deadline: Instant,
+        (give_up, deadline): (Instant, Instant),
         blamed: &mut Vec<(Arc<Upstream>, Outcome)>,
         servfail: &mut Option<Resolved>,
     ) -> PoolResult {
@@ -366,10 +374,15 @@ impl Upstreams {
             let (index, result) = tokio::select! {
                 finished = finished => finished,
                 () = sleep_until(launch_at), if waiting.len() > 0 => continue,
-                () = sleep_until(deadline) => {
+                () = sleep_until(give_up) => {
                     for attempt in attempts {
                         attempt.upstream.note_error("timed out".into());
                         blamed.push((attempt.upstream, Outcome::Failure));
+                        if give_up < deadline {
+                            // On a slow link, the next query needs the connection
+                            // that this one has begun.
+                            tokio::spawn(timeout_at(deadline, attempt.future));
+                        }
                     }
                     return PoolResult::Exhausted;
                 }
@@ -380,8 +393,7 @@ impl Upstreams {
             let error = match result.map(|raw| judge(&raw, query, limits)) {
                 Ok(Judgement::Accept(answer)) => {
                     upstream.record(Outcome::Success { latency_us: micros(started) });
-                    // A slow handshake gets the whole time, not the share of this pool.
-                    finish_in_background(attempts, *query, Instant::now() + self.timeout);
+                    finish_in_background(attempts, *query, deadline);
                     return PoolResult::Done(Resolved { answer, upstream: upstream.url.clone() });
                 }
                 // An unvalidated answer from someone else would defeat the check.
@@ -761,6 +773,44 @@ mod tests {
         a.set(FAST);
         assert_eq!(timed().await, (Ok("fake1".into()), 10), "the fallback fails before a trial");
         assert_eq!(timed().await, (Ok("fake1".into()), 10), "the pool answers again");
+    }
+
+    /// An upstream that needs a handshake first. Like a real one, it has no
+    /// connection when the handshake is cancelled.
+    struct FakeHandshake {
+        takes: Duration,
+        is_connected: std::sync::atomic::AtomicBool,
+        server: FakeServer,
+    }
+
+    impl Exchange for FakeHandshake {
+        fn exchange<'a>(&'a self, query: &'a Query) -> BoxFuture<'a, Result<Vec<u8>, TransportError>> {
+            Box::pin(async move {
+                if !self.is_connected.load(Ordering::Relaxed) {
+                    tokio::time::sleep(self.takes).await;
+                    self.is_connected.store(true, Ordering::Relaxed);
+                }
+                self.server.exchange(query).await
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_link_connects_although_there_is_a_fallback() {
+        for takes in [2_600, 3_500, 4_500].map(Duration::from_millis) {
+            let server = FakeServer::new(1, FAST);
+            let mut upstreams =
+                pools(&[(Strategy::Hedged, &[&server], Some(1)), (Strategy::Hedged, &[&server], None)]);
+            for (n, pool) in upstreams.pools.iter_mut().enumerate() {
+                let exchange =
+                    FakeHandshake { takes, is_connected: Default::default(), server: server.clone() };
+                pool.members = vec![(Arc::new(Upstream::new(&format!("slow{n}"), Box::new(exchange))), 1)];
+            }
+            let _ = ask(&upstreams).await;
+            for n in 1..20 {
+                assert!(ask(&upstreams).await.is_ok(), "handshakes of {takes:?}: query {n} got no answer");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
