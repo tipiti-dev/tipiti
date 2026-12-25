@@ -144,9 +144,11 @@ impl Daemon {
             ),
         )
         .unwrap();
+        // A file cannot fill up and block the daemon as an unread pipe would.
+        let output = fs::File::create(directory.join("output.txt")).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_tipitid"))
             .args(["--config".into(), directory.join("tipiti.toml"), "--data".into(), directory.join("data")])
-            .stderr(Stdio::null())
+            .stderr(output)
             .spawn()
             .unwrap();
         let mut daemon = Self { child, directory, dns, panel, token: String::new() };
@@ -214,6 +216,10 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let output = fs::read_to_string(self.directory.join("output.txt")).unwrap_or_default();
+            eprintln!("output of the daemon:\n{output}");
+        }
         let _ = fs::remove_dir_all(&self.directory);
     }
 }
@@ -527,7 +533,13 @@ mod proxy {
         let pem = daemon.api("GET", "/proxy/ca", None);
         assert!(pem.body.starts_with("-----BEGIN CERTIFICATE-----"), "{}", pem.body);
         assert_eq!(daemon.api("POST", "/proxy/ca/rotate", None).status, 200);
-        assert_ne!(daemon.api("GET", "/proxy/ca", None).body, pem.body);
+        let rotated = daemon.api("GET", "/proxy/ca", None);
+        assert_eq!(rotated.status, 200, "{}", rotated.body);
+        assert_ne!(rotated.body, pem.body);
+        for leftover in ["next", "next.tmp"] {
+            let path = daemon.directory.join("data/proxy").join(leftover);
+            assert!(!path.exists(), "the rotation was confirmed before {leftover} was gone");
+        }
         let page = http(enroll, "GET", "/", &[], None);
         assert!(page.body.contains(proxy(&daemon)["ca"]["fingerprint"].as_str().unwrap()));
 
