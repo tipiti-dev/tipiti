@@ -75,6 +75,19 @@ impl Transport {
         Ok(Self { connector: Connector::new(url, addresses, resources), kind })
     }
 
+    /// How long the handshake will probably take that the next query has to
+    /// wait for. `None` when it can leave at once, or when nobody knows.
+    pub fn expected_handshake(&self) -> Option<Duration> {
+        let is_open = match &self.kind {
+            Kind::Udp => true,
+            Kind::Stream(shared) => shared.is_open(),
+            Kind::Https(shared) => shared.is_open(),
+            #[cfg(feature = "quic")]
+            Kind::Quic(shared) => shared.is_open(),
+        };
+        if is_open { None } else { self.connector.handshake() }
+    }
+
     /// Sends the query and returns the raw answer. Cancelling is safe.
     pub fn exchange<'a>(&'a self, query: &'a Query) -> Exchange<'a> {
         let connector = &self.connector;

@@ -147,9 +147,12 @@ async fn tls_reuses_its_connection_and_survives_a_close() {
         }
     });
     let transport = transport(&format!("tls://{HOST}:{port}"), &identity.resources(vec![]));
-    for _ in 0..6 {
+    assert_eq!(transport.expected_handshake(), None, "nobody knows before the first");
+    for n in 1..=6 {
         check(&transport).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let is_closed = n % 3 == 0;
+        assert_eq!(transport.expected_handshake().is_some(), is_closed, "handshake expected after query {n}");
     }
     assert_eq!(connections.load(Ordering::Relaxed), 2);
 }

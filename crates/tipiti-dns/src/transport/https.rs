@@ -46,6 +46,12 @@ pub struct Shared {
 }
 
 impl Shared {
+    /// No while someone else connects, too: that takes just as long.
+    pub fn is_open(&self) -> bool {
+        let is_open = |c: &Connection| !c.activity.closed.load(Ordering::Acquire);
+        self.current.try_lock().is_ok_and(|current| current.as_ref().is_some_and(is_open))
+    }
+
     fn request(&self, connector: &Connector, length: usize) -> Result<http::Request<()>, TransportError> {
         let mut request = match self.template.get() {
             Some(template) => http::Request::clone(template),
@@ -125,7 +131,7 @@ pub async fn exchange(
             match current.as_ref().filter(|c| !c.activity.closed.load(Ordering::Acquire)) {
                 Some(connection) => (connection.clone(), true),
                 None => {
-                    let connection = Box::pin(connect(connector)).await?;
+                    let connection = Box::pin(connector.measured(connect(connector))).await?;
                     *current = Some(connection.clone());
                     (connection, false)
                 }
