@@ -87,7 +87,44 @@ impl Link {
     }
 }
 
-/// Reads the next message of the core.
-pub async fn receive(reader: &mut OwnedReadHalf) -> io::Result<ToProxy> {
-    ipc::read(reader, ipc::MAX_TO_PROXY).await
+/// Reads the next message of the core. Fails when the core is gone.
+pub async fn receive(link: &Link, reader: &mut OwnedReadHalf) -> io::Result<ToProxy> {
+    tokio::select! {
+        message = ipc::read(reader, ipc::MAX_TO_PROXY) => message,
+        // The writer ends when the core is gone, and closes its half of the
+        // socket. On Windows the other half can then wait forever, while the
+        // system goes on calling it ready, which costs two CPU cores.
+        () = link.outgoing.closed() => Err(io::ErrorKind::BrokenPipe.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// On Windows this waited forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receiving_ends_after_the_writer_has_ended() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (link, mut reader) = Link::connect(port, "token".into()).await.unwrap();
+        let pause = Duration::from_millis(50);
+        // The proxy has waited for messages before.
+        assert!(timeout(pause, receive(&link, &mut reader)).await.is_err(), "nobody sent a message");
+        // Closing with unread data resets the connection, like a killed core.
+        let (core, _) = listener.accept().await.unwrap();
+        core.readable().await.unwrap();
+        drop(core);
+        // The proxy is busy and does not read, but its reports go on.
+        let lost = async {
+            while link.send(ToCore::Fatal("report".into())).await.is_ok() {
+                tokio::time::sleep(pause).await;
+            }
+            tokio::time::sleep(pause).await;
+        };
+        timeout(Duration::from_secs(10), lost).await.expect("the writer notices the lost connection");
+        let received = timeout(Duration::from_secs(5), receive(&link, &mut reader)).await;
+        assert!(received.expect("reading ends as well").is_err(), "nobody sent a message");
+    }
 }
