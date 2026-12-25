@@ -18,7 +18,7 @@ mod state;
 mod upkeep;
 
 use aws_lc_rs::hmac;
-use ipc::{Bootstrap, Settings, ToCore, ToProxy};
+use ipc::{Bootstrap, Report, Settings, ToCore, ToProxy};
 use link::Link;
 use saved::SavedRules;
 use state::Shared;
@@ -129,6 +129,15 @@ impl Services {
     }
 }
 
+/// The message of this second: a report if it differs from the last one.
+fn sign_of_life(last: &mut Option<Report>, report: Report) -> ToCore {
+    if last.as_ref() == Some(&report) {
+        return ToCore::Alive;
+    }
+    *last = Some(report.clone());
+    ToCore::Status(Box::new(report))
+}
+
 /// Runs until the core goes away.
 pub async fn run(bootstrap: Bootstrap) -> Result<(), String> {
     run_with_roots(bootstrap, state::public_roots()).await
@@ -177,8 +186,10 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
     let reporter = shared.clone();
     tokio::spawn(async move {
         let mut upkeep = upkeep::Upkeep::default();
+        // One process serves one connection, so a new core gets a full report.
+        let mut last = None;
         for count in 0u64.. {
-            if reporter.link.send(ToCore::Status(Box::new(reporter.report()))).await.is_err() {
+            if reporter.link.send(sign_of_life(&mut last, reporter.report())).await.is_err() {
                 return;
             }
             // The intermediate certificate ends once a year, and this process
@@ -414,6 +425,21 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_is_sent_first_and_when_it_changed() {
+        let mut last = None;
+        let idle = Report { pid: 7, ..Report::default() };
+        let busy = Report { connections: 1, ..idle.clone() };
+        let sent = [&idle, &idle, &idle, &busy, &busy, &idle].map(|report| {
+            match sign_of_life(&mut last, report.clone()) {
+                ToCore::Status(sent) => Some(sent.connections),
+                ToCore::Alive => None,
+                other => panic!("expected: Status or Alive | received: {other:?}"),
+            }
+        });
+        assert_eq!(sent, [Some(0), None, None, Some(1), None, Some(0)]);
+    }
 
     #[test]
     fn an_older_set_that_arrives_late_is_ignored() {

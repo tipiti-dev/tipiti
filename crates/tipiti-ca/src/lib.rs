@@ -55,6 +55,7 @@ pub struct Authority {
     /// Kept in memory, so that what devices and the core see changes only
     /// when a new authority is in use.
     root_pem: String,
+    fingerprint: String,
     root_expires: OffsetDateTime,
     intermediate: CertificateDer<'static>,
     intermediate_expires: OffsetDateTime,
@@ -75,6 +76,12 @@ fn read_certificate(path: &Path) -> Result<(CertificateDer<'static>, OffsetDateT
     let (_, parsed) = x509_parser::parse_x509_certificate(&der).map_err(|e| invalid(e.to_string()))?;
     let expires = parsed.validity().not_after.to_datetime();
     Ok((der, expires))
+}
+
+/// SHA-256 as devices show it: `AB:CD:...`.
+fn fingerprint(certificate: &[u8]) -> String {
+    let hash = digest::digest(&digest::SHA256, certificate);
+    hash.as_ref().iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
 }
 
 fn ca_params(name: String, path_length: u8, lifetime: Duration) -> CertificateParams {
@@ -116,6 +123,7 @@ impl Authority {
         let key = KeyPair::from_pem(&key).map_err(failed("the issuer"))?;
         Ok(Self {
             directory: directory.to_owned(),
+            fingerprint: fingerprint(&root),
             root,
             root_pem,
             root_expires,
@@ -204,10 +212,9 @@ impl Authority {
         self.root_pem.clone()
     }
 
-    /// SHA-256 of the root as devices show it: `AB:CD:...`.
+    /// Fingerprint of the root.
     pub fn fingerprint(&self) -> String {
-        let hash = digest::digest(&digest::SHA256, &self.root);
-        hash.as_ref().iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+        self.fingerprint.clone()
     }
 
     pub fn root_expires(&self) -> i64 {

@@ -27,7 +27,7 @@ use tipiti_protocol::{
     config::{ConfigIssue, Profile, TlsMode, UpstreamDetail, is_host_name},
     net::format_mac,
 };
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, Notify, broadcast};
 
 const INTERFACE_INTERVAL: Duration = Duration::from_secs(15);
 const NEIGHBOR_INTERVAL: Duration = Duration::from_secs(30);
@@ -80,6 +80,8 @@ pub struct App {
     pub auth: Arc<Auth>,
     panel: OnceLock<Arc<Panel<App>>>,
     slots: Arc<TcpSlots>,
+    /// Wakes the periodic work that rests while its feature is off.
+    configured: Notify,
     started: Instant,
 }
 
@@ -148,6 +150,7 @@ impl App {
             auth: Arc::new(auth),
             panel: OnceLock::new(),
             slots: Arc::default(),
+            configured: Notify::new(),
             started: Instant::now(),
             paths,
         });
@@ -283,6 +286,7 @@ impl App {
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
         write(&self.document, Arc::new(new));
+        self.configured.notify_waiters();
         // Compiles or downloads whatever the new settings need.
         self.lists.wake();
         let mut warnings: Vec<_> = self.listener_warnings();
@@ -320,17 +324,14 @@ impl App {
 
         let app = self.clone();
         tokio::spawn(async move {
-            loop {
-                // The table is read only when a device is matched by MAC address.
-                if app.resolver.filter().policy.needs_mac() {
-                    if let Ok(table) = tokio::task::spawn_blocking(neighbors::table).await {
-                        app.resolver.set_neighbors(table);
-                    }
-                    tokio::time::sleep(NEIGHBOR_INTERVAL).await;
-                } else {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+            // The table is read only when a device is matched by MAC address.
+            let is_needed = || app.resolver.filter().policy.needs_mac();
+            let read = || async {
+                if let Ok(table) = tokio::task::spawn_blocking(neighbors::table).await {
+                    app.resolver.set_neighbors(table);
                 }
-            }
+            };
+            repeat_while_needed(&app.configured, NEIGHBOR_INTERVAL, is_needed, read).await;
         });
 
         let app = self.clone();
@@ -424,6 +425,26 @@ impl App {
             warnings.push("Filtering is turned off".into());
         }
         warnings
+    }
+}
+
+/// Does `work` every `interval`. While it is not needed, waits for a change of
+/// the configuration instead of asking again and again.
+async fn repeat_while_needed<F: Future<Output = ()>>(
+    configured: &Notify,
+    interval: Duration,
+    is_needed: impl Fn() -> bool,
+    work: impl Fn() -> F,
+) {
+    loop {
+        // Before the check, so that no change in between is missed.
+        let changed = configured.notified();
+        if is_needed() {
+            work().await;
+            tokio::time::sleep(interval).await;
+        } else {
+            changed.await;
+        }
     }
 }
 
@@ -687,5 +708,39 @@ pub fn default_paths() -> Paths {
         panel: from_env("TIPITI_PANEL").or_else(|| cfg!(unix).then(|| "/usr/share/tipiti/panel".into())),
         proxy: from_env("TIPITI_PROXY_DATA"),
         cache: from_env("TIPITI_CACHE"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn periodic_work_rests_until_the_configuration_needs_it() {
+        let (configured, is_needed) = (Notify::new(), AtomicBool::new(false));
+        let (checks, runs) = (AtomicU32::new(0), AtomicU32::new(0));
+        let needed = || {
+            checks.fetch_add(1, Ordering::Relaxed);
+            is_needed.load(Ordering::Relaxed)
+        };
+        let work = || async {
+            runs.fetch_add(1, Ordering::Relaxed);
+        };
+        let counts = || (checks.load(Ordering::Relaxed), runs.load(Ordering::Relaxed));
+        let test = async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert_eq!(counts(), (1, 0), "checks and runs in an hour in which it is not needed");
+            is_needed.store(true, Ordering::Relaxed);
+            configured.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(counts(), (2, 1), "it starts with the change");
+            tokio::time::sleep(NEIGHBOR_INTERVAL * 3).await;
+            assert_eq!(counts(), (5, 4), "it repeats");
+        };
+        tokio::select! {
+            () = repeat_while_needed(&configured, NEIGHBOR_INTERVAL, needed, work) => {}
+            () = test => {}
+        }
     }
 }

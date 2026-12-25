@@ -123,8 +123,11 @@ pub enum ToCore {
         rule: String,
         url: Option<String>,
     },
-    /// Sent every second; silence means that the proxy hangs.
+    /// The first sign of life, and later ones when something in it changed.
     Status(Box<Report>),
+    /// The report is still the same. This or `Status` comes every second;
+    /// silence means that the proxy hangs.
+    Alive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

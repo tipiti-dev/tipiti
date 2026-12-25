@@ -165,7 +165,8 @@ mod linux {
                 .stdin(Stdio::from(OwnedFd::from(theirs)))
                 .spawn()
                 .map_err(failed)?;
-            let (mut reader, mut writer) = UnixStream::from_std(ours).map_err(failed)?.into_split();
+            let (reader, mut writer) = UnixStream::from_std(ours).map_err(failed)?.into_split();
+            let mut reader = ipc::buffered(reader);
             let (sender, mut requests) = tokio::sync::mpsc::channel::<Request>(16);
             tokio::spawn(async move {
                 while let Ok(request) = ipc::read(&mut reader, MAX_MESSAGE).await {

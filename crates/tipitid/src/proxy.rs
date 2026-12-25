@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tipiti_dns::Resolver;
-use tipiti_platform::firewall::{DeviceRule, Plan};
+use tipiti_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
 use tipiti_policy::Action as PolicyAction;
 use tipiti_protocol::{
     api::{Outcome, PassthroughPair, ProxyStatus, Reason},
@@ -37,13 +37,11 @@ use tokio::{
 pub const IS_BUILT: bool = true;
 
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-/// A proxy that is silent for this long gets no more redirected traffic ...
-const STALE: Duration = Duration::from_secs(3);
+/// Every sign of life of the proxy renews the redirection, so the rules expire
+/// when a proxy is silent for this long ...
+const STALE: Duration = Duration::from_secs(EXPIRY_SECONDS as u64);
 /// ... and after this long it is replaced.
 const HUNG: Duration = Duration::from_secs(10);
-/// How often redirection is renewed. With `STALE` and the expiry of the rules,
-/// a frozen proxy costs devices less than ten seconds.
-const RENEWAL: Duration = Duration::from_secs(1);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 
@@ -85,7 +83,10 @@ pub fn run_process() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the runtime: {e}"))?;
-    runtime.block_on(tipiti_proxy::run(bootstrap))
+    // A task shares a thread with the connections that wait for its answers.
+    // Directly in `block_on`, each answer would wake one more thread.
+    let run = async { tokio::spawn(tipiti_proxy::run(bootstrap)).await };
+    runtime.block_on(run).map_err(|e| format!("the proxy failed: {e}"))?
 }
 
 /// Starts and stops the process, directly or through the supervisor.
@@ -117,7 +118,8 @@ impl Launcher {
         let failed = |e: std::io::Error| format!("cannot reach the supervisor: {e}");
         let stream = StdStream::from(std::io::stdin().as_fd().try_clone_to_owned().map_err(failed)?);
         stream.set_nonblocking(true).map_err(failed)?;
-        let (mut reader, mut writer) = tokio::net::UnixStream::from_std(stream).map_err(failed)?.into_split();
+        let (reader, mut writer) = tokio::net::UnixStream::from_std(stream).map_err(failed)?.into_split();
+        let mut reader = ipc::buffered(reader);
         use crate::supervisor::Event;
         let Event::Ready(abilities) =
             ipc::read(&mut reader, crate::supervisor::MAX_MESSAGE).await.map_err(failed)?
@@ -608,14 +610,21 @@ impl ProxyModule {
         let mut offer: Option<oneshot::Sender<()>> = None;
         self.rules_changed.notify_one();
         let mut last_report = Instant::now();
-        let mut ticks = tokio::time::interval(RENEWAL);
         loop {
+            let limit = if lock(&self.state).redirecting { STALE } else { HUNG };
             tokio::select! {
                 message = incoming.recv() => match message {
                     Some(ToCore::Status(report)) => {
                         last_report = Instant::now();
-                        let mut state = lock(&self.state);
-                        (state.report, state.connected, state.error) = (*report, true, None);
+                        {
+                            let mut state = lock(&self.state);
+                            (state.report, state.connected, state.error) = (*report, true, None);
+                        }
+                        self.renew_redirect(current.redirect.as_ref());
+                    }
+                    Some(ToCore::Alive) => {
+                        last_report = Instant::now();
+                        self.renew_redirect(current.redirect.as_ref());
                     }
                     Some(ToCore::Fatal(error)) => return Err(format!("the proxy cannot work: {error}")),
                     Some(ToCore::SendRules { generation: wanted }) => {
@@ -656,22 +665,23 @@ impl ProxyModule {
                         sent_rules = Some(new);
                     }
                 }
-                _ = ticks.tick() => {
-                    let silence = last_report.elapsed();
-                    if silence > HUNG {
+                () = tokio::time::sleep_until((last_report + limit).into()) => {
+                    if last_report.elapsed() >= HUNG {
                         return Err("the proxy process stopped responding".into());
                     }
-                    let is_ready = lock(&self.state).connected && silence < STALE;
-                    let plan = current.redirect.as_ref().filter(|_| is_ready);
-                    if let Some(plan) = plan {
-                        self.launcher.redirect(Some(plan));
-                    } else {
-                        self.launcher.forget_redirect();
-                    }
-                    lock(&self.state).redirecting = plan.is_some();
+                    self.renew_redirect(None);
                 }
             }
         }
+    }
+
+    /// Renews the redirection, or remembers that it expired.
+    fn renew_redirect(&self, plan: Option<&Plan>) {
+        match plan {
+            Some(plan) => self.launcher.redirect(Some(plan)),
+            None => self.launcher.forget_redirect(),
+        }
+        lock(&self.state).redirecting = plan.is_some();
     }
 
     fn handle(self: &Arc<Self>, message: ToCore, outgoing: &mpsc::Sender<ToProxy>) {
@@ -694,7 +704,11 @@ impl ProxyModule {
                 let reason = Some(Reason { lists: vec!["url".into()], rule });
                 self.log(client, host, ProxyKind::Http, Outcome::Blocked, 0, reason, url);
             }
-            ToCore::Hello { .. } | ToCore::Status(_) | ToCore::Fatal(_) | ToCore::SendRules { .. } => {}
+            ToCore::Hello { .. }
+            | ToCore::Status(_)
+            | ToCore::Alive
+            | ToCore::Fatal(_)
+            | ToCore::SendRules { .. } => {}
         }
     }
 
@@ -1000,6 +1014,68 @@ mod tests {
         assert_eq!(launcher.redirect_result(), Some(Ok(())));
         launcher.forget_redirect();
         assert_eq!(launcher.redirect_result(), None, "after the rules expired");
+    }
+
+    /// The next request to the supervisor, and when it came.
+    #[cfg(target_os = "linux")]
+    async fn next_request(received: &mut mpsc::Receiver<Request>) -> (Request, Instant) {
+        let request = timeout(Duration::from_secs(20), received.recv()).await;
+        (request.expect("a request within 20 s").unwrap(), Instant::now())
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn each_sign_of_life_renews_the_redirection_until_the_proxy_hangs() {
+        let directory = std::env::temp_dir().join(format!("tipitid-signs-{}", std::process::id()));
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.transparent.enabled = true;
+        config.transparent.interfaces = vec!["br-lan".into()];
+        let journal = Journal::new(directory.join("log"), &config);
+        let policy = tipiti_policy::PolicyEngine::new(&config);
+        let rules = policy.domain_rules(Arc::default());
+        let filter = tipiti_dns::Filter { policy, rules, enabled: true };
+        let resources = tipiti_dns::Resources::new(Vec::new(), tipiti_dns::Resources::public_roots());
+        let resolver = Resolver::new(&config, &resources, filter, journal.clone()).unwrap();
+        let (requests, mut received) = mpsc::channel(16);
+        let answer = Arc::new(Mutex::new(None));
+        let launcher = Launcher::Supervised {
+            abilities: Abilities { isolated_ca: true, firewall: true },
+            requests,
+            exit: Arc::default(),
+            redirect: answer.clone(),
+        };
+        let module = ProxyModule::new(launcher, resolver, journal, &directory);
+        module.configure(&config, &[]);
+        let lists = Arc::new(Lists::open(directory.join("lists")).unwrap());
+        let settings = Arc::new(config);
+        let running = tokio::spawn(module.clone().run(lists, move || settings.clone()));
+        let _stop = AbortOnDrop(running);
+
+        let (Request::StartProxy { port, token, .. }, _) = next_request(&mut received).await else {
+            panic!("expected: StartProxy first");
+        };
+        let mut proxy = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        ipc::write(&mut proxy, &ToCore::Hello { token }).await.unwrap();
+        let report = Report { pid: std::process::id(), rules: 3, ..Report::default() };
+        ipc::write(&mut proxy, &ToCore::Status(Box::new(report))).await.unwrap();
+        assert!(matches!(next_request(&mut received).await.0, Request::Redirect(_)));
+        *lock(&answer) = Some(Ok(()));
+        ipc::write(&mut proxy, &ToCore::Alive).await.unwrap();
+        let (renewal, renewed) = next_request(&mut received).await;
+        assert!(matches!(renewal, Request::Redirect(_)), "expected: Redirect | received: {renewal:?}");
+        let status = module.status();
+        assert_eq!((status.running, status.rules, status.transparent), (true, 3, true), "the report stays");
+
+        // From here on the proxy hangs: nothing renews the rules any more.
+        sleep(STALE + Duration::from_millis(500)).await;
+        assert!(!module.status().transparent, "the panel says that the redirection still works");
+        let (request, ended) = next_request(&mut received).await;
+        assert!(matches!(request, Request::StopRedirect), "expected: StopRedirect | received: {request:?}");
+        let silence = (ended - renewed).as_secs_f32();
+        assert!((9.5..12.0).contains(&silence), "replaced after {silence} s | expected: 10");
+        assert!(matches!(next_request(&mut received).await.0, Request::StopProxy));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
