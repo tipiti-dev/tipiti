@@ -4,10 +4,11 @@ use crate::{
     ipc::{Report, Settings},
     link::Link,
     saved::SavedRules,
+    sessions::OriginSessions,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use aws_lc_rs::hmac;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use std::{
     collections::HashMap,
     net::IpAddr,
@@ -31,6 +32,9 @@ use tipiti_protocol::{
 const HARD_LIMIT_FACTOR: u32 = 4;
 /// Connections every client may have, whatever the limit for all is.
 const MIN_PER_CLIENT: u32 = 16;
+/// Hosts to which new connections can skip the certificates. Each needs up to
+/// about 10 KB.
+const ORIGIN_SESSIONS: usize = 128;
 /// Phones keep push connections silent for almost half an hour.
 const IDLE: Duration = Duration::from_secs(30 * 60);
 
@@ -65,7 +69,7 @@ pub fn origin_tls(roots: RootCertStore) -> Arc<ClientConfig> {
         .unwrap_or_else(|_| unreachable!("aws-lc-rs supports the default TLS versions"))
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.resumption = rustls::client::Resumption::in_memory_sessions(128);
+    config.resumption = Resumption::store(Arc::new(OriginSessions::new(ORIGIN_SESSIONS)));
     Arc::new(config)
 }
 

@@ -26,6 +26,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   that listen only locally.
 - **Invalid origin certificates**: Tipiti connects to the origin first. If the certificate is not valid, it passes the
   connection through, and the browser shows the original error.
+- **TLS sessions with origins** are kept in memory for the 128 hosts used last, with 256 tickets for all of them together.
+  All inspected devices share them, so a site can tell by a ticket that two connections come through the same proxy, even
+  if they belong to two devices. The common public address shows the same in most homes, and a store for each device would
+  need more memory and more full handshakes. A TLS 1.3 ticket is used once, as RFC 8446 recommends.
 - **A blocked name is blocked in the proxy too**, whatever the device's level, because the proxy resolves names for it.
 - **Domain sets** store 64-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
   so a domain takes about 8 bytes in most sets and 7 in large ones.
