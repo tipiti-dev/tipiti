@@ -109,5 +109,7 @@ jobs:
           sudo apt-get install -y -q musl-tools
           rustup target add "$TARGET"
           cargo build --release --locked -p tipitid --no-default-features --target "$TARGET"
+      - name: The relocations are packed
+        run: packaging/test-relocations.sh "target/$TARGET/release/tipitid"
       - name: The service boots, upgrades, reloads and recovers
         run: packaging/openwrt/test-service.sh "target/$TARGET/release/tipitid"
