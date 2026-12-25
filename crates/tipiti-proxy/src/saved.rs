@@ -19,6 +19,10 @@ use std::{
 use tipiti_filter::url::{RulesKey, Scriptlet, UrlEngine};
 use tipiti_platform::files;
 
+/// Raise this when the same lists give other rules than before, so that files
+/// from the same program version are not used any more.
+const REVISION: &str = "2";
+
 pub struct SavedRules {
     directory: PathBuf,
     in_use: Mutex<()>,
@@ -35,6 +39,7 @@ pub fn key(inputs: &str, resources: Option<&str>) -> RulesKey {
         hash.update(part.as_bytes());
     };
     add(env!("CARGO_PKG_VERSION"));
+    add(REVISION);
     add(inputs);
     add(if resources.is_some() { "resources" } else { "" });
     add(resources.unwrap_or_default());
