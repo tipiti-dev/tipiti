@@ -353,8 +353,12 @@ fn redirect_plan(config: &Config) -> Option<Plan> {
         }
     }
     rules.sort_by_key(|(order, _)| *order);
+    // `nft` refuses to delete the same element twice, which every renewal would do.
+    let mut interfaces = config.transparent.interfaces.clone();
+    interfaces.sort_unstable();
+    interfaces.dedup();
     Some(Plan {
-        interfaces: config.transparent.interfaces.clone(),
+        interfaces,
         port: config.transparent.port,
         rules: rules.into_iter().map(|(_, rule)| rule).collect(),
         others: config.proxy.default_level != Level::Dns,
@@ -1002,6 +1006,14 @@ mod tests {
         assert_eq!(wanted(&config, &[], true).unwrap().settings.transparent.len(), 2);
         config.proxy.enabled = false;
         assert_eq!(wanted(&config, &[], true), None);
+    }
+
+    #[test]
+    fn an_interface_that_is_listed_twice_counts_once() {
+        let mut config = Config::default();
+        config.transparent.enabled = true;
+        config.transparent.interfaces = ["br-lan", "br-guest", "br-lan"].map(String::from).into();
+        assert_eq!(redirect_plan(&config).unwrap().interfaces, ["br-guest", "br-lan"]);
     }
 
     #[test]
