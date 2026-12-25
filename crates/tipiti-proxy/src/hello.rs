@@ -1,5 +1,6 @@
 //! Reads the server name from a TLS ClientHello before anything is decrypted.
 
+use crate::relay::Direct;
 use bytes::{Buf, Bytes};
 use std::{
     io,
@@ -9,6 +10,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    net::TcpStream,
     time::{Instant, timeout_at},
 };
 
@@ -131,7 +133,23 @@ pub struct Rewind<S> {
 
 impl<S> Rewind<S> {
     pub fn new(stream: S) -> Self {
-        Self { head: Bytes::new(), stream }
+        Self::with_head(Bytes::new(), stream)
+    }
+
+    /// `head` comes before everything that the stream still receives.
+    pub fn with_head(head: Bytes, stream: S) -> Self {
+        // Even an empty part of a buffer would keep all of it.
+        let head = if head.is_empty() { Bytes::new() } else { head };
+        Self { head, stream }
+    }
+}
+
+impl<S: Direct> Direct for Rewind<S> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        self.stream.tcp().filter(|_| self.head.is_empty())
+    }
+    fn touch(&self) {
+        self.stream.touch();
     }
 }
 
@@ -200,6 +218,7 @@ pub(crate) mod tests {
     use super::*;
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
     use std::sync::Arc;
+    use tokio::net::TcpListener;
 
     /// A real ClientHello from rustls.
     pub fn client_hello(name: &str, alpn: &[&[u8]]) -> Vec<u8> {
@@ -314,5 +333,25 @@ pub(crate) mod tests {
             stream.read_to_end(&mut all).await.unwrap();
             assert_eq!(all, [&sent[..], b"after"].concat());
         }
+    }
+
+    #[test]
+    fn an_empty_head_does_not_keep_the_buffer_it_is_from() {
+        let mut buffer = Bytes::from(vec![1; 8192]);
+        let end = buffer.split_off(8192);
+        let _stream = Rewind::with_head(end, ());
+        assert!(buffer.is_unique(), "8192 bytes stay allocated for an empty head");
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_direct_only_after_its_head_was_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let mut stream = Rewind::with_head(Bytes::from_static(b"head"), stream);
+        let mut received = [0; 3];
+        stream.read_exact(&mut received).await.unwrap();
+        assert!(stream.tcp().is_none(), "the last byte of the head would be skipped");
+        stream.read_exact(&mut received[..1]).await.unwrap();
+        assert!(stream.tcp().is_some(), "nothing is left to read before the connection itself");
     }
 }

@@ -5,7 +5,7 @@ use crate::{
     hello::{self, ClientHello, Rewind},
     ipc::{Action, Decision, ToCore},
     origin::{self, Body, Origin, Target},
-    relay::relay,
+    relay::{Direct, relay},
     state::{Held, Shared, Slot},
 };
 use hyper::{
@@ -144,10 +144,12 @@ async fn connect(context: Context, request: Request<Incoming>) -> Response<Body>
     }
     tokio::spawn(async move {
         let work = async {
-            if let Ok(upgraded) = hyper::upgrade::on(request).await {
-                let _ =
-                    tunnel(&context, TokioIo::new(upgraded), &host, port, Some(decision), Vec::new()).await;
-            }
+            let Ok(upgraded) = hyper::upgrade::on(request).await else { return };
+            // Without `hyper` in between, the relay can use the connection
+            // itself. This is the type that `explicit` serves.
+            let Ok(parts) = upgraded.downcast::<TokioIo<Watched<TcpStream>>>() else { return };
+            let stream = Rewind::with_head(parts.read_buf, parts.io.into_inner());
+            let _ = tunnel(&context, stream, &host, port, Some(decision), Vec::new()).await;
         };
         context.held.clone().run(work).await;
     });
@@ -183,7 +185,7 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
 /// it was already made. `fixed` are addresses that override name resolution.
 async fn tunnel(
     context: &Context,
-    stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    stream: impl AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static,
     host: &str,
     port: u16,
     decided: Option<Decision>,
@@ -220,7 +222,7 @@ async fn tunnel(
 /// Copies bytes without looking at them.
 async fn pass(
     context: &Context,
-    mut stream: Rewind<impl AsyncRead + AsyncWrite + Unpin>,
+    mut stream: Rewind<impl AsyncRead + AsyncWrite + Direct + Unpin>,
     addresses: &[IpAddr],
     port: u16,
 ) -> io::Result<()> {
@@ -257,7 +259,7 @@ pub fn server_config(
 
 async fn inspect(
     context: &Context,
-    stream: Rewind<impl AsyncRead + AsyncWrite + Send + Unpin + 'static>,
+    stream: Rewind<impl AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>,
     hello: &ClientHello,
     name: String,
     addresses: Vec<IpAddr>,

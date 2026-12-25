@@ -7,6 +7,10 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+# Helpers for the tests of other crates.
+test-util = []
+
 [dependencies]
 if-addrs.workspace = true
 quinn-udp.workspace = true

@@ -8,6 +8,7 @@ pub mod interfaces;
 pub mod listen;
 pub mod memory;
 pub mod neighbors;
+pub mod pipe;
 pub mod privileges;
 pub mod redirect;
 pub mod udp;

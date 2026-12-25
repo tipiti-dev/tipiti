@@ -1,7 +1,12 @@
 //! Copies bytes between two connections. Most tunnels are idle most of the
 //! time, so the buffer belongs to the thread, and a connection holds memory
 //! only for data that the other side does not take yet.
+//!
+//! Bulk data between two plain TCP connections stays in the kernel where the
+//! system can do that.
 
+use hyper::upgrade::Upgraded;
+use hyper_util::rt::TokioIo;
 use std::{
     cell::Cell,
     future::poll_fn,
@@ -9,8 +14,13 @@ use std::{
     pin::Pin,
     task::{Context, Poll, ready},
 };
+use tipiti_platform::{
+    activity::Watched,
+    pipe::{self, Drained, InTransit},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
     task::coop::poll_proceed,
 };
 
@@ -21,6 +31,36 @@ thread_local! {
     /// Taken out while in use. A stream that itself contains a relay finds
     /// nothing here and gets a buffer of its own.
     static SPARE: Cell<Option<Box<[u8]>>> = const { Cell::new(None) };
+}
+
+/// Streams that may be a plain TCP connection underneath.
+pub trait Direct {
+    /// The connection, if nothing else holds or changes its data.
+    fn tcp(&self) -> Option<&TcpStream>;
+    /// Records that data moved past this stream.
+    fn touch(&self) {}
+}
+
+impl Direct for TcpStream {
+    fn tcp(&self) -> Option<&TcpStream> {
+        Some(self)
+    }
+}
+
+impl<S: Direct> Direct for Watched<S> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        self.get_ref().tcp()
+    }
+    fn touch(&self) {
+        Watched::touch(self);
+    }
+}
+
+/// The data may be encrypted, and `hyper` may still hold some.
+impl Direct for TokioIo<Upgraded> {
+    fn tcp(&self) -> Option<&TcpStream> {
+        None
+    }
 }
 
 fn retry<T>(mut attempt: impl FnMut() -> Poll<io::Result<T>>) -> Poll<io::Result<T>> {
@@ -58,8 +98,15 @@ fn write(
 /// The way from one side to the other.
 #[derive(Default)]
 struct Direction {
-    /// Data that the writer did not take, at most `BUFFER` bytes.
+    /// Data that the writer did not take, at most `BUFFER` bytes unless the
+    /// kernel gave back what was in transit.
     unsent: Vec<u8>,
+    /// Later data that is still in the kernel.
+    in_transit: Option<InTransit>,
+    /// The part of `unsent` that comes before `in_transit`. The rest is later.
+    ahead: usize,
+    /// The latest read filled the buffer, so more is probably waiting.
+    is_bulk: bool,
     needs_flush: bool,
     /// The reader has no more data.
     has_ended: bool,
@@ -72,24 +119,19 @@ impl Direction {
     fn poll(
         &mut self,
         context: &mut Context<'_>,
-        reader: &mut (impl AsyncRead + Unpin),
-        writer: &mut (impl AsyncWrite + Unpin),
+        reader: &mut (impl AsyncRead + Direct + Unpin),
+        writer: &mut (impl AsyncWrite + Direct + Unpin),
         buffer: &mut [u8],
     ) -> Poll<io::Result<()>> {
         while !self.is_done {
             // Two fast sides must not keep the thread from other connections.
             let budget = ready!(poll_proceed(context));
-            if !self.unsent.is_empty() {
-                if let Poll::Ready(count) = write(context, writer, &self.unsent)? {
-                    budget.made_progress();
-                    self.needs_flush = true;
-                    self.unsent.drain(..count);
-                    if self.unsent.is_empty() {
-                        self.unsent = Vec::new();
-                    }
-                    continue;
-                }
-                let room = buffer.len() - self.unsent.len();
+            if self.send_waiting(context, writer)?.is_ready()
+                || self.start_transit(context, reader, writer)?.is_ready()
+            {
+                budget.made_progress();
+            } else if self.in_transit.is_some() || !self.unsent.is_empty() {
+                let room = buffer.len().saturating_sub(self.unsent.len());
                 if self.has_ended || room == 0 {
                     return Poll::Pending;
                 }
@@ -98,6 +140,7 @@ impl Direction {
                 let count = ready!(read(context, reader, &mut buffer[..room]))?;
                 budget.made_progress();
                 self.has_ended = count == 0;
+                self.is_bulk = count == room;
                 self.unsent.reserve_exact(count);
                 self.unsent.extend_from_slice(&buffer[..count]);
             } else if self.has_ended {
@@ -111,6 +154,7 @@ impl Direction {
             } else if let Poll::Ready(count) = read(context, reader, buffer)? {
                 budget.made_progress();
                 self.has_ended = count == 0;
+                self.is_bulk = count == buffer.len();
                 let mut data = &buffer[..count];
                 while !data.is_empty() {
                     let Poll::Ready(count) = write(context, writer, data)? else {
@@ -132,13 +176,67 @@ impl Direction {
         }
         Poll::Ready(Ok(()))
     }
+
+    /// Sends some of the data that the writer did not take before. Pending if
+    /// it still takes none, or if there is none.
+    fn send_waiting(
+        &mut self,
+        context: &mut Context<'_>,
+        writer: &mut (impl AsyncWrite + Direct + Unpin),
+    ) -> Poll<io::Result<()>> {
+        if self.in_transit.is_none() {
+            self.ahead = self.unsent.len();
+        }
+        if self.ahead > 0 {
+            let count = ready!(write(context, writer, &self.unsent[..self.ahead]))?;
+            self.needs_flush = true;
+            self.ahead -= count;
+            self.unsent.drain(..count);
+            if self.unsent.is_empty() {
+                self.unsent = Vec::new();
+            }
+            return Poll::Ready(Ok(()));
+        }
+        let (Some(transit), Some(to)) = (&mut self.in_transit, writer.tcp()) else { return Poll::Pending };
+        match ready!(transit.poll_drain(context, to))? {
+            Drained::Sent => writer.touch(),
+            Drained::Returned(data) => drop(self.unsent.splice(..0, data)),
+        }
+        if transit.held() == 0 {
+            self.in_transit = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Moves bulk data into the kernel's hands, if it can do that. Everything
+    /// else, such as the end of the data, is left to a read.
+    fn start_transit(
+        &mut self,
+        context: &mut Context<'_>,
+        reader: &impl Direct,
+        writer: &impl Direct,
+    ) -> Poll<io::Result<()>> {
+        if !self.is_bulk || self.has_ended || self.in_transit.is_some() {
+            return Poll::Pending;
+        }
+        let (Some(from), Some(_)) = (reader.tcp(), writer.tcp()) else { return Poll::Pending };
+        self.in_transit = ready!(pipe::poll_fill(context, from))?;
+        // Copying is cheaper for little data.
+        self.is_bulk = self.in_transit.as_ref().is_some_and(|transit| transit.held() >= BUFFER);
+        if self.in_transit.is_none() {
+            return Poll::Pending;
+        }
+        self.ahead = self.unsent.len();
+        reader.touch();
+        Poll::Ready(Ok(()))
+    }
 }
 
 /// Copies in both directions. When one side ends, the other can still send.
 /// Returns when both have ended, or at the first error.
 pub async fn relay(
-    a: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    b: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    a: &mut (impl AsyncRead + AsyncWrite + Direct + Unpin),
+    b: &mut (impl AsyncRead + AsyncWrite + Direct + Unpin),
 ) -> io::Result<()> {
     let (mut there, mut back) = (Direction::default(), Direction::default());
     poll_fn(|context| {
@@ -164,17 +262,35 @@ mod tests {
         },
         time::Duration,
     };
-    use tipiti_platform::activity::Watched;
     use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, duplex},
+        io::{AsyncReadExt, AsyncWriteExt, BufStream, DuplexStream, Join, duplex},
         time::{Instant, timeout},
     };
+
+    /// Streams whose data has to pass through their code.
+    macro_rules! indirect {
+        ($($stream:ty $(, $parameter:ident)*;)*) => {
+            $(impl<$($parameter),*> Direct for $stream {
+                fn tcp(&self) -> Option<&TcpStream> {
+                    None
+                }
+            })*
+        };
+    }
+    indirect! {
+        DuplexStream;
+        BufStream<DuplexStream>;
+        Endless;
+        Join<R, W>, R, W;
+        Interrupting<S>, S;
+        Nested<S>, S;
+    }
 
     /// Longer than everything these tests wait for.
     const LONG: Duration = Duration::from_secs(1800);
 
     /// Bytes that show it when some are lost, repeated or swapped.
-    fn pattern(length: usize, seed: u64) -> Vec<u8> {
+    pub(super) fn pattern(length: usize, seed: u64) -> Vec<u8> {
         let mut state = seed;
         let next = || {
             state ^= state << 13;
@@ -534,5 +650,297 @@ mod tests {
         });
         assert!(poll.await, "expected: waiting for more data");
         assert_eq!(direction.unsent.capacity(), 0, "bytes still allocated after all were sent");
+    }
+}
+
+/// Transfers inside the kernel, which other systems do not have.
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_tests {
+    use super::{tests::pattern, *};
+    use std::time::Duration;
+    use tipiti_platform::pipe::testing;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpSocket,
+        time::timeout,
+    };
+
+    const LONG: Duration = Duration::from_secs(1800);
+
+    /// Two ends of a connection over the network stack. What the second one
+    /// sends has little room on the way, unless the system decides otherwise.
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let (listener, client) = (TcpSocket::new_v4().unwrap(), TcpSocket::new_v4().unwrap());
+        listener.set_send_buffer_size(4096).unwrap();
+        client.set_recv_buffer_size(4096).unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let client = client.connect(listener.local_addr().unwrap());
+        let (client, accepted) = tokio::join!(client, listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    }
+
+    /// Reads to the end, with a pause now and then if `is_slow`.
+    async fn receive(mut reader: impl AsyncRead + Unpin, is_slow: bool) -> Vec<u8> {
+        let mut received = Vec::new();
+        while reader.read_buf(&mut received).await.unwrap() > 0 {
+            if is_slow && received.len().is_multiple_of(7) {
+                tokio::time::sleep(Duration::from_micros(300)).await;
+            }
+            received.reserve(100_000);
+        }
+        received
+    }
+
+    /// Sends other data in each direction through a relay between sockets.
+    async fn exchange_over_sockets(is_slow: bool, seed: u64) {
+        let ((client, near), (origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+        let (mut near, activity) = Watched::new(near);
+        let work = tokio::spawn(async move { activity.until_idle(LONG, relay(&mut near, &mut far)).await });
+        let (up, down) = (pattern(2_000_001, seed), pattern(3_000_003, seed + 1));
+        let exchange = async |stream: TcpStream, send: &[u8], is_slow| {
+            let (reader, mut writer) = stream.into_split();
+            let sending = async {
+                writer.write_all(send).await.unwrap();
+                writer.shutdown().await.unwrap();
+            };
+            tokio::join!(sending, receive(reader, is_slow)).1
+        };
+        let (at_client, at_origin) =
+            tokio::join!(exchange(client, &up, is_slow), exchange(origin, &down, false));
+        assert!(at_origin == up, "slow: {is_slow} | the origin got other bytes than the client sent");
+        assert!(at_client == down, "slow: {is_slow} | the client got other bytes than the origin sent");
+        work.await.unwrap().expect("not idle").unwrap();
+    }
+
+    fn block_on(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(test);
+    }
+
+    #[tokio::test]
+    async fn large_transfers_between_sockets_arrive_intact() {
+        for (is_slow, seed) in [(false, 10), (true, 20)] {
+            exchange_over_sockets(is_slow, seed).await;
+        }
+        let exchanges = (0..8).map(|n| tokio::spawn(exchange_over_sockets(n % 2 == 0, 100 + 2 * n)));
+        for exchange in exchanges.collect::<Vec<_>>() {
+            exchange.await.unwrap();
+        }
+        assert!(testing::fills() > 0, "no data stayed in the kernel");
+    }
+
+    #[test]
+    fn data_is_copied_when_the_system_refuses_to_move_it() {
+        testing::with_each_refusal(|refuse| {
+            refuse();
+            block_on(exchange_over_sockets(false, 30));
+            assert_eq!(testing::fills(), 0, "times that data stayed in the kernel");
+        });
+    }
+
+    #[tokio::test]
+    async fn small_messages_stay_out_of_the_kernels_pipes() {
+        let ((mut client, mut near), (mut origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+        let work = tokio::spawn(async move { relay(&mut near, &mut far).await });
+        let mut buffer = [0; 1000];
+        for size in [1, 100, 1000] {
+            client.write_all(&vec![3; size]).await.unwrap();
+            origin.read_exact(&mut buffer[..size]).await.unwrap();
+        }
+        drop((client, origin));
+        work.await.unwrap().unwrap();
+        assert_eq!(testing::fills(), 0, "pipes filled for messages of at most 1000 bytes");
+    }
+
+    #[tokio::test]
+    async fn data_of_a_cancelled_connection_never_reaches_another() {
+        for round in 0..20 {
+            let ((client, mut near), (mut origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+            let mut work = Box::pin(async move { relay(&mut near, &mut far).await });
+            let secret = vec![0xEE; 1 << 18];
+            // Nobody reads at the client, so the relay is left with data.
+            let sending = async {
+                while timeout(Duration::from_millis(30), origin.write_all(&secret)).await.is_ok() {}
+            };
+            tokio::select! { _ = &mut work => panic!("the relay ended"), () = sending => {} }
+            drop((work, client));
+
+            let ((mut client, mut near), (mut origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+            let sent = vec![0x11; 1 << 20];
+            let exchange = async {
+                let sending = async {
+                    origin.write_all(&sent).await.unwrap();
+                    origin.shutdown().await.unwrap();
+                };
+                let received = tokio::join!(sending, receive(&mut client, false)).1;
+                client.shutdown().await.unwrap();
+                received
+            };
+            let (received, result) = tokio::join!(exchange, relay(&mut near, &mut far));
+            result.unwrap();
+            assert!(received == sent, "round {round} | {} bytes, others than were sent", received.len());
+        }
+        assert!(testing::fills() > 0, "no data stayed in the kernel");
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_is_gone_ends_the_relay() {
+        let ((client, mut near), (mut origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+        let mut work = Box::pin(relay(&mut near, &mut far));
+        let sending = async {
+            while timeout(Duration::from_millis(300), origin.write_all(&[7; 50_000])).await.is_ok() {}
+        };
+        tokio::select! { _ = &mut work => panic!("the relay ended"), () = sending => {} }
+        drop(client);
+        let result = timeout(Duration::from_secs(5), work).await;
+        assert!(matches!(result, Ok(Err(_))), "{result:?} | expected: an error, because the client is gone");
+    }
+
+    /// A transfer from `origin` to `client` in the middle.
+    struct Stuck {
+        direction: Direction,
+        origin: TcpStream,
+        far: TcpStream,
+        near: TcpStream,
+        client: TcpStream,
+        sent: Vec<u8>,
+    }
+
+    impl Stuck {
+        /// Sends bulk data until the client, which does not read, takes no
+        /// more of it.
+        async fn new() -> Self {
+            let ((client, near), (origin, far)) = (tcp_pair().await, tcp_pair().await);
+            let mut stuck =
+                Self { direction: Direction::default(), origin, far, near, client, sent: Vec::new() };
+            while stuck.direction.in_transit.is_none() {
+                // As after a read that filled the buffer.
+                stuck.direction.is_bulk = true;
+                stuck.send(3000).await;
+                stuck.step().await;
+            }
+            stuck
+        }
+
+        async fn send(&mut self, length: usize) {
+            let part = pattern(length, 1 + self.sent.len() as u64);
+            self.origin.write_all(&part).await.unwrap();
+            self.sent.extend(part);
+            self.far.readable().await.unwrap();
+        }
+
+        /// Polls once; whether the transfer is done.
+        async fn step(&mut self) -> bool {
+            let Self { direction, far, near, .. } = self;
+            let mut buffer = vec![0; BUFFER];
+            poll_fn(|context| Poll::Ready(direction.poll(context, far, near, &mut buffer)))
+                .await
+                .map(Result::unwrap)
+                .is_ready()
+        }
+
+        async fn step_until(&mut self, what: &str, is_reached: impl Fn(&Direction) -> bool) {
+            let steps = async {
+                while !is_reached(&self.direction) {
+                    self.step().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            assert!(timeout(Duration::from_secs(10), steps).await.is_ok(), "never happened: {what}");
+        }
+
+        /// Lets the client read, and checks that it gets everything in order.
+        async fn finish(mut self) {
+            self.origin.shutdown().await.unwrap();
+            let Self { mut direction, mut far, mut near, client, sent, .. } = self;
+            let mut buffer = vec![0; BUFFER];
+            let moving = poll_fn(|context| direction.poll(context, &mut far, &mut near, &mut buffer));
+            let (received, result) = tokio::join!(receive(client, false), moving);
+            result.unwrap();
+            assert!(received == sent, "{} bytes arrived | expected: the {} sent", received.len(), sent.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sender_that_closes_is_noticed_while_its_data_is_stuck() {
+        let mut stuck = Stuck::new().await;
+        stuck.send(500).await;
+        stuck.step_until("500 more bytes were read", |direction| direction.unsent.len() >= 500).await;
+        stuck.origin.shutdown().await.unwrap();
+        stuck.step_until("the end was noticed", |direction| direction.has_ended).await;
+        assert!(!stuck.direction.is_done, "the client did not get everything yet");
+        assert!(stuck.direction.in_transit.is_some(), "no data in the kernel");
+        stuck.finish().await;
+    }
+
+    #[test]
+    fn data_that_the_kernel_gives_back_stays_in_order() {
+        testing::with_each_refusal(|refuse| {
+            block_on(async {
+                let mut stuck = Stuck::new().await;
+                stuck.send(500).await;
+                stuck.step_until("500 more bytes were read", |direction| direction.unsent.len() >= 500).await;
+                refuse();
+                stuck.finish().await;
+            });
+        });
+    }
+
+    #[tokio::test]
+    async fn a_stuck_transfer_holds_a_limited_amount() {
+        let mut stuck = Stuck::new().await;
+        // Much more than there is room for on the way.
+        let data = vec![1; 1 << 20];
+        let _ = timeout(Duration::from_millis(100), stuck.origin.write_all(&data)).await;
+        for _ in 0..20 {
+            stuck.step().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let in_transit = stuck.direction.in_transit.as_ref().map_or(0, InTransit::held);
+        let unsent = stuck.direction.unsent.len();
+        assert!(in_transit <= 64 << 10, "{in_transit} bytes in the kernel | expected: at most 64 KiB");
+        assert!(unsent <= BUFFER, "{unsent} bytes in memory | expected: at most {BUFFER}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn data_that_stays_in_the_kernel_counts_as_activity() {
+        let ((_client, near), (mut origin, far)) = (tcp_pair().await, tcp_pair().await);
+        let ((mut near, of_near), (mut far, of_far)) = (Watched::new(near), Watched::new(far));
+        tokio::time::advance(LONG - Duration::from_secs(1)).await;
+        origin.write_all(&[1; 100]).await.unwrap();
+        far.get_ref().readable().await.unwrap();
+        let mut direction = Direction { is_bulk: true, ..Direction::default() };
+        let mut buffer = vec![0; BUFFER];
+        let poll = poll_fn(|context| {
+            Poll::Ready(direction.poll(context, &mut far, &mut near, &mut buffer).is_pending())
+        });
+        assert!(poll.await, "expected: waiting for more data");
+        assert_eq!(testing::fills(), 1, "times that data stayed in the kernel");
+        for (side, activity) in [("receiver", of_near), ("sender", of_far)] {
+            let result =
+                timeout(Duration::from_secs(60), activity.until_idle(LONG, std::future::pending::<()>()));
+            assert!(result.await.is_err(), "the {side} counts as idle right after a transfer");
+        }
+    }
+
+    /// The client is slower than the origin all the time, so there is always
+    /// data that waits.
+    #[tokio::test]
+    async fn a_slow_client_does_not_end_transfers_in_the_kernel() {
+        let mut stuck = Stuck::new().await;
+        let (sent, before) = (pattern(1 << 20, 9), testing::fills());
+        stuck.sent.extend(&sent);
+        let Stuck { mut direction, mut origin, mut far, mut near, client, sent: all, .. } = stuck;
+        let mut buffer = vec![0; BUFFER];
+        let moving = poll_fn(|context| direction.poll(context, &mut far, &mut near, &mut buffer));
+        let sending = async {
+            origin.write_all(&sent).await.unwrap();
+            origin.shutdown().await.unwrap();
+        };
+        let ((), received, result) = tokio::join!(sending, receive(client, true), moving);
+        result.unwrap();
+        assert!(received == all, "{} bytes arrived | expected: the {} sent", received.len(), all.len());
+        let fills = testing::fills() - before;
+        assert!(fills >= 10, "{fills} transfers in the kernel for 1 MiB | expected: at least 10");
     }
 }
