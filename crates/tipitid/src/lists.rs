@@ -321,21 +321,24 @@ impl Lists {
         let temporary = path.with_extension("tmp");
         let result = self.download(list, limit, lookup, tls, &validators, &temporary).await;
         let outcome = match result {
-            Ok(Some(validators)) => accept(&temporary, &path).map(|(bytes, count)| {
-                let now = unix_seconds();
-                Some(Meta {
-                    url: list.url.clone(),
-                    checked: now,
-                    updated: now,
-                    version: unix_micros(),
-                    bytes,
-                    domains: count.domains,
-                    skipped: count.skipped,
-                    etag: validators.etag,
-                    modified: validators.modified,
-                    ..Meta::default()
+            Ok(Some(validators)) => {
+                let (downloaded, current) = (temporary.clone(), path.clone());
+                off_thread(move || accept(&downloaded, &current)).await.map(|(bytes, count)| {
+                    let now = unix_seconds();
+                    Some(Meta {
+                        url: list.url.clone(),
+                        checked: now,
+                        updated: now,
+                        version: unix_micros(),
+                        bytes,
+                        domains: count.domains,
+                        skipped: count.skipped,
+                        etag: validators.etag,
+                        modified: validators.modified,
+                        ..Meta::default()
+                    })
                 })
-            }),
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
@@ -371,7 +374,10 @@ impl Lists {
         if stamp.is_some() && stamp == validators.modified {
             return Ok(None);
         }
-        fs::copy(&list.url, temporary).map_err(read)?;
+        let (source, copy) = (list.url.clone(), temporary.to_owned());
+        off_thread(move || fs::copy(source, copy).map_err(|e| e.to_string()))
+            .await
+            .map_err(|error| format!("cannot read {}: {error}", list.url))?;
         Ok(Some(Validators { etag: None, modified: stamp }))
     }
 
@@ -380,6 +386,14 @@ impl Lists {
         let seconds = self.next_due(config, unix_seconds());
         let _ = tokio::time::timeout(Duration::from_secs(seconds), self.wake.notified()).await;
     }
+}
+
+/// Runs work on a whole list where it cannot delay DNS answers. A small machine
+/// has only one async thread, and the listeners share it.
+async fn off_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| format!("the update failed: {e}"))?
 }
 
 /// Checks that a download is a list at all, then puts it in place. Servers
@@ -539,6 +553,26 @@ mod tests {
         fixture.config.limits.list_download = ByteSize::mib(1);
         assert!(fixture.update(4).await.is_none());
         assert!(fixture.lists.warnings(&fixture.config)[0].contains("limits.list_download"));
+    }
+
+    /// The test runtime has one thread, like the daemon on a small router.
+    #[tokio::test]
+    async fn other_tasks_run_while_a_list_is_copied_and_checked() {
+        let fixture = Fixture::new("busy", &["||a.com^\n"]);
+        let mut turns = 0;
+        let others = async {
+            loop {
+                turns += 1;
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls) => {}
+            () = others => {}
+        }
+        assert_eq!(fixture.lists.status(&fixture.config)[0].domains, 1);
+        assert!(turns >= 2, "turns of other tasks during the update: {turns} | expected: at least 2");
     }
 
     #[tokio::test]
