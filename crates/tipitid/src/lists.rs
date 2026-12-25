@@ -3,7 +3,7 @@
 
 use crate::{
     fetch::{self, Fetched, Lookup, Validators},
-    journal::{unix_micros, unix_seconds},
+    journal::unix_seconds,
     store::{self, Stored},
 };
 use serde::{Deserialize, Serialize};
@@ -31,11 +31,15 @@ struct Meta {
     url: String,
     /// Unix seconds of the last successful check.
     checked: u64,
-    /// Unix seconds of the last change.
+    /// Unix seconds of the last new text, even if only comments changed.
     updated: u64,
-    /// Differs for every downloaded version, even within one second.
+    /// Hash of the domain rules. Earlier versions counted downloads instead.
     #[serde(default)]
     version: u64,
+    /// Hash of the rules for the URL engine; 0 if an earlier version saved the
+    /// list.
+    #[serde(default)]
+    url_version: u64,
     /// Size of the text.
     bytes: u64,
     /// Size of the file. Earlier versions saved the text as it is.
@@ -152,16 +156,22 @@ impl Lists {
     }
 
     /// Ids, versions and paths of downloaded lists that are enabled, for the
-    /// URL engine. A file left from another address has version 0.
+    /// URL engine. The version stands for the rules of that engine only. It is 0
+    /// if they are not known, as in a file left from another address.
+    ///
+    /// The engine often has the rules of a damaged file already. If not, it
+    /// notices the damage, except in the plain text of an earlier version.
     #[cfg(feature = "proxy")]
     pub fn files(&self, config: &Config) -> Vec<(String, u64, PathBuf)> {
         let state = self.state();
         let lists = config.filter.list.iter().filter(|l| l.enabled && l.kind == ListKind::Block);
         lists
             .map(|l| (l, state.index.lists.get(&l.id).filter(|m| m.url == l.url)))
-            .filter(|(l, meta)| !meta.is_some_and(|m| self.is_damaged(&l.id, m)))
-            .map(|(l, meta)| (l.id.clone(), meta.map_or(0, |m| m.version), self.file(&l.id)))
-            .filter(|(.., path)| path.is_file())
+            .filter(|(l, meta)| {
+                !meta.is_some_and(|m| m.is_unreadable || m.url_version == 0 && self.is_damaged(&l.id, m))
+            })
+            .map(|(l, meta)| (l.id.clone(), meta.map_or(0, |m| m.url_version), self.file(&l.id)))
+            .filter(|(_, version, path)| *version != 0 || path.is_file())
             .collect()
     }
 
@@ -441,10 +451,19 @@ impl Lists {
         let temporary = self.directory.join(format!("{}.tmp", list.id));
         let result = self.download(list, limit, lookup, tls, &validators, &temporary).await;
         let outcome = match result {
-            Ok(Some((validators, Stored { bytes, file_bytes, count }))) => {
+            Ok(Some((validators, Stored { bytes, file_bytes, found }))) => {
+                let has_same_rules =
+                    |m: &Meta| (m.version, m.url_version) == (found.domain_hash, found.url_hash);
+                let same = previous.filter(has_same_rules);
+                // The file in place has the same rules, so another write and
+                // sync would only wear out the disk.
+                let file_bytes = same.as_ref().map_or(Some(file_bytes), |m| m.file_bytes);
                 let (new, current) = (temporary.clone(), self.compressed_file(&list.id));
                 let plain = self.plain_file(&list.id);
                 let replaced = off_thread(move || {
+                    if same.is_some() {
+                        return Ok(());
+                    }
                     replace(&new, &current).map_err(|e| format!("cannot save the list: {e}"))?;
                     let _ = fs::remove_file(plain);
                     Ok(())
@@ -455,11 +474,12 @@ impl Lists {
                         url: list.url.clone(),
                         checked: now,
                         updated: now,
-                        version: unix_micros(),
+                        version: found.domain_hash,
+                        url_version: found.url_hash,
                         bytes,
-                        file_bytes: Some(file_bytes),
-                        domains: count.domains,
-                        skipped: count.skipped,
+                        file_bytes,
+                        domains: found.count.domains,
+                        skipped: found.count.skipped,
                         etag: validators.etag,
                         modified: validators.modified,
                         ..Meta::default()
@@ -734,7 +754,8 @@ mod tests {
             warnings[0].starts_with("Some rules are missing") && warnings[0].contains("list0"),
             "warnings: {warnings:?} | expected: one about the missing rules of list0"
         );
-        // The proxy must not use half a list either.
+        // Nothing would tell the proxy that half of a plain text is missing.
+        fixture.lists.state().index.lists.get_mut("list0").unwrap().url_version = 0;
         #[cfg(feature = "proxy")]
         assert_eq!(fixture.lists.files(&fixture.config).iter().map(|f| &f.0).collect::<Vec<_>>(), ["list1"]);
 
@@ -811,6 +832,63 @@ mod tests {
             // Windows keeps a set as long as it is mapped, which it is not here.
             assert_eq!(sets, 1, "compiled sets after update {seed}");
         }
+    }
+
+    /// Neither file is written, and the panel still shows the new edition.
+    #[tokio::test]
+    async fn a_new_edition_with_the_same_rules_changes_no_file() {
+        let fixture = Fixture::new("edition", &["! v1\n||a.com^\n/ads/*$script\n", "||b.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let state = |lists: &Lists| {
+            let state = lists.state();
+            let meta = state.index.lists["list0"].clone();
+            (state.index.compiled.file.clone(), meta)
+        };
+        let (set, before) = state(&fixture.lists);
+        let file = fs::read(fixture.lists.file("list0")).unwrap();
+        fixture.lists.state().index.lists.get_mut("list0").unwrap().updated = 1;
+
+        fixture.rewrite(0, "! version 2\n||a.com^\n/ads/*$script\n");
+        assert!(fixture.update(2).await.is_none(), "compiled because of a comment");
+        let (same_set, after) = state(&fixture.lists);
+        assert_eq!(same_set, set);
+        assert!(fs::read(fixture.lists.file("list0")).unwrap() == file, "expected the file to stay");
+        assert!(after.updated > 1 && after.modified != before.modified && after.bytes == before.bytes + 7);
+        assert!(!fixture.lists.is_damaged("list0", &after), "the size of the kept file was forgotten");
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+
+        // The set needs no change for a URL rule, but the proxy and the file do.
+        fixture.rewrite(0, "! version 2\n||a.com^\n/ads/*\n");
+        assert!(fixture.update(3).await.is_none(), "compiled because of a URL rule");
+        assert_ne!(state(&fixture.lists).1.url_version, after.url_version);
+        assert!(fs::read(fixture.lists.file("list0")).unwrap() != file, "the new rule was not saved");
+
+        fixture.rewrite(0, "! version 2\n||c.com^\n/ads/*\n");
+        let set = fixture.update(4).await.expect("a new domain to be compiled");
+        assert!(blocks(&set, "c.com") && blocks(&set, "b.com") && !blocks(&set, "a.com"));
+    }
+
+    #[cfg(feature = "proxy")]
+    #[tokio::test]
+    async fn the_proxy_sees_a_new_version_only_with_new_url_rules() {
+        let mut fixture = Fixture::new("proxy", &["||a.com^\n/ads/*\n"]);
+        let version = |fixture: &Fixture| fixture.lists.files(&fixture.config).first().map(|file| file.1);
+        fixture.update(1).await.unwrap();
+        let first = version(&fixture);
+        fixture.rewrite(0, "||b.com^\n/ads/*\n");
+        fixture.update(2).await.unwrap();
+        assert_eq!(version(&fixture), first, "version after another domain");
+        fixture.rewrite(0, "||b.com^\n/ads/*\n##.ad\n");
+        fixture.update(3).await;
+        assert_ne!(version(&fixture), first, "version after another URL rule");
+
+        // It may have the rules already. If not, it reports that it cannot read them.
+        fs::remove_file(fixture.lists.file("list0")).unwrap();
+        assert!(version(&fixture).is_some(), "a list with a damaged file left the proxy");
+        fixture.lists.report_unreadable("list0");
+        assert_eq!(version(&fixture), None, "version of an unreadable list");
+        fixture.config.filter.list[0].kind = ListKind::Allow;
+        assert_eq!(version(&fixture), None, "version of an allow list");
     }
 
     #[tokio::test]

@@ -370,8 +370,9 @@ impl App {
             // The configuration may have changed while the lists compiled.
             let _services = self.services.lock().await;
             self.resolver.set_filter(filter(&self.settings(), set));
-            self.proxy.rules_changed.notify_one();
         }
+        // Its rules can change without the set. It ignores the same ones.
+        self.proxy.rules_changed.notify_one();
     }
 
     /// Reads the configuration file again, after a signal or on request.
