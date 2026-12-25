@@ -214,10 +214,32 @@ impl Lists {
         })
     }
 
+    /// Deletes what is left of lists that are no longer in the configuration.
+    /// Downloads and this run one after the other in the same task, so a list
+    /// removed during its download is deleted right after it.
+    fn forget_removed(&self, config: &Config) {
+        let is_configured = |id: &str| config.filter.list.iter().any(|list| list.id == id);
+        for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let is_list = path.extension().is_some_and(|end| end == "txt" || end == "tmp");
+            if is_list && !path.file_stem().and_then(|id| id.to_str()).is_some_and(is_configured) {
+                let _ = fs::remove_file(path);
+            }
+        }
+        let mut state = self.state();
+        let known = state.index.lists.len();
+        state.index.lists.retain(|id, _| is_configured(id));
+        if state.index.lists.len() < known {
+            drop(state);
+            self.save_index();
+        }
+    }
+
     /// Compiles the enabled lists if their content changed. `None` means that
     /// the set in use is still right, or that the new one was rejected.
     /// Reads and sorts whole lists, so call it off the async threads.
     pub fn compile(&self, config: &Config, seed: u64) -> Option<Arc<DomainSet>> {
+        self.forget_removed(config);
         let damaged = self.damaged(config);
         let inputs = self.inputs(config);
         let previous = self.state().index.compiled.clone();
@@ -795,6 +817,47 @@ mod tests {
         fixture.config.filter.list[0].enabled = false;
         let set = fixture.lists.compile(&fixture.config, 2).unwrap();
         assert!(!blocks(&set, "a.com") && blocks(&set, "b.com"));
+    }
+
+    #[tokio::test]
+    async fn files_of_removed_lists_are_deleted() {
+        let mut fixture = Fixture::new("removed", &["||a.com^\n", "||b.com^\n", "||c.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        // A crash can leave part of a download.
+        let partial = fixture.directory.join("data").join("list0.tmp");
+        fs::write(&partial, "||a").unwrap();
+        let removed = fixture.config.filter.list.remove(0);
+        fixture.config.filter.list[0].enabled = false;
+
+        let set = fixture.lists.compile(&fixture.config, 2).unwrap();
+        assert!(!blocks(&set, "a.com") && !blocks(&set, "b.com") && blocks(&set, "c.com"));
+        let left = ["list0", "list1", "list2"].map(|id| fixture.lists.file(id).exists());
+        assert_eq!(left, [false, true, true], "files of a removed, a disabled and an active list");
+        assert!(!partial.exists(), "a partial download of a removed list is still there");
+        let reopened = Lists::open(fixture.directory.join("data")).unwrap();
+        let known: Vec<_> = reopened.state().index.lists.keys().cloned().collect();
+        assert_eq!(known, ["list1", "list2"], "lists in the saved index");
+        assert!(blocks(&reopened.open_compiled(), "c.com"));
+
+        // The same address and time as before must not count as unchanged.
+        fixture.config.filter.list.push(removed);
+        fixture.config.filter.list[0].enabled = true;
+        fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+        let set = fixture.lists.compile(&fixture.config, 3).unwrap();
+        assert!(["a.com", "b.com", "c.com"].iter().all(|name| blocks(&set, name)), "a list is missing");
+    }
+
+    /// The daemon goes on with the configuration that it started the update with.
+    #[tokio::test]
+    async fn a_list_removed_during_its_download_is_deleted_afterwards() {
+        let fixture = Fixture::new("removed-late", &["||a.com^\n", "||b.com^\n"]);
+        let mut changed = fixture.config.clone();
+        changed.filter.list.remove(0);
+        fixture.update(1).await.unwrap();
+        assert!(fixture.lists.file("list0").exists(), "expected the update to save the list");
+        let set = fixture.lists.compile(&changed, 2).unwrap();
+        assert!(!blocks(&set, "a.com") && blocks(&set, "b.com"));
+        assert!(!fixture.lists.file("list0").exists(), "the removed list came back");
     }
 
     #[tokio::test]
