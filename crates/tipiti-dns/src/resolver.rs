@@ -716,7 +716,10 @@ impl Resolver {
             limit: pending.limit,
         };
         let (landed, age, outcome) = match (result, &pending.stale) {
-            (Some(Ok(landed)), _) => (landed, Age::Fresh(0), Outcome::Forwarded),
+            // SERVFAIL is what an upstream says that cannot reach anyone itself.
+            (Some(Ok(landed)), stale) if stale.is_none() || landed.code != rcode::SERVFAIL => {
+                (landed, Age::Fresh(0), Outcome::Forwarded)
+            }
             (Some(Err(error)), stale) if stale.is_none() || error == ResolveError::Bogus => {
                 return self.fail(filter, &asked, pending.verdict, out);
             }
@@ -841,7 +844,9 @@ impl Resolver {
                             None => None,
                         };
                         match result {
-                            Some(Ok(landed)) => Some(wire::addresses(&landed.message)),
+                            Some(Ok(landed)) if landed.code != rcode::SERVFAIL => {
+                                Some(wire::addresses(&landed.message))
+                            }
                             Some(Err(ResolveError::Bogus)) => None,
                             _ => expired.map(|_| wire::addresses(&message)),
                         }
@@ -1090,7 +1095,9 @@ mod tests {
         let bench = bench(|_| {});
         bench.ask("example.com", qtype::A).await;
         tokio::time::sleep(Duration::from_secs(400)).await;
-        for behavior in [Behavior::Refuse, Behavior::Silent, Behavior::Reply { after_ms: 3_000 }] {
+        let servfail = Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 };
+        bench.router.set(servfail);
+        for behavior in [Behavior::Refuse, servfail, Behavior::Silent, Behavior::Reply { after_ms: 3_000 }] {
             bench.main.set(behavior);
             let started = tokio::time::Instant::now();
             let answer = bench.ask("example.com", qtype::A).await;
@@ -1113,6 +1120,10 @@ mod tests {
         bench.main.set(Behavior::Refuse);
         bench.router.set(Behavior::Refuse);
         assert_eq!(bench.resolver.addresses("example.com").await.len(), 1, "during an outage");
+        for server in [&bench.main, &bench.router] {
+            server.set(Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 });
+        }
+        assert_eq!(bench.resolver.addresses("example.com").await.len(), 1, "upstreams that say SERVFAIL");
         let answer = bench.ask("example.com", qtype::A).await;
         assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL), "the answer for a client");
         bench.main.set(Behavior::Bogus);
