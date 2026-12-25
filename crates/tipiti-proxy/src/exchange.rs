@@ -3,6 +3,7 @@
 use crate::{
     ipc::ToCore,
     origin::{Body, BoxError, Origin},
+    relay::relay,
     state::{Held, Shared},
 };
 use bytes::{Buf, Bytes};
@@ -370,7 +371,7 @@ fn prepare_rewrite(
 fn join_upgrade(client: OnUpgrade, origin: OnUpgrade, held: Held) {
     tokio::spawn(held.run(async move {
         if let (Ok(client), Ok(origin)) = tokio::join!(client, origin) {
-            let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(origin)).await;
+            let _ = relay(&mut TokioIo::new(client), &mut TokioIo::new(origin)).await;
         }
     }));
 }

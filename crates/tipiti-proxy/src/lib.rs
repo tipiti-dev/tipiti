@@ -11,6 +11,7 @@ pub mod hello;
 pub mod ipc;
 mod link;
 mod origin;
+mod relay;
 mod state;
 
 use aws_lc_rs::hmac;

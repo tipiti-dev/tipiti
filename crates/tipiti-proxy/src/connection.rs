@@ -5,6 +5,7 @@ use crate::{
     hello::{self, ClientHello, Rewind},
     ipc::{Action, Decision, ToCore},
     origin::{self, Body, Origin, Target},
+    relay::relay,
     state::{Held, Shared, Slot},
 };
 use hyper::{
@@ -211,7 +212,9 @@ async fn tunnel(
             stream.shutdown().await
         }
         Action::Pass => pass(context, stream, &addresses, port).await,
-        Action::Inspect => inspect(context, stream, &hello, name, addresses, port).await,
+        // Boxed, because every tunnel would have room for its state otherwise,
+        // which is many times what the others need.
+        Action::Inspect => Box::pin(inspect(context, stream, &hello, name, addresses, port)).await,
     }
 }
 
@@ -224,7 +227,7 @@ async fn pass(
 ) -> io::Result<()> {
     context.count(Action::Pass);
     let mut origin = origin::connect(addresses, port).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut origin).await.map(drop)
+    relay(&mut stream, &mut origin).await
 }
 
 /// Presents one fixed certificate, whatever name the client sends.
@@ -425,6 +428,23 @@ async fn plain_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The size of the future that `start` returns, without calling it.
+    fn future_size<A, F>(_: impl FnOnce(A) -> F) -> usize {
+        size_of::<F>()
+    }
+
+    #[test]
+    fn tunnels_have_no_room_for_inspection() {
+        type Arguments = (&'static Context, Watched<TcpStream>);
+        let explicit =
+            future_size(|(context, stream): Arguments| tunnel(context, stream, "", 0, None, vec![]));
+        let redirected = future_size(|(shared, stream, peer, slot)| transparent(shared, stream, peer, slot));
+        // Inspection alone needs 14 KB.
+        for (kind, size) in [("an explicit tunnel", explicit), ("a redirected connection", redirected)] {
+            assert!(size < 8192, "the future of {kind} has {size} bytes | expected: less than 8192");
+        }
+    }
 
     #[test]
     fn authorities() {
