@@ -64,7 +64,7 @@ routes! {
     Password Post "/password" private ("PasswordRequest") -> ("Session") [] "Change the password and end other sessions";
     Status Get "/status" private ("") -> ("Status") [] "Counters, listeners, limits and warnings";
     Stats Get "/stats" private ("") -> ("Stats") ["minutes"] "Time series and top names";
-    Events Get "/events" private ("") -> ("") [] "Server-sent events: `query` and `status`";
+    Events Get "/events" private ("") -> ("") ["only"] "Server-sent events: `query` and `status`, or one of them with `only`";
     Queries Get "/queries" private ("") -> ("QueryPage") ["limit", "before", "search", "client", "outcome"] "Query log, newest first";
     ClearQueries Delete "/queries" private ("") -> ("Empty") [] "Delete the query log";
     GetConfig Get "/config" private ("") -> ("ConfigDocument") [] "Whole configuration";

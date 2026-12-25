@@ -4,6 +4,7 @@
 mod assets;
 pub mod auth;
 mod backend;
+mod pace;
 mod server;
 
 pub use assets::Assets;

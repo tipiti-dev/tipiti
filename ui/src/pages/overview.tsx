@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import type { Count, Stats, Status } from '../api.gen.ts';
-import { get, listen, post } from '../api.ts';
+import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
 import { bytes, compact, duration, milliseconds, number, percent } from '../format.ts';
 import { usePolling } from '../store.ts';
@@ -17,7 +17,7 @@ export function useStatus() {
   const reload = () => get<Status>('/status').then(setStatus);
   useEffect(() => {
     reload().catch(() => {});
-    return listen('status', setStatus);
+    return whileVisible(() => listen('status', setStatus));
   }, []);
   return { status, reload };
 }
@@ -26,6 +26,24 @@ export function Overview() {
   const { status, reload } = useStatus();
   const [minutes, setMinutes] = useState(60);
   const { data: stats } = usePolling<Stats>(`/stats?minutes=${minutes}`, 10);
+  // The status changes every two seconds. The same elements as before let
+  // Preact skip the chart and its table until new statistics arrive.
+  const chart = useMemo(
+    () => stats && <QueryChart buckets={stats.buckets} bucketSeconds={stats.bucket_seconds} />,
+    [stats],
+  );
+  const rankings = useMemo(
+    () =>
+      stats && (
+        <div class="columns">
+          <Top title="Blocked domains" counts={stats.top_blocked} link="domain" />
+          <Top title="Allowed domains" counts={stats.top_domains} link="domain" />
+          <Top title="Clients" counts={stats.top_clients} link="client" />
+          <Top title="Lists that blocked" counts={stats.top_lists} />
+        </div>
+      ),
+    [stats],
+  );
   if (!status) return null;
   const { counters, memory } = status;
   const pause = (seconds: number) => async () => {
@@ -113,17 +131,10 @@ export function Overview() {
           </fieldset>
         }
       >
-        {stats && <QueryChart buckets={stats.buckets} bucketSeconds={stats.bucket_seconds} />}
+        {chart}
       </Card>
 
-      {stats && (
-        <div class="columns">
-          <Top title="Blocked domains" counts={stats.top_blocked} link="domain" />
-          <Top title="Allowed domains" counts={stats.top_domains} link="domain" />
-          <Top title="Clients" counts={stats.top_clients} link="client" />
-          <Top title="Lists that blocked" counts={stats.top_lists} />
-        </div>
-      )}
+      {rankings}
 
       <div class="columns">
         <Card

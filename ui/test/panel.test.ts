@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Interface, QueryEntry } from '../src/api.gen.ts';
+import { whileVisible } from '../src/api.ts';
 import { resolveBind } from '../src/bind.tsx';
 import { ticks } from '../src/chart.tsx';
 import { ago, bytes, duration, milliseconds, parseBytes, percent } from '../src/format.ts';
@@ -148,4 +149,35 @@ test('live entries respect the filters', () => {
   expect(passes(entry, '', '10.0.0.2', '')).toBe(true);
   expect(passes(entry, '', 'phone', '')).toBe(false);
   expect(passes(entry, '', '', 'cached')).toBe(false);
+});
+
+test('work stops while the page is hidden and starts again', () => {
+  const page = Object.assign(new EventTarget(), { hidden: true });
+  const show = (visible: boolean) => {
+    page.hidden = !visible;
+    page.dispatchEvent(new Event('visibilitychange'));
+  };
+  const original = globalThis.document;
+  globalThis.document = page as unknown as Document;
+  try {
+    const calls: string[] = [];
+    const end = whileVisible(() => {
+      calls.push('start');
+      return () => calls.push('stop');
+    });
+    expect(calls).toEqual([]);
+    show(true);
+    show(true);
+    expect(calls).toEqual(['start']);
+    show(false);
+    show(false);
+    show(true);
+    expect(calls).toEqual(['start', 'stop', 'start']);
+    end();
+    show(false);
+    show(true);
+    expect(calls).toEqual(['start', 'stop', 'start', 'stop']);
+  } finally {
+    globalThis.document = original;
+  }
 });

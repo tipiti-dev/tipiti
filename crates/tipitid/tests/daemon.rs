@@ -254,6 +254,44 @@ fn resolves_blocks_explains_and_pauses() {
 }
 
 #[test]
+fn an_event_stream_carries_what_was_asked_for() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    // The kinds of events that arrive while a name is asked.
+    let kinds = |parameters: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", daemon.panel)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let (port, token) = (daemon.panel, &daemon.token);
+        write!(
+            stream,
+            "GET /api/v1/events{parameters} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\nauthorization: Bearer {token}\r\n\r\n"
+        )
+        .unwrap();
+        let mut received = Vec::new();
+        let mut buffer = [0; 4096];
+        let started = Instant::now();
+        // Longer than the interval of the status.
+        while started.elapsed() < Duration::from_millis(2500) {
+            daemon.resolve("sub.ads.example");
+            match stream.read(&mut buffer) {
+                Ok(length) => received.extend_from_slice(&buffer[..length]),
+                Err(error) => assert!(
+                    matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                    "{error}"
+                ),
+            }
+        }
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        ["query", "status"].map(|kind| text.contains(&format!("event: {kind}\n")))
+    };
+    assert_eq!(kinds(""), [true, true]);
+    assert_eq!(kinds("?only=query"), [true, false]);
+    assert_eq!(kinds("?only=status"), [false, true]);
+    assert_eq!(daemon.api("GET", "/events?only=all", None).status, 400);
+}
+
+#[test]
 fn losing_the_active_upstream_under_load_fails_no_query() {
     let (first, second) = (FakeUpstream::start(), FakeUpstream::start());
     let daemon = Daemon::start(&first, "");
