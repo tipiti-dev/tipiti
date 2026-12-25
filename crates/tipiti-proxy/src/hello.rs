@@ -348,7 +348,10 @@ pub(crate) mod tests {
                 assert_eq!(&received, b"onetwo");
             }
         };
-        assert!(activity.until_idle(IDLE, download).await.is_some(), "an active download ended as idle");
+        assert!(
+            activity.until_idle(IDLE, std::pin::pin!(download)).await.is_some(),
+            "an active download ended as idle"
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -14,6 +14,7 @@ use hyper::{
     header::{self, HeaderValue},
     server::conn,
     service::service_fn,
+    upgrade::OnUpgrade,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::{ServerConfig, server::ResolvesServerCert, sign::CertifiedKey};
@@ -21,6 +22,7 @@ use std::{
     convert::Infallible,
     io,
     net::{IpAddr, SocketAddr},
+    pin::pin,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -115,7 +117,7 @@ pub async fn explicit(shared: Arc<Shared>, stream: TcpStream, peer: SocketAddr, 
         .max_buf_size(128 << 10)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
-    held.run(async { drop(serve.await) }).await;
+    held.run(pin!(async { drop(serve.await) })).await;
 }
 
 /// Someone opened the proxy's address in a browser.
@@ -142,18 +144,22 @@ async fn connect(context: Context, request: Request<Incoming>) -> Response<Body>
     if decision.addresses.is_empty() {
         return message(StatusCode::BAD_GATEWAY, &format!("{host} has no address that this proxy may use"));
     }
-    tokio::spawn(async move {
-        let work = async {
-            let Ok(upgraded) = hyper::upgrade::on(request).await else { return };
-            // Without `hyper` in between, the relay can use the connection
-            // itself. This is the type that `explicit` serves.
-            let Ok(parts) = upgraded.downcast::<TokioIo<Watched<TcpStream>>>() else { return };
-            let stream = Rewind::with_head(parts.read_buf, parts.io.into_inner());
-            let _ = tunnel(&context, stream, &host, port, Some(decision), Vec::new()).await;
-        };
-        context.held.clone().run(work).await;
-    });
+    // Only the request's promise of a connection moves along.
+    tokio::spawn(upgrade(context, hyper::upgrade::on(request), host, port, decision));
     Response::new(empty())
+}
+
+/// Serves a tunnel to `host` as soon as the client was told that it exists.
+async fn upgrade(context: Context, client: OnUpgrade, host: String, port: u16, decision: Decision) {
+    let work = pin!(async {
+        let Ok(upgraded) = client.await else { return };
+        // Without `hyper` in between, the relay can use the connection itself.
+        // This is the type that `explicit` serves.
+        let Ok(parts) = upgraded.downcast::<TokioIo<Watched<TcpStream>>>() else { return };
+        let stream = Rewind::with_head(parts.read_buf, parts.io.into_inner());
+        let _ = tunnel(&context, stream, &host, port, Some(decision), Vec::new()).await;
+    });
+    context.held.clone().run(work).await;
 }
 
 /// Serves a connection that the firewall redirected here.
@@ -166,7 +172,7 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
     }
     let (context, stream) = Context::new(shared, stream, peer, slot);
     let held = context.held.clone();
-    let work = async {
+    let work = pin!(async {
         let addresses = vec![target.ip()];
         if target.port() != 80 {
             let _ = tunnel(&context, stream, &target.ip().to_string(), target.port(), None, addresses).await;
@@ -174,10 +180,11 @@ pub async fn transparent(shared: Arc<Shared>, stream: TcpStream, peer: SocketAdd
         }
         let Ok((stream, hello)) = hello::peek(stream).await else { return };
         if hello.is_none() && !context.unfiltered() {
-            return serve_plain(context, stream, target.ip()).await;
+            // Boxed for the same reason as `inspect`.
+            return Box::pin(serve_plain(context, stream, target.ip())).await;
         }
         let _ = pass(&context, stream, &addresses, target.port()).await;
-    };
+    });
     held.run(work).await;
 }
 
@@ -435,15 +442,20 @@ mod tests {
         size_of::<F>()
     }
 
+    /// Inspection alone needs 14 KB, and a tunnel that is stored in every
+    /// function on the way to it 5 KB.
     #[test]
-    fn tunnels_have_no_room_for_inspection() {
-        type Arguments = (&'static Context, Watched<TcpStream>);
-        let explicit =
-            future_size(|(context, stream): Arguments| tunnel(context, stream, "", 0, None, vec![]));
+    fn connections_hold_the_state_of_their_work_once() {
+        let tunnel =
+            future_size(|(context, client, host, decision)| upgrade(context, client, host, 443, decision));
         let redirected = future_size(|(shared, stream, peer, slot)| transparent(shared, stream, peer, slot));
-        // Inspection alone needs 14 KB.
-        for (kind, size) in [("an explicit tunnel", explicit), ("a redirected connection", redirected)] {
-            assert!(size < 8192, "the future of {kind} has {size} bytes | expected: less than 8192");
+        let requests = future_size(|(shared, stream, peer, slot)| explicit(shared, stream, peer, slot));
+        for (kind, size) in [
+            ("a tunnel", tunnel),
+            ("a redirected connection", redirected),
+            ("a connection with requests", requests),
+        ] {
+            assert!(size < 2560, "the future of {kind} has {size} bytes | expected: less than 2560");
         }
     }
 

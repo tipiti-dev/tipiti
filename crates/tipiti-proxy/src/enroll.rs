@@ -292,7 +292,7 @@ async fn serve_http(shared: Arc<Shared>, stream: impl AsyncRead + AsyncWrite + U
         .timer(TokioTimer::new())
         .header_read_timeout(TIMEOUT)
         .serve_connection(TokioIo::new(stream), service);
-    activity.until_idle(2 * TIMEOUT, serve).await;
+    activity.until_idle(2 * TIMEOUT, std::pin::pin!(serve)).await;
 }
 
 pub async fn serve(shared: Arc<Shared>, stream: TcpStream) {
