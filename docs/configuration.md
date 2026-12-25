@@ -152,6 +152,9 @@ upstreams = [
 | `parallel` | All at once; the first answer wins |
 | `sticky` | Each client keeps its upstream |
 
+The `fallback` pool gets a query when no upstream of the first pool answers within half of `dns.timeout_ms`. After several
+failures, queries go to the fallback at once until the first pool works again.
+
 **Routes** send domains to another pool. With `fallback = "none"`, these names never leave that pool, even when it is down:
 
 ```toml

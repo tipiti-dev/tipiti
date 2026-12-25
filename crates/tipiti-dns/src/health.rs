@@ -148,6 +148,11 @@ impl Health {
         self.retry_at = now + TRIAL_GUARD;
     }
 
+    /// Whether it failed so often that others go first until a trial succeeds.
+    pub fn is_down(&self) -> bool {
+        matches!(self.state, HealthState::HalfOpen | HealthState::Open)
+    }
+
     fn rank(&self) -> u8 {
         match self.state {
             HealthState::Healthy => 0,
@@ -223,6 +228,7 @@ mod tests {
         assert_eq!(health.state(), HealthState::Healthy, "one failure is noise");
         health.record(Outcome::Failure, 0, 0);
         assert_eq!(health.state(), HealthState::Degraded);
+        assert!(!health.is_down());
         for _ in 0..3 {
             health.record(Outcome::Failure, 0, 0);
         }
@@ -230,6 +236,7 @@ mod tests {
         assert!(!health.trial_due(999) && health.trial_due(1_000));
         health.begin_trial(1_000);
         assert_eq!(health.state(), HealthState::HalfOpen);
+        assert!(health.is_down(), "a trial has not succeeded yet");
         health.record(Outcome::Failure, 1_000, 0);
         assert!(!health.trial_due(2_999) && health.trial_due(3_000), "backoff doubles");
         health.begin_trial(3_000);
