@@ -152,7 +152,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         }
     };
     // The first message always carries the settings.
-    let settings = match link::receive(&mut incoming).await {
+    let settings = match link::receive(&link, &mut incoming).await {
         Ok(ToProxy::Configure(settings)) => *settings,
         Ok(_) => return Err("the core did not send settings first".into()),
         Err(error) => return Err(format!("the core closed the connection: {error}")),
@@ -193,7 +193,7 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
 
     let mut pending = PendingRules::default();
     loop {
-        let message = match link::receive(&mut incoming).await {
+        let message = match link::receive(&link, &mut incoming).await {
             Ok(message) => message,
             // The core ended or was replaced, so this process has no purpose.
             Err(_) => return Ok(()),
