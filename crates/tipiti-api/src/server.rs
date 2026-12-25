@@ -4,6 +4,7 @@ use crate::{
     assets::Assets,
     auth::{Auth, AuthError, NewSession},
     backend::{ApiFailure, ApiResult, Backend, QueryFilter},
+    pace,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited, StreamBody, combinators::BoxBody};
@@ -11,10 +12,7 @@ use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Body as _, Frame, Incoming},
     header::{self, HeaderValue},
-    server::conn::http1,
-    service::service_fn,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::HashMap,
@@ -24,7 +22,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError, RwLock},
     time::Duration,
 };
-use tipiti_platform::activity::{Watched, keep_alive};
+use tipiti_platform::activity::keep_alive;
 use tipiti_protocol::{
     API_PREFIX,
     api::*,
@@ -32,19 +30,25 @@ use tipiti_protocol::{
     net::{Cidr, Network, canonical, is_private},
     routes::{self, Match, RouteId},
 };
-use tokio::{net::TcpStream, sync::Semaphore, task::JoinHandle, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::{Semaphore, broadcast, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
 use tokio_rustls::TlsAcceptor;
 
 const MAX_CONNECTIONS: usize = 64;
 /// One client must not keep the others out. This machine may, because a
 /// reverse proxy brings everyone from there.
 const MAX_PER_CLIENT: usize = 32;
-/// Live events are sent more often than this, so only stuck clients are idle.
-const IDLE: Duration = Duration::from_secs(60);
 const MAX_BODY: usize = 1 << 20;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
+/// A stream without events sends a comment after this many status intervals, so
+/// that the connection does not look idle.
+const QUIET_INTERVALS: u32 = 10;
 const COOKIE: &str = "tipiti_session";
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
 connect-src 'self'; manifest-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -220,25 +224,17 @@ async fn serve_http<B: Backend>(
     connection: Connection,
     redirect: bool,
 ) -> io::Result<()> {
-    let service = service_fn(move |request| {
+    pace::serve(stream, move |request| {
         let panel = panel.clone();
         async move {
-            let response = if redirect {
+            if redirect {
                 redirect_to_https(&panel.access(), &request)
             } else {
                 handle(&panel, connection, request).await
-            };
-            Ok::<_, Infallible>(response)
+            }
         }
-    });
-    let (stream, activity) = Watched::new(stream);
-    let serve = http1::Builder::new()
-        .timer(TokioTimer::new())
-        .header_read_timeout(HANDSHAKE_TIMEOUT)
-        .max_buf_size(32 << 10)
-        .serve_connection(TokioIo::new(stream), service);
-    // A client that does not read its answers would otherwise stay forever.
-    activity.until_idle(IDLE, serve).await.unwrap_or(Ok(())).map_err(io::Error::other)
+    })
+    .await
 }
 
 fn body(bytes: impl Into<Bytes>) -> Body {
@@ -564,7 +560,9 @@ async fn api<B: Backend>(
             let minutes = query_parameter(request, "minutes").and_then(|m| m.parse().ok()).unwrap_or(60);
             ok(backend.stats(minutes).await)
         }
-        RouteId::Events => events(panel.clone(), identity),
+        RouteId::Events => {
+            events(panel.clone(), identity, Wanted::parse(query_parameter(request, "only").as_deref())?)
+        }
         RouteId::Queries => {
             let parameter = |name| query_parameter(request, name).filter(|v| !v.is_empty());
             let outcome = match parameter("outcome") {
@@ -651,36 +649,83 @@ async fn api<B: Backend>(
     })
 }
 
-/// Streams log entries as they happen and a status every few seconds. Costs
-/// nothing while no panel is open. Ends with the session or token.
-fn events<B: Backend>(panel: Arc<Panel<B>>, identity: Identity) -> Response<Body> {
-    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
-    tokio::spawn(async move {
-        let mut queries = panel.backend.subscribe();
-        let mut ticks = tokio::time::interval(STATUS_INTERVAL);
-        loop {
-            let message = tokio::select! {
-                _ = ticks.tick() => {
-                    if !identity.is_valid(&panel.auth) {
-                        return;
-                    }
-                    encode_event("status", &panel.backend.status())
-                }
-                entry = queries.recv() => match entry {
-                    Ok(entry) => encode_event("query", &*entry),
-                    // A slow browser misses some entries instead of filling memory.
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-                },
-            };
-            if sender.send(Ok(Frame::data(message))).await.is_err() {
-                return;
+/// The kinds of events that a client wants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Wanted {
+    queries: bool,
+    status: bool,
+}
+
+impl Wanted {
+    /// Reads the parameter `only`. Without it, a client gets everything.
+    fn parse(only: Option<&str>) -> ApiResult<Self> {
+        match only {
+            None => Ok(Self { queries: true, status: true }),
+            Some("query") => Ok(Self { queries: true, status: false }),
+            Some("status") => Ok(Self { queries: false, status: true }),
+            Some(other) => {
+                Err(ApiFailure::new(400, format!("invalid only: {other:?} | expected: query or status")))
             }
         }
+    }
+}
+
+/// Streams log entries as they happen and a status every few seconds. Costs
+/// nothing while no panel is open. Ends with the session or token.
+fn events<B: Backend>(panel: Arc<Panel<B>>, identity: Identity, wanted: Wanted) -> Response<Body> {
+    let (sender, receiver) = mpsc::channel(64);
+    tokio::spawn(async move {
+        // The journal prepares every query for as long as someone subscribes,
+        // which costs more than answering it.
+        let queries = wanted.queries.then(|| panel.backend.subscribe());
+        let status = || wanted.status.then(|| encode_event("status", &panel.backend.status()));
+        send_events(&sender, queries, status, || identity.is_valid(&panel.auth)).await;
     });
     let mut response = Response::new(StreamBody::new(Receiver(receiver)).boxed());
     response.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     response
+}
+
+/// Sends events until the client leaves or loses its access.
+async fn send_events(
+    sender: &mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
+    mut queries: Option<broadcast::Receiver<Arc<QueryEntry>>>,
+    status: impl Fn() -> Option<Bytes>,
+    is_valid: impl Fn() -> bool,
+) {
+    let mut ticks = tokio::time::interval(STATUS_INTERVAL);
+    let mut quiet_intervals = 0;
+    loop {
+        let next_query = async {
+            match &mut queries {
+                Some(queries) => queries.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let message = tokio::select! {
+            _ = ticks.tick() => {
+                if !is_valid() {
+                    return;
+                }
+                quiet_intervals += 1;
+                match status() {
+                    Some(status) => status,
+                    None if quiet_intervals >= QUIET_INTERVALS => Bytes::from_static(b":\n\n"),
+                    None => continue,
+                }
+            }
+            entry = next_query => match entry {
+                Ok(entry) => encode_event("query", &*entry),
+                // A slow browser misses some entries instead of filling memory.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+        };
+        quiet_intervals = 0;
+        if sender.send(Ok(Frame::data(message))).await.is_err() {
+            return;
+        }
+    }
 }
 
 fn encode_event<T: Serialize>(name: &str, data: &T) -> Bytes {
@@ -688,7 +733,7 @@ fn encode_event<T: Serialize>(name: &str, data: &T) -> Bytes {
 }
 
 /// The receiving half as the stream type that [`StreamBody`] expects.
-struct Receiver<T>(tokio::sync::mpsc::Receiver<T>);
+struct Receiver<T>(mpsc::Receiver<T>);
 
 impl<T> futures_core::Stream for Receiver<T> {
     type Item = T;
@@ -697,5 +742,41 @@ impl<T> futures_core::Stream for Receiver<T> {
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<T>> {
         self.0.poll_recv(context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_names_one_kind_of_event() {
+        let parse = |only| Wanted::parse(only).map(|w| (w.queries, w.status));
+        assert_eq!(parse(None), Ok((true, true)));
+        assert_eq!(parse(Some("query")), Ok((true, false)));
+        assert_eq!(parse(Some("status")), Ok((false, true)));
+        let error = parse(Some("queries")).unwrap_err();
+        assert_eq!(error.status, 400);
+        assert_eq!(error.body.error, "invalid only: \"queries\" | expected: query or status");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_stream_of_queries_sends_comments_until_the_session_ends() {
+        let started = tokio::time::Instant::now();
+        let (sender, mut received) = mpsc::channel(4);
+        let (_journal, queries) = broadcast::channel(4);
+        let streaming = tokio::spawn(async move {
+            let is_valid = || started.elapsed() < Duration::from_secs(50);
+            send_events(&sender, Some(queries), || None, is_valid).await;
+        });
+        let mut comments = Vec::new();
+        while let Some(Ok(frame)) = received.recv().await {
+            assert_eq!(frame.into_data().unwrap(), ":\n\n");
+            comments.push(started.elapsed().as_secs());
+        }
+        // Well within the idle limit of a connection.
+        assert_eq!(comments, [18, 38]);
+        streaming.await.unwrap();
+        assert_eq!(started.elapsed().as_secs(), 50, "the session ended");
     }
 }

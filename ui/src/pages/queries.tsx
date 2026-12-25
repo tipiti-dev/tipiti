@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts';
-import { call, get, listen, post } from '../api.ts';
+import { call, get, listen, post, whileVisible } from '../api.ts';
 import { clock, milliseconds } from '../format.ts';
 import { store } from '../store.ts';
 import { Action, Badge, Card, Empty } from '../ui.tsx';
@@ -85,24 +85,31 @@ export function Queries() {
   }, [search, client, outcome]);
   useEffect(() => {
     if (!live) return;
-    // Collects bursts, so a busy network does not redraw the table for each query.
-    let waiting: QueryEntry[] = [];
-    const stop = listen('query', (entry) => {
-      if (passes(entry, search, client, outcome)) waiting.push(entry);
-    });
-    const timer = setInterval(() => {
-      if (waiting.length === 0) return;
-      const fresh = waiting.reverse();
-      waiting = [];
-      setEntries((old) => {
-        const newest = old[0]?.id ?? 0;
-        return [...fresh.filter((e) => e.id > newest), ...old].slice(0, MAX_ROWS);
+    let missed = false;
+    return whileVisible(() => {
+      // Queries that arrived while the page was hidden are only in the log.
+      if (missed) reload().catch(() => {});
+      missed = true;
+      // Collects bursts, so a busy network does not redraw the table for each query.
+      let waiting: QueryEntry[] = [];
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const show = () => {
+        const fresh = waiting.reverse();
+        waiting = [];
+        setEntries((old) => {
+          const newest = old[0]?.id ?? 0;
+          return [...fresh.filter((e) => e.id > newest), ...old].slice(0, MAX_ROWS);
+        });
+      };
+      const stop = listen('query', (entry) => {
+        if (passes(entry, search, client, outcome) && waiting.push(entry) === 1)
+          timer = setTimeout(show, 500);
       });
-    }, 500);
-    return () => {
-      stop();
-      clearInterval(timer);
-    };
+      return () => {
+        stop();
+        clearTimeout(timer);
+      };
+    });
   }, [live, search, client, outcome]);
 
   return (

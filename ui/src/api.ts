@@ -54,9 +54,30 @@ export async function startSession(path: '/login' | '/setup' | '/password', body
 
 type Events = { query: QueryEntry; status: Status };
 
-/** Subscribes to live events. Returns the function that ends it. */
+/**
+ * Runs `start` while the page is visible. It returns the function that stops
+ * its work. Returns the function that ends both.
+ */
+export function whileVisible(start: () => () => void): () => void {
+  let stop: (() => void) | null = null;
+  const follow = () => {
+    if (!document.hidden) stop ??= start();
+    else {
+      stop?.();
+      stop = null;
+    }
+  };
+  follow();
+  document.addEventListener('visibilitychange', follow);
+  return () => {
+    document.removeEventListener('visibilitychange', follow);
+    stop?.();
+  };
+}
+
+/** Subscribes to one kind of live event. Returns the function that ends it. */
 export function listen<K extends keyof Events>(name: K, handler: (event: Events[K]) => void): () => void {
-  const source = new EventSource('/api/v1/events');
+  const source = new EventSource(`/api/v1/events?only=${name}`);
   source.addEventListener(name, (event) => handler(JSON.parse((event as MessageEvent<string>).data)));
   return () => source.close();
 }

@@ -2,7 +2,7 @@
 // save bar sends all changes together.
 import { useEffect, useState } from 'preact/hooks';
 import type { Applied, Config, ConfigDocument, ConfigIssue } from './api.gen.ts';
-import { ApiFailure, call, get } from './api.ts';
+import { ApiFailure, call, get, whileVisible } from './api.ts';
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
@@ -132,24 +132,27 @@ export function useStore(): Store {
   return store;
 }
 
-/** Loads a value now and every `seconds`, while the page is visible. */
+/** Loads a value now, every `seconds`, and when the page becomes visible again. */
 export function usePolling<T>(path: string, seconds: number): { data: T | null; reload: () => void } {
   const [data, setData] = useState<T | null>(null);
   const [turn, setTurn] = useState(0);
-  useEffect(() => {
-    let stopped = false;
-    const load = () => {
-      if (document.hidden) return;
-      get<T>(path)
-        .then((value) => stopped || setData(value))
-        .catch(() => {});
-    };
-    load();
-    const timer = setInterval(load, seconds * 1000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [path, seconds, turn]);
+  useEffect(
+    () =>
+      whileVisible(() => {
+        let stopped = false;
+        const load = () => {
+          get<T>(path)
+            .then((value) => stopped || setData(value))
+            .catch(() => {});
+        };
+        load();
+        const timer = setInterval(load, seconds * 1000);
+        return () => {
+          stopped = true;
+          clearInterval(timer);
+        };
+      }),
+    [path, seconds, turn],
+  );
   return { data, reload: () => setTurn((n) => n + 1) };
 }

@@ -2454,9 +2454,18 @@
     "/api/v1/events": {
       "get": {
         "operationId": "Events",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "only",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Server-sent events: `query` and `status`"
+            "description": "Server-sent events: `query` and `status`, or one of them with `only`"
           },
           "default": {
             "content": {
@@ -2477,7 +2486,7 @@
             "token": []
           }
         ],
-        "summary": "Server-sent events: `query` and `status`"
+        "summary": "Server-sent events: `query` and `status`, or one of them with `only`"
       }
     },
     "/api/v1/info": {
