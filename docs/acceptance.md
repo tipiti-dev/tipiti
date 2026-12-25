@@ -44,8 +44,10 @@ both):
 - [x] NXDOMAIN never triggers fallback and `fallback = "none"` never leaks: `negative_answers_never_trigger_fallback`,
   `fallback_follows_pool_route_and_never_leaks`.
 - [x] Queries from other networks are refused: `clients_outside_allowed_networks_are_refused`.
-- [ ] 24-hour soak. *Open: not completed yet.* A run of 30 minutes with 16 million queries for ever new names stayed at
-  27.9 MiB and 24 descriptors from the first minute to the last (`bench/soak.sh`).
+- [ ] 24-hour soak. *Open: passed on the build of December 24, to be repeated on the release candidate*, because the
+  filter, the log and the proxy changed since (#20 to #35). That run had 1,440 rounds of 58 seconds, 23 h 46 min in
+  total, with 386 million queries and 200,000 new names per round (`bench/soak.sh`): no query lost or failed, 24
+  descriptors in every round, memory between 14.9 and 26.9 MiB, 24.7 MiB after the first tenth and 14.9 MiB at the end.
 
 ## Phase 2: filtering, API and panel
 
