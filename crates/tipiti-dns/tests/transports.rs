@@ -89,14 +89,17 @@ async fn serve_frames(mut stream: impl AsyncRead + AsyncWrite + Unpin, queries: 
     }
 }
 
-/// Sockets with the same port. A port that is free for UDP can be in use or
-/// reserved for TCP, which happens on Windows.
+/// Sockets with the same port. Windows reserves ranges of hundreds of ports for
+/// one protocol and hands out neighbours one after the other, so this tries
+/// ports from everywhere.
 async fn udp_and_tcp() -> (UdpSocket, TcpListener) {
     let mut last_error = None;
     for _ in 0..50 {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        match TcpListener::bind(udp.local_addr().unwrap()).await {
-            Ok(tcp) => return (udp, tcp),
+        let port = 10_000 + (tipiti_dns::transport::random() % 50_000) as u16;
+        let sockets =
+            tokio::try_join!(UdpSocket::bind(("127.0.0.1", port)), TcpListener::bind(("127.0.0.1", port)));
+        match sockets {
+            Ok(sockets) => return sockets,
             Err(error) => last_error = Some(error),
         }
     }
