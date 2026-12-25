@@ -53,12 +53,14 @@ pub struct Settings {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToProxy {
     Configure(Box<Settings>),
-    /// Starts a new set of rules; `lists` lists of the same generation follow,
-    /// one after the other. Messages of an earlier set may still arrive in
-    /// between.
+    /// Starts a new set of rules. If the proxy asks with `SendRules`, `lists`
+    /// lists of the same generation follow, one after the other. Messages of
+    /// an earlier set may still arrive in between.
     BeginRules {
         generation: u64,
         lists: usize,
+        /// Differs whenever the lists or the user's own rules differ.
+        inputs: String,
         resources: Option<String>,
     },
     /// The next part of a long list; more of it follows.
@@ -98,6 +100,11 @@ pub enum ToCore {
         resolve: bool,
         filter: bool,
         secure: bool,
+    },
+    /// Asks for the lists of a new set of rules. The proxy does not ask when
+    /// it still has the same rules from an earlier build.
+    SendRules {
+        generation: u64,
     },
     /// The client did not accept our certificate.
     HandshakeFailed {

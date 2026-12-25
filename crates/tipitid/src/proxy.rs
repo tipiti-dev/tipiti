@@ -30,7 +30,7 @@ use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, Settings, ToC
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, tcp::OwnedReadHalf},
-    sync::{Notify, mpsc, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     time::{sleep, timeout},
 };
 
@@ -578,6 +578,8 @@ impl ProxyModule {
         let mut sent_rules = None;
         let mut generation = 0;
         let mut _sending = None;
+        // Tells the transfer that the proxy wants the lists.
+        let mut offer: Option<oneshot::Sender<()>> = None;
         self.rules_changed.notify_one();
         let mut last_report = Instant::now();
         let mut ticks = tokio::time::interval(RENEWAL);
@@ -590,6 +592,12 @@ impl ProxyModule {
                         (state.report, state.connected, state.error) = (*report, true, None);
                     }
                     Some(ToCore::Fatal(error)) => return Err(format!("the proxy cannot work: {error}")),
+                    Some(ToCore::SendRules { generation: wanted }) => {
+                        // A question about an earlier set needs no answer.
+                        if let Some(ask) = offer.take_if(|_| wanted == generation) {
+                            let _ = ask.send(());
+                        }
+                    }
                     Some(message) => self.handle(message, &outgoing),
                     None => {
                         // The exit status takes a moment to arrive.
@@ -615,8 +623,10 @@ impl ProxyModule {
                         generation += 1;
                         // Ends the previous transfer, which has no use any more. What it
                         // already queued has an older generation.
-                        let sending = tokio::spawn(send_rules(generation, new.clone(), rule_parts.clone()));
-                        _sending = Some(AbortOnDrop(sending));
+                        let (ask, asked) = oneshot::channel();
+                        let sending = send_rules(generation, new.clone(), rule_parts.clone(), asked);
+                        _sending = Some(AbortOnDrop(tokio::spawn(sending)));
+                        offer = Some(ask);
                         sent_rules = Some(new);
                     }
                 }
@@ -655,7 +665,7 @@ impl ProxyModule {
                 let reason = Some(Reason { lists: vec!["url".into()], rule });
                 self.log(client, host, ProxyKind::Http, Outcome::Blocked, 0, reason, url);
             }
-            ToCore::Hello { .. } | ToCore::Status(_) | ToCore::Fatal(_) => {}
+            ToCore::Hello { .. } | ToCore::Status(_) | ToCore::Fatal(_) | ToCore::SendRules { .. } => {}
         }
     }
 
@@ -736,7 +746,11 @@ impl ProxyModule {
             Some((path, metadata.len(), metadata.modified().ok()))
         };
         Rules {
-            files: lists.files(config).into_iter().filter_map(stamp).collect(),
+            files: lists
+                .files(config)
+                .into_iter()
+                .filter_map(|(id, version, path)| Some(ListFile { id, version, stamp: stamp(path)? }))
+                .collect(),
             custom: config.filter.rules.join("\n"),
             resources: stamp(self.resources.clone()),
         }
@@ -745,12 +759,36 @@ impl ProxyModule {
 
 type Stamp = (PathBuf, u64, Option<std::time::SystemTime>);
 
+#[derive(Clone, Debug, PartialEq)]
+struct ListFile {
+    id: String,
+    version: u64,
+    stamp: Stamp,
+}
+
 /// Identifies a set of rules without holding the lists in memory.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Rules {
-    files: Vec<Stamp>,
+    files: Vec<ListFile>,
     custom: String,
     resources: Option<Stamp>,
+}
+
+impl Rules {
+    /// Text that is the same after a restart if the rules are the same. The
+    /// proxy gets the resources themselves, so they are not in it.
+    fn inputs(&self) -> String {
+        let files: Vec<_> = self
+            .files
+            .iter()
+            .map(|ListFile { id, version, stamp: (_, size, modified) }| {
+                // Catches a file that changed without a new version.
+                let modified = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                (id, version, size, modified.map(|t| (t.as_secs(), t.subsec_nanos())))
+            })
+            .collect();
+        serde_json::to_string(&(files, &self.custom)).unwrap_or_default()
+    }
 }
 
 /// Reads a list without the rules that the core applies itself, which are most
@@ -788,8 +826,15 @@ async fn off_thread<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await.map_err(io::Error::other)?
 }
 
-/// Sends the lists in parts, so only a few parts are in memory here.
-async fn send_rules(generation: u64, rules: Rules, outgoing: mpsc::Sender<ToProxy>) {
+/// Offers a set of rules and, once the proxy has asked, sends the lists in
+/// parts, so only a few parts are in memory here.
+async fn send_rules(
+    generation: u64,
+    rules: Rules,
+    outgoing: mpsc::Sender<ToProxy>,
+    asked: oneshot::Receiver<()>,
+) {
+    let inputs = rules.inputs();
     let resources = match rules.resources {
         Some((path, ..)) => {
             let bytes = off_thread(move || std::fs::read(path)).await;
@@ -797,12 +842,16 @@ async fn send_rules(generation: u64, rules: Rules, outgoing: mpsc::Sender<ToProx
         }
         None => None,
     };
-    let begin = ToProxy::BeginRules { generation, lists: rules.files.len() + 1, resources };
-    let custom = ToProxy::List { generation, text: rules.custom };
-    if outgoing.send(begin).await.is_err() || outgoing.send(custom).await.is_err() {
+    let begin = ToProxy::BeginRules { generation, lists: rules.files.len() + 1, inputs, resources };
+    // The proxy does not ask when it has these rules from an earlier build.
+    if outgoing.send(begin).await.is_err() || asked.await.is_err() {
         return;
     }
-    for (path, ..) in rules.files {
+    let custom = ToProxy::List { generation, text: rules.custom };
+    if outgoing.send(custom).await.is_err() {
+        return;
+    }
+    for ListFile { stamp: (path, ..), .. } in rules.files {
         let file = path.clone();
         let open = move || std::fs::File::open(file).map(std::io::BufReader::new);
         if let Err(error) = send_list(generation, open, &outgoing).await {
@@ -1003,6 +1052,54 @@ mod tests {
         }
     }
 
+    fn list_file(id: &str, version: u64, path: PathBuf) -> ListFile {
+        ListFile { id: id.into(), version, stamp: (path, 10, Some(std::time::UNIX_EPOCH)) }
+    }
+
+    #[test]
+    fn the_description_of_the_rules_differs_with_each_of_them() {
+        let base = || Rules {
+            files: vec![list_file("a", 1, "a.txt".into()), list_file("b", 1, "b.txt".into())],
+            custom: "/own/".into(),
+            resources: None,
+        };
+        type Change = fn(&mut Rules);
+        let changes: [(&str, Change); 7] = [
+            ("the id of a list", |r| r.files[0].id = "c".into()),
+            ("the version of a list", |r| r.files[0].version = 2),
+            ("the size of a file", |r| r.files[0].stamp.1 = 11),
+            ("the time of a file", |r| r.files[0].stamp.2 = None),
+            ("one list less", |r| drop(r.files.pop())),
+            ("the order of the lists", |r| r.files.reverse()),
+            ("the user's rules", |r| r.custom.push('x')),
+        ];
+        assert_eq!(base().inputs(), base().inputs());
+        for (what, change) in changes {
+            let mut changed = base();
+            change(&mut changed);
+            assert_ne!(changed.inputs(), base().inputs(), "the same text after a change of {what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lists_are_sent_only_when_the_proxy_asks() {
+        let rules = Rules { custom: "/own/".into(), ..Rules::default() };
+        let (outgoing, mut received) = mpsc::channel(16);
+        let (ask, asked) = oneshot::channel();
+        let sending = tokio::spawn(send_rules(1, rules, outgoing, asked));
+        let first = received.recv().await;
+        assert!(
+            matches!(first, Some(ToProxy::BeginRules { .. })),
+            "expected: BeginRules | received: {first:?}"
+        );
+        let early = timeout(Duration::from_millis(100), received.recv()).await;
+        assert!(early.is_err(), "expected: nothing before the proxy asks | received: {early:?}");
+        ask.send(()).unwrap();
+        let next = received.recv().await;
+        assert!(matches!(next, Some(ToProxy::List { .. })), "expected: List | received: {next:?}");
+        sending.await.unwrap();
+    }
+
     #[test]
     fn a_list_is_read_in_parts_without_domain_rules() {
         let mut list = b"! Title: caf\xe9\r\n\r\n".to_vec();
@@ -1033,18 +1130,21 @@ mod tests {
         let (missing, good) = (directory.join("missing.txt"), directory.join("good.txt"));
         std::fs::write(&good, mixed_list(1)).unwrap();
         let rules = Rules {
-            files: vec![(missing, 0, None), (good, 0, None)],
+            files: vec![list_file("missing", 1, missing), list_file("good", 1, good)],
             custom: "||own.example^\nown.example##.ad".into(),
             resources: None,
         };
+        let inputs = rules.inputs();
         let (outgoing, mut received) = mpsc::channel(16);
-        send_rules(7, rules, outgoing).await;
+        let (ask, asked) = oneshot::channel();
+        ask.send(()).unwrap();
+        send_rules(7, rules, outgoing, asked).await;
         let mut messages = Vec::new();
         while let Some(message) = received.recv().await {
             messages.push(message);
         }
         let expected = [
-            ToProxy::BeginRules { generation: 7, lists: 3, resources: None },
+            ToProxy::BeginRules { generation: 7, lists: 3, inputs, resources: None },
             // The user's own rules arrive as they are.
             ToProxy::List { generation: 7, text: "||own.example^\nown.example##.ad".into() },
             ToProxy::DropList { generation: 7 },

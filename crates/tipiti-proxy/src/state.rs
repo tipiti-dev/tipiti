@@ -3,6 +3,7 @@
 use crate::{
     ipc::{Report, Settings},
     link::Link,
+    saved::SavedRules,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use aws_lc_rs::hmac;
@@ -44,6 +45,7 @@ pub struct Shared {
     pub settings: ArcSwap<Settings>,
     pub link: Arc<Link>,
     pub engine: ArcSwapOption<UrlEngine>,
+    pub saved_rules: SavedRules,
     pub authority: ArcSwap<Authority>,
     pub ca_directory: PathBuf,
     /// Trusts only public authorities, never our own.

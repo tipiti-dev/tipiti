@@ -106,11 +106,19 @@ impl Lists {
         let _ = tipiti_platform::files::write_atomic(&self.directory.join("index.json"), &bytes);
     }
 
-    /// Paths of downloaded lists that are enabled, for the URL engine.
+    /// Ids, versions and paths of downloaded lists that are enabled, for the
+    /// URL engine. A file left from another address has version 0.
     #[cfg(feature = "proxy")]
-    pub fn files(&self, config: &Config) -> Vec<PathBuf> {
+    pub fn files(&self, config: &Config) -> Vec<(String, u64, PathBuf)> {
+        let state = self.state();
         let lists = config.filter.list.iter().filter(|l| l.enabled && l.kind == ListKind::Block);
-        lists.map(|l| self.file(&l.id)).filter(|p| p.is_file()).collect()
+        lists
+            .map(|l| {
+                let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url);
+                (l.id.clone(), meta.map_or(0, |m| m.version), self.file(&l.id))
+            })
+            .filter(|(.., path)| path.is_file())
+            .collect()
     }
 
     /// Asks the update task to download one list, or all of them.
