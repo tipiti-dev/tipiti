@@ -37,6 +37,10 @@ const ROOT_CERT: &str = "root-cert.pem";
 const ROOT_KEY: &str = "root-key.pem";
 const INTERMEDIATE_CERT: &str = "intermediate-cert.pem";
 const INTERMEDIATE_KEY: &str = "intermediate-key.pem";
+/// Holds a new authority until all its files are written. Never used if left over.
+const DRAFT: &str = "next.tmp";
+/// A complete new authority whose files are replacing the old ones.
+const NEXT: &str = "next";
 
 pub type CaError = String;
 
@@ -48,6 +52,9 @@ struct Leaf {
 pub struct Authority {
     directory: PathBuf,
     root: CertificateDer<'static>,
+    /// Kept in memory, so that what devices and the core see changes only
+    /// when a new authority is in use.
+    root_pem: String,
     root_expires: OffsetDateTime,
     intermediate: CertificateDer<'static>,
     intermediate_expires: OffsetDateTime,
@@ -88,10 +95,13 @@ impl Authority {
     pub fn open(directory: &Path, name: &str) -> Result<Self, CaError> {
         create_private_directory(directory)
             .map_err(|e| format!("cannot create {}: {e}", directory.display()))?;
+        Self::finish_rotation(directory)?;
         if !directory.join(ROOT_CERT).is_file() {
             Self::create_root(directory, name)?;
         }
         let (root, root_expires) = read_certificate(&directory.join(ROOT_CERT))?;
+        let root_pem = fs::read_to_string(directory.join(ROOT_CERT))
+            .map_err(|e| format!("cannot read {ROOT_CERT}: {e}"))?;
         let intermediate = read_certificate(&directory.join(INTERMEDIATE_CERT)).ok();
         let has_root_key = directory.join(ROOT_KEY).is_file();
         let is_current =
@@ -107,6 +117,7 @@ impl Authority {
         Ok(Self {
             directory: directory.to_owned(),
             root,
+            root_pem,
             root_expires,
             issuer: Issuer::from_ca_cert_der(&intermediate, key).map_err(failed("the issuer"))?,
             intermediate,
@@ -148,17 +159,41 @@ impl Authority {
     }
 
     /// Replaces root, intermediate and keys. Enrolled devices stop trusting
-    /// this server until they install the new root.
+    /// this server until they install the new root. The old authority stays
+    /// until the new one is completely on disk.
     pub fn rotate(directory: &Path, name: &str) -> Result<Self, CaError> {
-        for file in [ROOT_CERT, INTERMEDIATE_CERT, INTERMEDIATE_KEY, ROOT_KEY] {
-            match fs::remove_file(directory.join(file)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("cannot delete {file}: {e}"));
-                }
-                _ => {}
-            }
+        Self::finish_rotation(directory)?;
+        let draft = directory.join(DRAFT);
+        let written = Self::open(&draft, name).and_then(|_| {
+            // From here on the new authority counts, even after a power loss.
+            fs::rename(&draft, directory.join(NEXT)).map_err(|e| format!("cannot rename {DRAFT}: {e}"))
+        });
+        if let Err(error) = written {
+            let _ = fs::remove_dir_all(&draft);
+            return Err(error);
         }
         Self::open(directory, name)
+    }
+
+    /// Completes a rotation that was interrupted after its files were written,
+    /// and discards one that was interrupted before.
+    fn finish_rotation(directory: &Path) -> Result<(), CaError> {
+        // A draft that cannot be deleted makes only the next rotation fail.
+        let _ = fs::remove_dir_all(directory.join(DRAFT));
+        let next = directory.join(NEXT);
+        if !next.is_dir() {
+            return Ok(());
+        }
+        for file in [ROOT_KEY, ROOT_CERT, INTERMEDIATE_KEY, INTERMEDIATE_CERT] {
+            match fs::rename(next.join(file), directory.join(file)) {
+                // It was moved before the interruption.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other.map_err(|e| {
+                    format!("cannot replace {file}: {e}. The next start completes the new CA")
+                })?,
+            }
+        }
+        fs::remove_dir(&next).map_err(|e| format!("cannot delete {}: {e}", next.display()))
     }
 
     pub fn root_der(&self) -> &[u8] {
@@ -166,7 +201,7 @@ impl Authority {
     }
 
     pub fn root_pem(&self) -> String {
-        fs::read_to_string(self.directory.join(ROOT_CERT)).unwrap_or_default()
+        self.root_pem.clone()
     }
 
     /// SHA-256 of the root as devices show it: `AB:CD:...`.
@@ -337,6 +372,54 @@ mod tests {
         let new = Authority::rotate(&directory.0, "Home").unwrap();
         assert_ne!(old.fingerprint(), new.fingerprint());
         assert!(verify(old.root_der(), &new.leaf("example.com").unwrap(), "example.com").is_err());
+    }
+
+    #[test]
+    fn the_reported_root_changes_only_with_the_authority() {
+        let directory = TestDirectory::new("reported");
+        let old = Authority::open(&directory.0, "Home").unwrap();
+        let reported = old.root_pem();
+        let new = Authority::rotate(&directory.0, "Home").unwrap();
+        assert_eq!(old.root_pem(), reported, "the old authority reports the new root");
+        assert_ne!(new.root_pem(), reported);
+    }
+
+    #[test]
+    fn a_failed_rotation_keeps_the_authority() {
+        let directory = TestDirectory::new("failed");
+        let old = Authority::open(&directory.0, "Home").unwrap().fingerprint();
+        // A file where the new authority would be written makes that fail.
+        fs::write(directory.0.join(DRAFT), "in the way").unwrap();
+        assert!(Authority::rotate(&directory.0, "Home").is_err());
+        assert_eq!(Authority::open(&directory.0, "Home").unwrap().fingerprint(), old);
+    }
+
+    #[test]
+    fn an_interrupted_rotation_ends_with_one_whole_authority() {
+        let files = [ROOT_KEY, ROOT_CERT, INTERMEDIATE_KEY, INTERMEDIATE_CERT];
+        // Interrupted while the new files were being written: the old one stays.
+        let directory = TestDirectory::new("draft");
+        let old = Authority::open(&directory.0, "Home").unwrap().fingerprint();
+        let draft = directory.0.join(DRAFT);
+        Authority::open(&draft, "Home").unwrap();
+        fs::remove_file(draft.join(INTERMEDIATE_CERT)).unwrap();
+        assert_eq!(Authority::open(&directory.0, "Home").unwrap().fingerprint(), old);
+        assert!(!draft.exists(), "the draft holds a key that nobody needs");
+        // Interrupted after any number of files was replaced: the new one counts.
+        for moved in 0..=files.len() {
+            let directory = TestDirectory::new(&format!("moved-{moved}"));
+            Authority::open(&directory.0, "Home").unwrap();
+            let next = directory.0.join(NEXT);
+            let new = Authority::open(&next, "Home").unwrap().fingerprint();
+            for file in &files[..moved] {
+                fs::rename(next.join(file), directory.0.join(file)).unwrap();
+            }
+            let opened = Authority::open(&directory.0, "Home").unwrap();
+            assert_eq!(opened.fingerprint(), new, "{moved} files were replaced");
+            verify(opened.root_der(), &opened.leaf("example.com").unwrap(), "example.com")
+                .unwrap_or_else(|e| panic!("{moved} files were replaced: {e}"));
+            assert!(!next.exists());
+        }
     }
 
     #[test]
