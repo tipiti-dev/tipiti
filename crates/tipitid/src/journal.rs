@@ -3,7 +3,9 @@
 
 mod block;
 mod disk;
+mod lines;
 mod memory;
+mod pieces;
 mod stats;
 #[cfg(test)]
 mod tests;
@@ -11,7 +13,7 @@ mod tests;
 #[cfg(feature = "proxy")]
 pub use block::ProxyKind;
 use block::{Block, Entry, Kind, Wanted};
-use disk::{DiskLog, read_segments};
+use disk::DiskLog;
 use memory::{Minute, Recent};
 use std::{
     collections::HashMap,
@@ -184,10 +186,9 @@ impl Journal {
         // The time in microseconds, moved forward when needed to stay unique.
         let id = unix_micros().max(recent.last_id + 1);
         recent.last_id = id;
-        if self.disk.is_enabled() || self.live.receiver_count() > 0 {
-            let full = Arc::new(entry.to_api(id));
-            self.disk.write(&full);
-            let _ = self.live.send(full);
+        self.disk.write(id, &entry);
+        if self.live.receiver_count() > 0 {
+            let _ = self.live.send(Arc::new(entry.to_api(id)));
         }
         recent.push(id, &entry);
     }
@@ -246,8 +247,7 @@ impl Journal {
             entries.len() < filter.limit
         });
         if entries.len() < filter.limit {
-            self.disk.flush();
-            read_segments(&self.disk.segments(), filter, oldest, &mut entries);
+            self.disk.search(filter, &wanted, oldest, &mut entries);
         }
         let next = if entries.len() == filter.limit { entries.last().map(|e| e.id) } else { None };
         QueryPage { entries, next }

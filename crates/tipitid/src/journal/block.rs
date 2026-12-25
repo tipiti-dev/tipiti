@@ -26,11 +26,9 @@ pub(super) const ALLOCATION: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Dns(u16),
-    #[cfg(feature = "proxy")]
     Proxy(ProxyKind),
 }
 
-#[cfg(feature = "proxy")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyKind {
     Tls,
@@ -84,9 +82,7 @@ impl Kind {
     fn name(self) -> String {
         match self {
             Self::Dns(qtype) => wire::type_name(qtype),
-            #[cfg(feature = "proxy")]
             Self::Proxy(ProxyKind::Tls) => "TLS".into(),
-            #[cfg(feature = "proxy")]
             Self::Proxy(ProxyKind::Http) => "HTTP".into(),
         }
     }
@@ -94,19 +90,58 @@ impl Kind {
     fn code_name(self, code: u8) -> String {
         match self {
             Self::Dns(_) => wire::code_name(code).into(),
-            #[cfg(feature = "proxy")]
             Self::Proxy(_) => String::new(),
         }
     }
 
-    fn number(self) -> u16 {
+    /// Files have this number, so it stays the same forever.
+    fn number(self) -> u32 {
         match self {
-            Self::Dns(qtype) => qtype,
-            #[cfg(feature = "proxy")]
-            Self::Proxy(kind) => u16::MAX - kind as u16,
+            Self::Dns(qtype) => qtype.into(),
+            Self::Proxy(ProxyKind::Tls) => 1 << 16,
+            Self::Proxy(ProxyKind::Http) => (1 << 16) + 1,
+        }
+    }
+
+    fn from_number(number: u64) -> Option<Self> {
+        match number {
+            0x1_0000 => Some(Self::Proxy(ProxyKind::Tls)),
+            0x1_0001 => Some(Self::Proxy(ProxyKind::Http)),
+            _ => u16::try_from(number).ok().map(Self::Dns),
         }
     }
 }
+
+/// Files have the place in this list, so new ones go to the end.
+const OUTCOMES: [Outcome; 9] = [
+    Outcome::Forwarded,
+    Outcome::Cached,
+    Outcome::Stale,
+    Outcome::Local,
+    Outcome::Blocked,
+    Outcome::Failed,
+    Outcome::Refused,
+    Outcome::Passed,
+    Outcome::Inspected,
+];
+
+/// The compiler asks for a number here when there is a new outcome.
+fn outcome_number(outcome: Outcome) -> u8 {
+    match outcome {
+        Outcome::Forwarded => 0,
+        Outcome::Cached => 1,
+        Outcome::Stale => 2,
+        Outcome::Local => 3,
+        Outcome::Blocked => 4,
+        Outcome::Failed => 5,
+        Outcome::Refused => 6,
+        Outcome::Passed => 7,
+        Outcome::Inspected => 8,
+    }
+}
+
+/// Stands next to the number of the outcome in a file.
+const HAS_URL: u8 = 0x80;
 
 /// Where a text begins in a block. The first byte never belongs to a text.
 type Place = NonZeroU16;
@@ -130,7 +165,7 @@ impl Shape {
     fn hash(&self) -> u32 {
         let places = [self.client, self.device, self.upstream, self.lists];
         let places = places.map(|place| place.map_or(0, |place| u32::from(place.get())));
-        let others = [self.kind.number().into(), u32::from(self.code) << 8 | self.outcome as u32];
+        let others = [self.kind.number(), u32::from(self.code) << 8 | self.outcome as u32];
         places.into_iter().chain(others).fold(self.has_url.into(), |hash: u32, number| {
             (hash ^ number).wrapping_mul(0x9e37_79b1).rotate_left(15)
         })
@@ -464,6 +499,47 @@ impl Block {
         self.bytes.capacity() + self.shapes.capacity() * size_of::<Shape>() + 2 * ALLOCATION
     }
 
+    /// Writes the block as files have it: how much the last id is above the
+    /// first, the number of shapes, the shapes, and the entries.
+    pub fn write_to(&self, file: &mut Vec<u8>) {
+        put_number(file, self.last_id - self.first_id);
+        put_number(file, self.shapes.len() as u64);
+        for shape in &self.shapes {
+            file.push(outcome_number(shape.outcome) | if shape.has_url { HAS_URL } else { 0 });
+            file.push(shape.code);
+            put_number(file, shape.kind.number().into());
+            for place in [shape.client, shape.device, shape.upstream, shape.lists] {
+                put_number(file, place.map_or(0, |place| place.get().into()));
+            }
+        }
+        file.extend_from_slice(&self.bytes);
+    }
+
+    /// Reads what [`Self::write_to`] wrote.
+    pub fn read(first_id: u64, file: &[u8]) -> Option<Self> {
+        let mut reader = Reader { bytes: file, at: 0 };
+        let last_id = first_id.checked_add(reader.number()?)?;
+        let count = usize::try_from(reader.number()?).ok()?;
+        // A shape has seven bytes or more.
+        let mut shapes = Vec::with_capacity(count.min(file.len() / 7));
+        for _ in 0..count {
+            let first = reader.byte()?;
+            let (code, kind) = (reader.byte()?, Kind::from_number(reader.number()?)?);
+            let mut place = || Some(Place::new(u16::try_from(reader.number()?).ok()?));
+            shapes.push(Shape {
+                client: place()?,
+                device: place()?,
+                upstream: place()?,
+                lists: place()?,
+                kind,
+                outcome: *OUTCOMES.get(usize::from(first & !HAS_URL))?,
+                code,
+                has_url: first & HAS_URL != 0,
+            });
+        }
+        Some(Self { bytes: file.get(reader.at..)?.to_vec(), shapes, first_id, last_id })
+    }
+
     /// Length of the entries. All places are below it.
     pub fn len(&self) -> usize {
         self.bytes.len()
@@ -575,7 +651,7 @@ impl Block {
 
 /// A [`QueryFilter`] for many blocks.
 pub(super) struct Wanted<'a> {
-    limit: usize,
+    pub limit: usize,
     search: &'a [u8],
     outcome: Option<Outcome>,
     /// An address as the log would show it, or the name of a device.

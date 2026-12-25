@@ -29,19 +29,22 @@ impl TestJournal {
     fn add_sample(&self, sample: &Sample) {
         self.journal.store(sample.entry());
         // As `write_disk_log` would do.
-        if lock(&self.journal.disk.pending).lines.len() >= WRITE_BUFFER {
+        if self.journal.disk.waiting() >= WRITE_BUFFER {
             self.journal.flush();
         }
     }
 
-    /// The domains in the files, oldest first.
+    /// The domains in the files, oldest first, as another process would find them.
     pub(super) fn on_disk(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        for (_, path) in self.journal.disk.segments() {
-            lines.extend(fs::read(path).unwrap());
-        }
-        let entries = serde_json::Deserializer::from_slice(&lines).into_iter::<QueryEntry>();
-        entries.map(|entry| entry.unwrap().domain).collect()
+        let filter = QueryFilter { limit: usize::MAX, ..Default::default() };
+        let mut entries = Vec::new();
+        DiskLog::open(self.directory.clone(), 0).search(
+            &filter,
+            &Wanted::new(&filter),
+            u64::MAX,
+            &mut entries,
+        );
+        entries.into_iter().rev().map(|entry| entry.domain).collect()
     }
 
     pub(super) fn all(&self, filter: QueryFilter) -> Vec<String> {
