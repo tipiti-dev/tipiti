@@ -194,6 +194,24 @@ fn workers(config: &Path) -> usize {
     }
 }
 
+/// With one worker, the calling thread does all the work. Otherwise it would
+/// only wait, and still take turns with the worker at watching the sockets.
+fn runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = if workers == 1 {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(workers);
+        builder
+    };
+    builder
+        // Blocking work is rare: list compilation, password checks, log reads.
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
+        .enable_all()
+        .build()
+}
+
 fn run(arguments: Arguments) -> Result<(), String> {
     tipiti_platform::activity::raise_descriptor_limit();
     tipiti_platform::memory::share_heaps();
@@ -206,14 +224,8 @@ fn run(arguments: Arguments) -> Result<(), String> {
     // Without a proxy there is nothing to supervise.
     #[cfg(not(feature = "proxy"))]
     leave_root(&[&arguments.paths.data, arguments.paths.cache()], Some(&arguments.paths.config))?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers(&arguments.paths.config))
-        // Blocking work is rare: list compilation, password checks, log reads.
-        .max_blocking_threads(4)
-        .thread_keep_alive(std::time::Duration::from_secs(5))
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start the runtime: {e}"))?;
+    let runtime =
+        runtime(workers(&arguments.paths.config)).map_err(|e| format!("cannot start the runtime: {e}"))?;
     runtime.block_on(async {
         let launcher = launcher(&arguments).await?;
         let app = App::start(arguments.paths, Config::for_profile(arguments.profile), launcher).await?;
@@ -319,6 +331,23 @@ mod tests {
         }
         let error = parse(&["--data", ""]).err().unwrap();
         assert!(error.contains("invalid path: \"\""), "{error}");
+    }
+
+    #[test]
+    fn one_worker_needs_no_thread_of_its_own() {
+        use tokio::runtime::RuntimeFlavor::{CurrentThread, MultiThread};
+        for (workers, flavor) in [(1, CurrentThread), (2, MultiThread), (3, MultiThread)] {
+            let runtime = runtime(workers).unwrap();
+            assert_eq!(runtime.handle().runtime_flavor(), flavor, "{workers} workers");
+            assert_eq!(runtime.metrics().num_workers(), workers);
+            // Sockets, timers and blocking work are there with every number.
+            let works = runtime.block_on(async {
+                let _socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                tokio::task::spawn_blocking(|| true).await.unwrap()
+            });
+            assert!(works, "{workers} workers");
+        }
     }
 
     #[test]
