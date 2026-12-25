@@ -72,7 +72,7 @@ export function Settings() {
             label="Compiled lists"
             used={used('limits.lists')}
             minimum="1MiB"
-            help="About 10 MB for each million domains."
+            help="About 7 MB for each million domains."
           />
           <Size path="limits.list_download" label="Largest list download" minimum="256KiB" />
           <Size

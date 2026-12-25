@@ -1,14 +1,14 @@
 use crate::{
     parse::{Rule, parse_line},
     set::{
-        CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, MAGIC, NameHashes, PRECEDENCE, SECTIONS, VERSION,
-        scope_key,
+        CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, MAGIC, PRECEDENCE, SECTIONS, VERSION, bucket,
+        combo_size, directory_size, name_hash, rest_size, scope_key,
     },
 };
 use std::{
     collections::HashMap,
     fmt, fs,
-    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, Seek, SeekFrom, Write},
     path::Path,
 };
 use xxhash_rust::xxh3::Xxh3;
@@ -94,7 +94,7 @@ impl Compiler {
         let Some(name) = name.get_mut(..rule.domain.len()) else { return };
         name.copy_from_slice(rule.domain.as_bytes());
         name.make_ascii_lowercase();
-        let Some(hash) = NameHashes::new(name, self.seed).full() else { return };
+        let Some(hash) = name_hash(name, self.seed) else { return };
         let section = PRECEDENCE.iter().position(|p| *p == (rule.allow, rule.important));
         let runs = &mut self.runs[section.unwrap_or(SECTIONS - 1)];
         let key = scope_key(hash, rule.scope);
@@ -130,12 +130,16 @@ impl Compiler {
             }
         }
         let names = self.lists.iter().fold(String::new(), |all, id| all + id + "\n");
-        let rules: usize = counts.iter().sum();
-        let size = HEADER_LEN + rules * 10 + combos.masks.len() * 8 + names.len();
-        if size as u64 > self.limit {
-            return Err(CompileError::TooLarge { needed: size as u64, limit: self.limit });
+        let combo_size = combo_size(combos.masks.len());
+        let sections = counts.map(|count| SectionPlan::new(count, combo_size));
+        let sections_size: u64 = sections.iter().map(|section| section.size).sum();
+        let needed = (HEADER_LEN + combos.masks.len() * 8 + names.len()) as u64 + sections_size;
+        // A directory counts entries with 32 bits, and a smaller file has fewer.
+        let limit = self.limit.min(u32::MAX.into());
+        if needed > limit {
+            return Err(CompileError::TooLarge { needed, limit });
         }
-        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs: self.runs, counts, combos, size })
+        Ok(Plan { seed: self.seed, lists: self.lists.len(), names, runs: self.runs, sections, combos })
     }
 
     /// Builds the set in memory; meant for short custom rule sets.
@@ -163,106 +167,121 @@ struct Plan {
     lists: usize,
     names: String,
     runs: [Vec<Run>; SECTIONS],
-    /// Distinct keys in each section.
-    counts: [usize; SECTIONS],
+    sections: [SectionPlan; SECTIONS],
     combos: Combos,
-    size: usize,
+}
+
+struct SectionPlan {
+    /// Distinct keys.
+    count: usize,
+    /// There are `1 << bits` buckets.
+    bits: u32,
+    /// Bytes of the entries and the directory.
+    size: u64,
+}
+
+impl SectionPlan {
+    /// Aims for 16 to 32 keys in a bucket: a lookup then reads one or two cache
+    /// lines, and the directory adds at most a quarter of a byte per key. If
+    /// more buckets save a byte of every key and that pays for them, they win.
+    fn new(count: usize, combo_size: usize) -> Self {
+        if count == 0 {
+            return Self { count, bits: 0, size: 0 };
+        }
+        let with_bits = |bits| {
+            let size = count as u64 * (rest_size(bits) + combo_size) as u64 + directory_size(bits);
+            Self { count, bits, size }
+        };
+        let bits = (count / 16).max(1).ilog2();
+        let (few, many) = (with_bits(bits), with_bits(bits.next_multiple_of(8)));
+        if many.size <= few.size { many } else { few }
+    }
 }
 
 impl Plan {
     fn into_bytes(self) -> io::Result<Vec<u8>> {
-        let mut out = io::Cursor::new(Vec::with_capacity(self.size));
+        let mut out = io::Cursor::new(Vec::new());
         self.write_to(&mut out)?;
         Ok(out.into_inner())
     }
 
     fn replace_file(self, temporary: &Path, path: &Path) -> io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        let mut file = options.read(true).write(true).create(true).truncate(true).open(temporary)?;
+        let mut file = fs::File::create(temporary)?;
         self.write_to(&mut file)?;
         file.sync_all()?;
         drop(file);
         fs::rename(temporary, path)
     }
 
-    fn write_to(self, out: &mut (impl Read + Write + Seek)) -> io::Result<()> {
-        let mut header = Vec::with_capacity(HEADER_LEN);
-        header.extend_from_slice(&MAGIC);
-        header.extend_from_slice(&VERSION.to_le_bytes());
-        header.extend_from_slice(&(self.lists as u32).to_le_bytes());
-        header.extend_from_slice(&self.seed.to_le_bytes());
-        header.extend_from_slice(&[0; 8]);
-        let mut push = |value: usize| header.extend_from_slice(&(value as u64).to_le_bytes());
-        // Hashes come first so that they stay 8-byte aligned.
-        let rules: usize = self.counts.iter().sum();
-        let masks_at = HEADER_LEN + rules * 8;
-        let combos_at = masks_at + self.combos.masks.len() * 8;
-        let mut before = 0;
-        for count in self.counts {
-            push(count);
-            push(HEADER_LEN + before * 8);
-            push(combos_at + before * 2);
-            before += count;
-        }
-        push(self.combos.masks.len());
-        push(masks_at);
-        push(combos_at + rules * 2);
-        push(self.names.len());
-        out.write_all(&header)?;
+    /// Writes from start to end through a small buffer, except for the checksum.
+    fn write_to(self, out: &mut (impl Write + Seek)) -> io::Result<()> {
+        out.write_all(&MAGIC)?;
+        out.write_all(&VERSION.to_le_bytes())?;
+        out.write_all(&(self.lists as u32).to_le_bytes())?;
+        out.write_all(&self.seed.to_le_bytes())?;
+        out.write_all(&[0; 8])?;
 
-        // Hashes and combos are far apart in the file. Two small buffers fill
-        // both parts in one pass, so neither has to fit in memory.
-        let mut hashes = Part { at: HEADER_LEN as u64, buffer: Vec::new() };
-        let mut combos = Part { at: combos_at as u64, buffer: Vec::new() };
-        for (key, mask) in self.runs.iter().flat_map(|runs| Merge::new(runs)) {
-            hashes.push(out, &key.to_le_bytes())?;
-            combos.push(out, &self.combos.index(mask).to_le_bytes())?;
+        let mut body = io::BufWriter::new(Checksummed { out: &mut *out, checksum: Xxh3::with_seed(0) });
+        let mut push = |value: u64| body.write_all(&value.to_le_bytes());
+        let mut at = HEADER_LEN as u64;
+        for section in &self.sections {
+            push(section.count as u64)?;
+            push(section.bits.into())?;
+            push(at)?;
+            at += section.size;
         }
-        for mask in &self.combos.masks {
-            hashes.push(out, &mask.to_le_bytes())?;
+        let masks = &self.combos.masks;
+        push(masks.len() as u64)?;
+        push(at)?;
+        push(at + masks.len() as u64 * 8)?;
+        push(self.names.len() as u64)?;
+        for (runs, section) in self.runs.iter().zip(&self.sections).filter(|(_, s)| s.count > 0) {
+            self.write_section(runs, section, &mut body)?;
         }
-        combos.push(out, self.names.as_bytes())?;
-        hashes.flush(out)?;
-        combos.flush(out)?;
-
-        // The parts were not written in order, but the checksum needs them so.
-        out.seek(SeekFrom::Start(CHECKSUM_AT as u64 + 8))?;
-        let mut checksum = Xxh3::with_seed(0);
-        let mut body = BufReader::with_capacity(PART_BUFFER, &mut *out);
-        loop {
-            let bytes = body.fill_buf()?;
-            if bytes.is_empty() {
-                break;
-            }
-            checksum.update(bytes);
-            let length = bytes.len();
-            body.consume(length);
+        for mask in masks {
+            body.write_all(&mask.to_le_bytes())?;
         }
+        body.write_all(self.names.as_bytes())?;
+        let checksum = body.into_inner().map_err(io::IntoInnerError::into_error)?.checksum.digest();
         out.seek(SeekFrom::Start(CHECKSUM_AT as u64))?;
-        out.write_all(&checksum.digest().to_le_bytes())
+        out.write_all(&checksum.to_le_bytes())
+    }
+
+    fn write_section(&self, runs: &[Run], section: &SectionPlan, out: &mut impl Write) -> io::Result<()> {
+        let (rest, combo_size) = (rest_size(section.bits), combo_size(self.combos.masks.len()));
+        let buckets = 1 << section.bits;
+        // Where each bucket starts; empty ones start where the next one does.
+        let mut directory: Vec<u32> = Vec::with_capacity(buckets + 1);
+        for (n, (key, mask)) in Merge::new(runs).enumerate() {
+            let reached = bucket(key, section.bits) + 1;
+            if directory.len() < reached {
+                directory.resize(reached, n as u32);
+            }
+            let mut entry = [0; 10];
+            entry[..8].copy_from_slice(&key.to_le_bytes());
+            entry[rest..rest + 2].copy_from_slice(&self.combos.index(mask).to_le_bytes());
+            out.write_all(&entry[..rest + combo_size])?;
+        }
+        directory.resize(buckets + 1, section.count as u32);
+        directory.iter().try_for_each(|offset| out.write_all(&offset.to_le_bytes()))
     }
 }
 
-const PART_BUFFER: usize = 16 << 10;
-
-/// A part of the file that is written through its own buffer.
-struct Part {
-    at: u64,
-    buffer: Vec<u8>,
+/// Computes the checksum of everything written through it.
+struct Checksummed<W> {
+    out: W,
+    checksum: Xxh3,
 }
 
-impl Part {
-    fn push(&mut self, out: &mut (impl Write + Seek), bytes: &[u8]) -> io::Result<()> {
-        self.buffer.extend_from_slice(bytes);
-        if self.buffer.len() < PART_BUFFER { Ok(()) } else { self.flush(out) }
+impl<W: Write> Write for Checksummed<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.out.write(bytes)?;
+        self.checksum.update(&bytes[..written]);
+        Ok(written)
     }
 
-    fn flush(&mut self, out: &mut (impl Write + Seek)) -> io::Result<()> {
-        out.seek(SeekFrom::Start(self.at))?;
-        out.write_all(&self.buffer)?;
-        self.at += self.buffer.len() as u64;
-        self.buffer.clear();
-        Ok(())
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
     }
 }
 
@@ -428,6 +447,7 @@ mod tests {
     use super::*;
     use crate::Scope;
     use std::collections::BTreeMap;
+    use xxhash_rust::xxh3::xxh3_64_with_seed;
 
     const ALL: u64 = u64::MAX;
 
@@ -501,8 +521,8 @@ mod tests {
             assert!(set.lookup(format!("host{n}.example").as_bytes(), ALL).is_some(), "host{n}.example");
             assert!(set.lookup(format!("miss{n}.example").as_bytes(), ALL).is_none(), "miss{n}.example");
         }
-        // 8 bytes of hash and 2 of attribution for each domain.
-        assert!(set.size_bytes() < 50_000 * 10 + 1024, "{}", set.size_bytes());
+        // 7 bytes for each domain and up to a quarter for the directory.
+        assert!(set.size_bytes() < 50_000 * 29 / 4 + 1024, "{}", set.size_bytes());
     }
 
     #[test]
@@ -531,53 +551,34 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// The file as described in `set.rs`, built the simple way.
-    fn reference_file(seed: u64, lists: &[String], rules: &[(u8, Rule<'_>)]) -> Vec<u8> {
+    /// Keys and lists of each section, collected the simple way.
+    fn reference(seed: u64, rules: &[(u8, Rule<'_>)]) -> [Vec<(u64, u64)>; SECTIONS] {
         let mut sections: [BTreeMap<u64, u64>; SECTIONS] = Default::default();
         for (list, rule) in rules {
             let section = PRECEDENCE.iter().position(|p| *p == (rule.allow, rule.important)).unwrap();
-            let hash = NameHashes::new(rule.domain.as_bytes(), seed).full().unwrap();
+            let hash = name_hash(rule.domain.as_bytes(), seed).unwrap();
             *sections[section].entry(scope_key(hash, rule.scope)).or_default() |= 1 << list;
         }
-        let mut masks: Vec<u64> = Vec::new();
-        let (mut hashes, mut indexes) = (Vec::new(), Vec::new());
-        for (key, mask) in sections.iter().flatten() {
-            let index = masks.iter().position(|m| m == mask).unwrap_or_else(|| {
-                masks.push(*mask);
-                masks.len() - 1
-            });
-            hashes.extend(key.to_le_bytes());
-            indexes.extend((index as u16).to_le_bytes());
+        sections.map(|keys| keys.into_iter().collect())
+    }
+
+    /// Repeatable random numbers.
+    fn random_numbers() -> impl FnMut() -> u64 {
+        let mut state = 1;
+        move || {
+            state = xxh3_64_with_seed(b"next", state);
+            state
         }
-        let names: String = lists.iter().map(|id| format!("{id}\n")).collect();
-        let masks_at = HEADER_LEN + hashes.len();
-        let indexes_at = masks_at + masks.len() * 8;
-        let mut words = Vec::new();
-        let mut before = 0;
-        for section in &sections {
-            words.extend([section.len(), HEADER_LEN + before * 8, indexes_at + before * 2]);
-            before += section.len();
-        }
-        words.extend([masks.len(), masks_at, indexes_at + indexes.len(), names.len()]);
-        let words: Vec<u8> = words.iter().flat_map(|word| (*word as u64).to_le_bytes()).collect();
-        let masks: Vec<u8> = masks.iter().flat_map(|mask| mask.to_le_bytes()).collect();
-        let body = [words, hashes, masks, indexes, names.into_bytes()].concat();
-        let checksum = xxhash_rust::xxh3::xxh3_64_with_seed(&body, 0);
-        let (version, count) = (VERSION.to_le_bytes(), (lists.len() as u32).to_le_bytes());
-        [&MAGIC[..], &version, &count, &seed.to_le_bytes(), &checksum.to_le_bytes(), &body].concat()
     }
 
     #[test]
-    fn files_match_a_simple_reference() {
+    fn sets_match_a_simple_reference() {
         const SCOPES: [Scope; 3] = [Scope::Suffix, Scope::Exact, Scope::Subdomains];
         let lists: Vec<String> = (0..5).map(|n| format!("list{n}")).collect();
         let names: Vec<String> = (0..300).map(|n| format!("host{n}.example")).collect();
-        // Each number decides one rule. There are more numbers than rules, so many repeat.
-        let mut state = 1u64;
-        let mut random = |below: usize| {
-            state = xxhash_rust::xxh3::xxh3_64_with_seed(b"next", state);
-            (state % below as u64) as usize
-        };
+        // There are fewer different rules than this makes, so many repeat.
+        let mut number = random_numbers();
+        let mut random = |below: usize| (number() % below as u64) as usize;
         let rules: Vec<(u8, Rule<'_>)> = (0..30_000)
             .map(|_| {
                 let (allow, important) = PRECEDENCE[random(SECTIONS)];
@@ -585,16 +586,13 @@ mod tests {
                 (random(lists.len()) as u8, Rule { domain, scope, allow, important })
             })
             .collect();
-        let expected = reference_file(42, &lists, &rules);
-        let differs_at = |compiler: Compiler| {
-            let bytes = compiler.finish().unwrap().into_bytes().unwrap();
-            let same = bytes.iter().zip(&expected).take_while(|(a, b)| a == b).count();
-            (same < bytes.len().max(expected.len())).then_some(same)
-        };
+        let expected = reference(42, &rules);
 
         let mut one_by_one = Compiler::new(42, lists.clone());
         rules.iter().for_each(|(list, rule)| one_by_one.add_rule(*list, *rule));
-        assert_eq!(differs_at(one_by_one), None, "first different byte with add_rule");
+        let one_by_one = one_by_one.build().unwrap();
+        assert!(one_by_one.rules() == expected, "add_rule changed the {} rules", one_by_one.len());
+        assert_eq!(one_by_one.lists(), lists);
 
         let mut whole_lists = Compiler::new(42, lists.clone());
         for list in 0..lists.len() as u8 {
@@ -604,7 +602,81 @@ mod tests {
             let count = whole_lists.add_list(list, false, text.as_bytes()).unwrap();
             assert_eq!(count.skipped, 0, "rules of list {list} that were not understood");
         }
-        assert_eq!(differs_at(whole_lists), None, "first different byte with add_list");
+        let whole_lists = whole_lists.build().unwrap();
+        assert!(whole_lists.rules() == expected, "add_list changed the {} rules", whole_lists.len());
+    }
+
+    /// Nothing is lost: every size of entry gives back all 64 bits of a key.
+    #[test]
+    fn keys_survive_every_number_of_buckets_and_combos() {
+        for (count, combos, stride) in [
+            (1, 1, 8),
+            (100, 2, 9),
+            (400, 300, 10),
+            (3_000, 1, 7),
+            (3_000, 256, 8),
+            (3_000, 257, 9),
+            (250_000, 1, 6),
+            (250_000, 3, 7),
+            (250_000, 300, 8),
+        ] {
+            let mut keys: Vec<u64> = std::iter::repeat_with(random_numbers()).take(count).collect();
+            // Both ends of the range, and two keys that differ only in the last bit.
+            keys.extend([0, 1, u64::MAX]);
+            keys.sort_unstable();
+            let expected: Vec<(u64, u64)> =
+                keys.iter().enumerate().map(|(n, key)| (*key, (n % combos) as u64 + 1)).collect();
+            let mut compiler = Compiler::new(1, (0..9).map(|n| format!("list{n}")).collect());
+            for list in 0..9 {
+                let own = expected.iter().filter(|(_, mask)| mask >> list & 1 == 1);
+                compiler.runs[3].push(Run { list, keys: own.map(|(key, _)| *key).collect() });
+            }
+            let set = compiler.build().unwrap();
+            let case = format!("{count} keys in {combos} groups");
+            assert!(set.rules()[3] == expected, "{case} are different after compiling");
+            assert_eq!(set.stride(3), stride, "bytes for each of {case}");
+            for (key, mask) in &expected {
+                assert_eq!(set.lists_with(3, *key), *mask, "lists with {key:x} of {case}");
+                let missing = key ^ 2;
+                if keys.binary_search(&missing).is_err() {
+                    assert_eq!(set.lists_with(3, missing), 0, "lists with {missing:x}, not in {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bucket_counts_keep_sets_small() {
+        for (count, bits) in [
+            (0, 0),
+            (1, 0),
+            (100, 2),
+            (1_000, 8),
+            (5_000, 8),
+            (50_000, 11),
+            (200_000, 13),
+            (250_000, 16),
+            (2_000_000, 16),
+            (5_000_000, 18),
+        ] {
+            let plan = SectionPlan::new(count, 0);
+            assert_eq!(plan.bits, bits, "bits for {count} keys");
+            // A whole key and a quarter of a byte, even for the smallest sets.
+            let most = count as u64 * 33 / 4 + 8;
+            assert!(plan.size <= most, "{} bytes for {count} keys | expected: at most {most}", plan.size);
+        }
+    }
+
+    /// Few labels take a shorter path than many.
+    #[test]
+    fn names_of_any_depth_find_their_parents() {
+        let set = compile(&["||x.example^"]);
+        for labels in [1, 13, 14, 15, 16, 100, 121] {
+            let name = "a.".repeat(labels) + "x.example";
+            assert_eq!(rule(&set, &name, ALL).as_deref(), Some("||x.example^"), "{labels} labels below");
+            let name = "a.".repeat(labels) + "y.example";
+            assert_eq!(rule(&set, &name, ALL), None, "{labels} labels below another name");
+        }
     }
 
     #[test]
@@ -666,19 +738,11 @@ mod tests {
     }
 
     #[test]
-    fn parts_are_written_side_by_side() {
-        let mut out = io::Cursor::new(Vec::new());
-        let length = PART_BUFFER + 100;
-        let mut parts = [0, length].map(|at| Part { at: at as u64, buffer: Vec::new() });
-        for n in 0..length {
-            for (part, byte) in parts.iter_mut().zip([n as u8, 255]) {
-                part.push(&mut out, &[byte]).unwrap();
-                assert!(part.buffer.len() < PART_BUFFER, "{} bytes in memory", part.buffer.len());
-            }
-        }
-        parts.iter_mut().for_each(|part| part.flush(&mut out).unwrap());
-        let expected: Vec<u8> = (0..length).map(|n| n as u8).chain(vec![255; length]).collect();
-        assert!(out.into_inner() == expected, "the parts are not where they belong");
+    fn the_checksum_covers_only_what_was_written() {
+        let mut room = [0; 4];
+        let mut out = Checksummed { out: &mut room[..], checksum: Xxh3::with_seed(0) };
+        assert_eq!(out.write(b"abcdef").unwrap(), 4);
+        assert_eq!(out.checksum.digest(), xxh3_64_with_seed(b"abcd", 0));
     }
 
     #[test]
@@ -704,6 +768,88 @@ mod tests {
             }
             assert!(DomainSet::from_bytes(bytes[..at].into()).is_err(), "length {at}");
         }
+    }
+
+    /// Writes `values` over the file and makes the checksum fit again.
+    fn forge(bytes: &[u8], values: &[(usize, &[u8])]) -> Result<DomainSet, FormatError> {
+        let mut bytes = bytes.to_vec();
+        for (at, value) in values {
+            bytes[*at..at + value.len()].copy_from_slice(value);
+        }
+        let checksum = xxh3_64_with_seed(&bytes[CHECKSUM_AT + 8..], 0);
+        bytes[CHECKSUM_AT..CHECKSUM_AT + 8].copy_from_slice(&checksum.to_le_bytes());
+        DomainSet::from_bytes(bytes.into())
+    }
+
+    /// 100 blocked names in three groups of lists, in four buckets.
+    fn intact_file() -> Vec<u8> {
+        let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
+        for n in 0..100 {
+            let domain = format!("host{n}.example");
+            let rule = Rule { domain: &domain, scope: Scope::Suffix, allow: false, important: false };
+            (0..2).filter(|list| (n % 3 + 1) >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
+        }
+        compiler.finish().unwrap().into_bytes().unwrap()
+    }
+
+    #[test]
+    fn hostile_files_are_rejected_for_the_right_reason() {
+        const SECTION: usize = 32 + 3 * 24;
+        const TAIL: usize = SECTION + 24;
+        const DIRECTORY: usize = HEADER_LEN + 100 * 9;
+        let bytes = intact_file();
+        assert_eq!(forge(&bytes, &[]).unwrap().len(), 100);
+        let max = &u64::MAX.to_le_bytes()[..];
+        for (at, value, expected) in [
+            (SECTION, max, "out of range"),
+            (SECTION, &101u64.to_le_bytes(), "directory out of order"),
+            (SECTION + 8, &33u64.to_le_bytes(), "too many buckets"),
+            (SECTION + 8, max, "out of range|too many buckets"),
+            (SECTION + 8, &32u64.to_le_bytes(), "directory out of range"),
+            (SECTION + 16, max, "out of range"),
+            (SECTION + 16, &(bytes.len() as u64 - 8).to_le_bytes(), "section out of range"),
+            (TAIL, max, "out of range"),
+            (TAIL, &2u64.to_le_bytes(), "combo out of range"),
+            (TAIL + 8, max, "out of range"),
+            (TAIL + 16, max, "out of range"),
+            (TAIL + 24, max, "out of range"),
+            (HEADER_LEN + 8, &[3], "combo out of range"),
+            (DIRECTORY, &[1], "directory out of order"),
+            (DIRECTORY + 4, &[101], "directory out of order"),
+            (DIRECTORY + 8, &[0; 4], "directory out of order"),
+            (DIRECTORY + 16, &[99], "directory out of order"),
+            (DIRECTORY + 16, &[101], "directory out of order"),
+        ] {
+            let error = forge(&bytes, &[(at, value)]).map_err(|error| error.to_string());
+            let error = error.expect_err(&format!("{value:?} at byte {at} was accepted"));
+            assert!(
+                expected.split('|').any(|part| error.contains(part)),
+                "{value:?} at byte {at}: {error} | expected: {expected}"
+            );
+        }
+    }
+
+    /// Like the fuzz target `domain_set`, but part of every test run.
+    #[test]
+    fn forged_files_never_panic() {
+        let bytes = intact_file();
+        let mut number = random_numbers();
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let at = number() as usize % (bytes.len() - 8);
+            // Small numbers get further than large ones.
+            let value = (number() >> (number() % 64)).to_le_bytes();
+            let length = [1, 4, 8][number() as usize % 3];
+            let Ok(set) = forge(&bytes, &[(at, &value[..length])]) else { continue };
+            accepted += 1;
+            for n in 0..100 {
+                let name = format!("host{n}.example");
+                if let Some(hit) = set.lookup(name.as_bytes(), ALL) {
+                    hit.rule(&name);
+                }
+            }
+        }
+        assert!(accepted > 1_000, "accepted files: {accepted} | expected: more than 1000");
     }
 
     #[test]
