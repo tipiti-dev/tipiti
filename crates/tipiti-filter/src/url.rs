@@ -4,6 +4,7 @@
 use crate::is_domain_rule;
 use adblock::{
     Engine,
+    engine::RegexDiscardPolicy,
     lists::{FilterSet, ParseOptions},
     request::Request,
     resources::{MimeType, PermissionMask, Resource, ResourceType},
@@ -15,6 +16,8 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -51,11 +54,23 @@ pub struct Scriptlet {
 
 pub struct UrlEngine {
     engine: Engine,
+    /// Set by every question that can compile a pattern.
+    is_used: AtomicBool,
     /// Rules in use.
     pub rules: u64,
     /// Scriptlets and redirect bodies available to rules.
     pub scriptlets: usize,
 }
+
+/// A rule with `*` or `^` is compiled when a URL needs it, and then takes 13 to
+/// 18 KiB. The engine keeps it until nothing has used it for `UNUSED`, and
+/// looks for such patterns once per `CLEANUP`. With a shorter time, browsing
+/// compiles the same patterns again and again.
+const UNUSED: Duration = Duration::from_secs(180);
+const CLEANUP: Duration = Duration::from_secs(30);
+/// Longest time a pattern stays after its last use, if
+/// [`UrlEngine::discard_unused_patterns`] is called every second.
+pub const PATTERNS_KEPT: Duration = Duration::from_secs(UNUSED.as_secs() + CLEANUP.as_secs() + 2);
 
 /// Identifies what compiled rules were made from.
 pub type RulesKey = [u8; 32];
@@ -183,11 +198,32 @@ impl UrlEngine {
         }
         let scriptlets = resources.len();
         engine.use_resources(resources);
-        Self { engine, rules, scriptlets }
+        let engine = Self { engine, is_used: AtomicBool::new(false), rules, scriptlets };
+        engine.discard_patterns(UNUSED, CLEANUP);
+        engine
+    }
+
+    /// Whether anybody asked something since the last call.
+    pub fn take_used(&self) -> bool {
+        self.is_used.load(Ordering::Relaxed) && self.is_used.swap(false, Ordering::Relaxed)
+    }
+
+    /// Frees compiled patterns that were not used for a while. The engine does
+    /// this only when it is asked something, so after the last request it would
+    /// keep them.
+    pub fn discard_unused_patterns(&self) {
+        self.discard_patterns(UNUSED, CLEANUP);
+    }
+
+    /// Setting the policy also applies the one before. Unlike a request, it
+    /// looks at no rule, so it cannot keep a pattern in use.
+    fn discard_patterns(&self, discard_unused_time: Duration, cleanup_interval: Duration) {
+        self.engine.set_regex_discard_policy(RegexDiscardPolicy { cleanup_interval, discard_unused_time });
     }
 
     /// `kind` is a request type such as `script` or `document`.
     pub fn check(&self, url: &str, source: &str, kind: &str, method: &str) -> Check {
+        self.is_used.store(true, Ordering::Relaxed);
         let Ok(request) = Request::new(url, source, kind, method) else { return Check::default() };
         let result = self.engine.check_network_request(&request);
         if !result.should_block() {
@@ -199,11 +235,13 @@ impl UrlEngine {
 
     /// Extra Content-Security-Policy directives that rules ask for.
     pub fn content_security_policy(&self, url: &str) -> Option<String> {
+        self.is_used.store(true, Ordering::Relaxed);
         let request = Request::new(url, url, "document", "get").ok()?;
         self.engine.get_csp_directives(&request)
     }
 
     pub fn page(&self, url: &str) -> PageRules {
+        self.is_used.store(true, Ordering::Relaxed);
         let rules = self.engine.url_cosmetic_resources(url);
         let mut hide: Vec<_> = rules.hide_selectors.into_iter().collect();
         hide.sort_unstable();
@@ -342,6 +380,37 @@ mod tests {
         let cleaned = check("https://cdn.example/?a=1&utm_source=x", "document").cleaned_url;
         assert_eq!(cleaned.as_deref(), Some("https://cdn.example/?a=1"));
         assert_eq!(engine.check("not a url", "", "script", "GET"), Check::default());
+    }
+
+    #[test]
+    fn unused_patterns_are_freed_without_a_request() {
+        // Rules without a word apply to every URL, so any request would use them.
+        let list = "/ad*x^\n*a*b^$csp=sandbox\n@@*a*b^$generichide\n";
+        let engine = UrlEngine::new([list.to_owned()], [], None);
+        assert!(!engine.take_used(), "nobody has asked anything");
+        let ask = || {
+            assert!(engine.check("https://a.example/adxx/b/", "", "script", "get").blocked_by.is_some());
+            assert!(engine.content_security_policy("https://a.example/b/").is_some());
+            assert!(!engine.page("https://a.example/b/").generic);
+        };
+        let compiled = || {
+            let patterns = engine.engine.get_debug_info().regex_debug_info.regex_data;
+            patterns.iter().filter(|pattern| pattern.regex.is_some()).count()
+        };
+        ask();
+        assert!(engine.take_used() && !engine.take_used(), "the use is reported once");
+        assert_eq!(compiled(), 3, "each rule needs a pattern");
+        engine.discard_unused_patterns();
+        assert_eq!(compiled(), 3, "patterns in use were freed");
+
+        // The next call applies this policy.
+        engine.discard_patterns(Duration::from_millis(1), Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        engine.discard_unused_patterns();
+        assert_eq!(compiled(), 0, "unused patterns stay compiled");
+        assert!(!engine.take_used(), "freeing patterns counts as use");
+        ask();
+        assert_eq!(compiled(), 3, "patterns are compiled again when needed");
     }
 
     #[test]
