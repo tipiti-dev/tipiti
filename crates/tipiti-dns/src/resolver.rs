@@ -748,10 +748,17 @@ impl Resolver {
             async move {
                 let query = Query::new(name, qtype);
                 let key = Key::new(&query);
-                let message = match self.cache.get(&key, 0) {
-                    Some(cached) => cached.message,
-                    None => {
-                        let mut flight = self.fly(settings, key, &query, IpAddr::V4(Ipv4Addr::LOCALHOST))?;
+                let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
+                // Clients may still need an expired answer, so the cache has to keep it.
+                let message = match self.cache.get(&key, settings.stale) {
+                    Some(cached) if !cached.expired => {
+                        if cached.refresh && settings.prefetch {
+                            self.fly(settings, key, &query, client);
+                        }
+                        cached.message
+                    }
+                    _ => {
+                        let mut flight = self.fly(settings, key, &query, client)?;
                         let result = flight.wait_for(Option::is_some).await.ok()?.clone();
                         result?.ok()?.message
                     }
@@ -1020,6 +1027,33 @@ mod tests {
         assert_eq!(bench.ask("example.com", qtype::A).await.ttl, 297, "the slow refresh still landed");
         bench.main.set(Behavior::Refuse);
         assert_eq!(bench.ask("unknown.com", qtype::A).await.code, rcode::SERVFAIL);
+    }
+
+    /// The proxy and list downloads look names up in the same cache.
+    #[tokio::test(start_paused = true)]
+    async fn lookups_of_the_server_leave_expired_answers_to_clients() {
+        let bench = bench(|_| {});
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Refuse);
+        bench.router.set(Behavior::Refuse);
+        assert_eq!(bench.resolver.addresses("example.com").await, [] as [IpAddr; 0], "an expired answer");
+        let answer = bench.ask("example.com", qtype::A).await;
+        assert_eq!((answer.addresses().len(), answer.ttl), (1, STALE_TTL), "the answer for a client");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_of_the_server_refresh_popular_names() {
+        let bench = bench(|c| c.dns.block_ipv6 = true);
+        for _ in 0..5 {
+            bench.ask("example.com", qtype::A).await;
+        }
+        tokio::time::sleep(Duration::from_secs(290)).await;
+        // The cache asks for a refresh only once, so this lookup has to start it.
+        assert_eq!(bench.resolver.addresses("example.com").await.len(), 1);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(bench.main.received(), 2, "queries to the upstream");
+        assert!(bench.ask("example.com", qtype::A).await.ttl > 290, "the refreshed answer");
     }
 
     #[tokio::test(start_paused = true)]
