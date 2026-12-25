@@ -380,7 +380,7 @@
           "limits": {
             "$ref": "#/components/schemas/LimitsConfig",
             "default": {
-              "dns_cache": "8MiB",
+              "dns_cache": "5MiB",
               "inflight": 2048,
               "list_download": "48MiB",
               "lists": "16MiB",
@@ -945,7 +945,7 @@
         "properties": {
           "dns_cache": {
             "$ref": "#/components/schemas/ByteSize",
-            "default": "8MiB"
+            "default": "5MiB"
           },
           "inflight": {
             "default": 2048,

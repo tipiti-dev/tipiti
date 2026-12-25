@@ -455,7 +455,7 @@ impl Default for FilterConfig {
 impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
-            dns_cache: ByteSize::mib(8),
+            dns_cache: ByteSize::mib(5),
             lists: ByteSize::mib(16),
             list_download: ByteSize::mib(48),
             log_memory: ByteSize::mib(1),
