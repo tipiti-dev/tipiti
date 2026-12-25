@@ -166,7 +166,8 @@ impl Origin {
             None => false,
         };
         if !usable {
-            *guard = Some(self.reconnect(shared).await?);
+            // Boxed, because every request would have room for a handshake otherwise.
+            *guard = Some(Box::pin(self.reconnect(shared)).await?);
         }
         match guard.as_mut() {
             Some(Sender::Http2(sender)) => {

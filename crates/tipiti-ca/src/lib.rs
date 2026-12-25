@@ -12,7 +12,7 @@ use rcgen::{
 use rustls::{
     crypto::aws_lc_rs::sign::any_ecdsa_type,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
-    sign::CertifiedKey,
+    sign::{CertifiedKey, SigningKey},
 };
 use std::{
     collections::HashMap,
@@ -63,6 +63,8 @@ pub struct Authority {
     /// One key for all leaves: creating keys is slow, and separate ones would
     /// protect nothing, since this process holds them all.
     leaf_key: KeyPair,
+    /// The same key as handshakes use it.
+    leaf_signer: Arc<dyn SigningKey>,
     leaves: Mutex<HashMap<String, Leaf>>,
 }
 
@@ -121,6 +123,9 @@ impl Authority {
         let key = fs::read_to_string(directory.join(INTERMEDIATE_KEY))
             .map_err(|e| format!("cannot read {INTERMEDIATE_KEY}: {e}"))?;
         let key = KeyPair::from_pem(&key).map_err(failed("the issuer"))?;
+        let leaf_key = KeyPair::generate().map_err(failed("a key"))?;
+        let leaf_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let leaf_signer = any_ecdsa_type(&leaf_der).map_err(|e| format!("cannot use the leaf key: {e}"))?;
         Ok(Self {
             directory: directory.to_owned(),
             fingerprint: fingerprint(&root),
@@ -130,7 +135,8 @@ impl Authority {
             issuer: Issuer::from_ca_cert_der(&intermediate, key).map_err(failed("the issuer"))?,
             intermediate,
             intermediate_expires,
-            leaf_key: KeyPair::generate().map_err(failed("a key"))?,
+            leaf_key,
+            leaf_signer,
             leaves: Mutex::default(),
         })
     }
@@ -267,10 +273,8 @@ impl Authority {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.use_authority_key_identifier_extension = true;
         let certificate = params.signed_by(&self.leaf_key, &self.issuer).map_err(failed("a certificate"))?;
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der()));
-        let key = any_ecdsa_type(&key).map_err(|e| format!("cannot use the leaf key: {e}"))?;
         let chain = vec![certificate.der().clone(), self.intermediate.clone()];
-        Ok(Leaf { certified: Arc::new(CertifiedKey::new(chain, key)), expires })
+        Ok(Leaf { certified: Arc::new(CertifiedKey::new(chain, self.leaf_signer.clone())), expires })
     }
 }
 
@@ -322,6 +326,7 @@ mod tests {
             let leaf = authority.leaf(host).unwrap();
             verify(authority.root_der(), &leaf, host).unwrap_or_else(|e| panic!("{host}: {e}"));
             assert!(Arc::ptr_eq(&leaf, &authority.leaf(host).unwrap()), "{host} is cached");
+            assert!(Arc::ptr_eq(&leaf.key, &authority.leaf_signer), "{host} has its own copy of the key");
         }
         assert!(
             verify(authority.root_der(), &authority.leaf("example.com").unwrap(), "example.net").is_err()
