@@ -106,6 +106,13 @@ impl Lists {
         let _ = tipiti_platform::files::write_atomic(&self.directory.join("index.json"), &bytes);
     }
 
+    /// Whether the file of a downloaded list is missing or has another size than
+    /// when it was saved. A power loss can cut off the end of a file.
+    fn is_damaged(&self, id: &str, meta: &Meta) -> bool {
+        let is_downloaded = meta.updated > 0;
+        is_downloaded && !fs::metadata(self.file(id)).is_ok_and(|file| file.len() == meta.bytes)
+    }
+
     /// Ids, versions and paths of downloaded lists that are enabled, for the
     /// URL engine. A file left from another address has version 0.
     #[cfg(feature = "proxy")]
@@ -113,10 +120,9 @@ impl Lists {
         let state = self.state();
         let lists = config.filter.list.iter().filter(|l| l.enabled && l.kind == ListKind::Block);
         lists
-            .map(|l| {
-                let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url);
-                (l.id.clone(), meta.map_or(0, |m| m.version), self.file(&l.id))
-            })
+            .map(|l| (l, state.index.lists.get(&l.id).filter(|m| m.url == l.url)))
+            .filter(|(l, meta)| !meta.is_some_and(|m| self.is_damaged(&l.id, m)))
+            .map(|(l, meta)| (l.id.clone(), meta.map_or(0, |m| m.version), self.file(&l.id)))
             .filter(|(.., path)| path.is_file())
             .collect()
     }
@@ -170,9 +176,20 @@ impl Lists {
             .filter(|l| self.file(&l.id).is_file())
             .filter_map(|l| {
                 let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url)?;
-                Some((l.id.clone(), l.kind == ListKind::Allow, meta.version))
+                (!self.is_damaged(&l.id, meta))
+                    .then(|| (l.id.clone(), l.kind == ListKind::Allow, meta.version))
             })
             .collect()
+    }
+
+    /// Ids of enabled lists that have to be downloaded again.
+    fn damaged(&self, config: &Config) -> Vec<String> {
+        let state = self.state();
+        let is_damaged = |l: &&ListConfig| {
+            let meta = state.index.lists.get(&l.id).filter(|m| l.enabled && m.url == l.url);
+            meta.is_some_and(|m| self.is_damaged(&l.id, m))
+        };
+        config.filter.list.iter().filter(is_damaged).map(|l| l.id.clone()).collect()
     }
 
     /// The last compiled set, whatever its age. Lists removed since then are
@@ -194,10 +211,21 @@ impl Lists {
     /// the set in use is still right, or that the new one was rejected.
     /// Reads and sorts whole lists, so call it off the async threads.
     pub fn compile(&self, config: &Config, seed: u64) -> Option<Arc<DomainSet>> {
+        let damaged = self.damaged(config);
         let inputs = self.inputs(config);
         let previous = self.state().index.compiled.clone();
+        let warning = |effect| {
+            let is_one = !damaged.is_empty();
+            is_one.then(|| format!("{effect}: the files of these lists are damaged: {}", damaged.join(", ")))
+        };
+        if previous.inputs.iter().any(|(id, ..)| damaged.contains(id)) {
+            // The set in use still has the rules that the file has lost.
+            self.state().compile_error = warning("The previous lists stay active until the next download");
+            return None;
+        }
+        let incomplete = warning("Some rules are missing until the next download");
         if previous.inputs == inputs && self.directory.join(&previous.file).is_file() {
-            self.state().compile_error = None;
+            self.state().compile_error = incomplete;
             return None;
         }
         // The old file may still be mapped, so each set gets its own name.
@@ -212,7 +240,7 @@ impl Lists {
                         (meta.domains, meta.skipped) = (count.domains, count.skipped);
                     }
                 }
-                state.compile_error = None;
+                state.compile_error = incomplete;
                 state.index.compiled = Compiled { file: file.clone(), inputs };
                 drop(state);
                 self.save_index();
@@ -254,7 +282,9 @@ impl Lists {
     fn remove_old_sets(&self, current: &str) {
         for entry in fs::read_dir(&self.directory).into_iter().flatten().flatten() {
             let name = entry.file_name();
-            if name.to_str().is_some_and(|n| n.starts_with("domains-") && n != current) {
+            // The id of a list can start with `domains-` too.
+            let is_set = |n: &str| n.starts_with("domains-") && !n.ends_with(".txt");
+            if name.to_str().is_some_and(|n| is_set(n) && n != current) {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -275,6 +305,7 @@ impl Lists {
             match state.index.lists.get(&list.id).filter(|m| m.url == list.url) {
                 None => true,
                 Some(meta) if meta.failures > 0 => now >= meta.retry_at,
+                Some(meta) if self.is_damaged(&list.id, meta) => true,
                 Some(meta) => meta.checked == 0 || interval > 0 && now >= meta.checked + interval,
             }
         };
@@ -322,7 +353,8 @@ impl Lists {
         self.save_index();
     }
 
-    /// `None` means that the list did not change.
+    /// `None` means that the list did not change. A damaged list is downloaded
+    /// even then.
     async fn update_one(
         &self,
         list: &ListConfig,
@@ -331,8 +363,9 @@ impl Lists {
         tls: &TlsConnector,
     ) -> Result<Option<Meta>, String> {
         let path = self.file(&list.id);
+        let previous = self.state().index.lists.get(&list.id).cloned();
         let previous =
-            self.state().index.lists.get(&list.id).filter(|m| m.url == list.url && path.is_file()).cloned();
+            previous.filter(|m| m.url == list.url && path.is_file() && !self.is_damaged(&list.id, m));
         let validators = previous
             .as_ref()
             .map(|m| Validators { etag: m.etag.clone(), modified: m.modified.clone() })
@@ -418,12 +451,16 @@ async fn off_thread<T: Send + 'static>(
 /// Checks that a download is a list at all, then puts it in place. Servers
 /// like to answer errors with a friendly page and status 200.
 fn accept(temporary: &Path, path: &Path) -> Result<(u64, ListCount), String> {
-    let file = File::open(temporary).map_err(|e| e.to_string())?;
+    let file = File::options().read(true).write(true).open(temporary).map_err(|e| e.to_string())?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
-    let count = count_rules(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let count = count_rules(BufReader::new(&file)).map_err(|e| e.to_string())?;
     if count.domains == 0 && !looks_like_rules(temporary) {
         return Err("the download has no usable rules; the previous version stays active".into());
     }
+    // The index is synced too. Without this, it could survive a power loss that
+    // the end of the list does not.
+    file.sync_all().map_err(|e| format!("cannot save the list: {e}"))?;
+    drop(file);
     fs::rename(temporary, path).map_err(|e| format!("cannot save the list: {e}"))?;
     Ok((bytes, count))
 }
@@ -580,6 +617,90 @@ mod tests {
             warnings.len() == 1 && warnings[0].starts_with("No list is active: "),
             "warnings: {warnings:?} | expected: one that starts with \"No list is active: \""
         );
+    }
+
+    /// One turn of the daemon's loop, in which lists are only downloaded when due.
+    async fn turn(lists: &Lists, fixture: &Fixture, seed: u64) -> Option<Arc<DomainSet>> {
+        let before = lists.compile(&fixture.config, seed);
+        lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+        lists.compile(&fixture.config, seed + 1).or(before)
+    }
+
+    /// The source did not change, so its validators must not prevent the download.
+    #[tokio::test]
+    async fn a_damaged_list_is_downloaded_again() {
+        let fixture = Fixture::new("damaged", &["||a.com^\n||b.com^\n", "||c.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        let file = fixture.lists.file("list0");
+        for (seed, damage) in [(10, "shortened"), (20, "missing")] {
+            match damage {
+                "missing" => fs::remove_file(&file).unwrap(),
+                _ => fs::write(&file, "||a.com^\n").unwrap(),
+            }
+            fixture.rewrite(1, &format!("||c{seed}.com^\n"));
+            fixture.lists.request_update(Some("list1".into()));
+            let lists = &fixture.lists;
+            let set = turn(lists, &fixture, seed).await.unwrap_or_else(|| panic!("{damage}: not compiled"));
+            for name in ["a.com", "b.com", &format!("c{seed}.com")] {
+                assert!(blocks(&set, name), "{damage}: {name} is not blocked | expected: blocked");
+            }
+            assert_eq!(lists.warnings(&fixture.config), [""; 0], "{damage}: warnings after the download");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_damaged_list_that_cannot_be_downloaded_keeps_the_previous_set_and_warns() {
+        let mut fixture = Fixture::new("damaged-gone", &["||a.com^\n||b.com^\n", "||c.com^\n"]);
+        drop(fixture.update(1).await.unwrap());
+        fs::write(fixture.lists.file("list0"), "||a.com^\n").unwrap();
+        fs::remove_file(&fixture.config.filter.list[0].url).unwrap();
+        fixture.rewrite(1, "||d.com^\n");
+        assert!(fixture.update(2).await.is_none(), "a set with half a list replaced a whole one");
+        assert!(blocks(&fixture.lists.open_compiled(), "b.com"), "b.com is not blocked | expected: blocked");
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            warnings[0].starts_with("The previous lists stay active") && warnings[0].contains("list0"),
+            "warnings: {warnings:?} | expected: one about the damaged file of list0"
+        );
+        let now = unix_seconds();
+        assert_eq!(fixture.lists.due(&fixture.config, now + 5).len(), 0, "downloads without a pause");
+        assert_eq!(fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5).len(), 1);
+
+        // Without an earlier set, the intact lists are better than none.
+        fixture.lists.state().index.compiled = Compiled::default();
+        let set = fixture.lists.compile(&fixture.config, 3).expect("a set of the intact lists");
+        assert!(blocks(&set, "d.com") && !blocks(&set, "a.com"));
+        assert!(fixture.lists.compile(&fixture.config, 4).is_none(), "compiled again without a reason");
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            warnings[0].starts_with("Some rules are missing") && warnings[0].contains("list0"),
+            "warnings: {warnings:?} | expected: one about the missing rules of list0"
+        );
+        // The proxy must not use half a list either.
+        #[cfg(feature = "proxy")]
+        assert_eq!(fixture.lists.files(&fixture.config).iter().map(|f| &f.0).collect::<Vec<_>>(), ["list1"]);
+
+        // Lists that are not in use need no file.
+        fixture.config.filter.list[0].enabled = false;
+        fixture.lists.compile(&fixture.config, 5);
+        assert!(!fixture.lists.warnings(&fixture.config).iter().any(|w| w.contains("list0")));
+    }
+
+    /// Compiled sets have names that start the same way.
+    #[tokio::test]
+    async fn a_list_id_may_start_like_the_name_of_a_compiled_set() {
+        let mut fixture = Fixture::new("id", &["||a.com^\n"]);
+        fixture.config.filter.list[0].id = "domains-mine".into();
+        for seed in [1, 2] {
+            fixture.rewrite(0, &format!("||a{seed}.com^\n"));
+            fixture.update(seed).await.unwrap();
+            let (file, directory) = (fixture.lists.file("domains-mine"), fixture.directory.join("data"));
+            assert!(file.is_file(), "the file of the list was deleted with the old sets");
+            let sets = fs::read_dir(directory).unwrap().flatten();
+            let sets = sets.filter(|e| e.path().extension().is_some_and(|e| e == "bin")).count();
+            // Windows keeps a set as long as it is mapped, which it is not here.
+            assert_eq!(sets, 1, "compiled sets after update {seed}");
+        }
     }
 
     #[tokio::test]
