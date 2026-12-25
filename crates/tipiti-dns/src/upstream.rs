@@ -74,7 +74,10 @@ impl Upstream {
     }
 
     fn record(&self, outcome: Outcome) {
-        self.health(|h| h.record(outcome, now(), random() as u32));
+        // Only failures use it, to spread their next try.
+        let is_success = matches!(outcome, Outcome::Success { .. } | Outcome::Overtaken);
+        let jitter = if is_success { 0 } else { random() as u32 };
+        self.health(|h| h.record(outcome, now(), jitter));
     }
 
     fn note_error(&self, error: String) {
@@ -159,7 +162,7 @@ pub struct Resolved {
     pub upstream: Arc<str>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolveError {
     /// The resolver validated the answer and it is forged or broken.
     Bogus,
@@ -335,7 +338,8 @@ impl Upstreams {
             upstream.health(|health| Candidate::new(health, *weight))
         };
         let candidates: Vec<_> = pool.members.iter().map(candidate).collect();
-        let mut waiting = order(pool.strategy, &candidates, mix(client), random()).into_iter();
+        let chance = if pool.strategy == Strategy::Weighted { random() } else { 0 };
+        let mut waiting = order(pool.strategy, &candidates, mix(client), chance).into_iter();
         let mut attempts: Vec<Attempt> = Vec::with_capacity(2);
         let mut launch_at = Instant::now();
         loop {
@@ -528,6 +532,8 @@ pub(crate) mod testing {
         /// Never answers, like a dropped packet.
         Silent,
         Refuse,
+        /// A defect in the program.
+        Panic,
     }
 
     /// An upstream whose behaviour tests can change at any time.
@@ -583,6 +589,7 @@ pub(crate) mod testing {
                         Ok(raw)
                     }
                     Behavior::Silent => std::future::pending().await,
+                    Behavior::Panic => panic!("a fake defect"),
                     Behavior::Refuse => Err(TransportError("connection refused".into())),
                 }
             })

@@ -1,7 +1,7 @@
 //! The parts of the DNS message format a forwarder needs. Answers stay in
 //! their original bytes; only ids, flags, TTLs and EDNS are rewritten.
 
-use std::{fmt, net::IpAddr};
+use std::{fmt, net::IpAddr, sync::Arc};
 
 pub const HEADER: usize = 12;
 /// Largest message with a 16-bit length prefix.
@@ -420,7 +420,8 @@ impl Iterator for Records<'_> {
 /// A checked upstream answer, without its EDNS record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
-    pub message: Box<[u8]>,
+    /// Shared by the cache and everyone who waits for it.
+    pub message: Arc<[u8]>,
     pub code: u8,
     /// Seconds this answer may be reused.
     pub ttl: u32,

@@ -11,11 +11,14 @@ use crate::{
 use arc_swap::ArcSwap;
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tipiti_policy::{Client, DomainRules, PolicyEngine, Verdict};
@@ -205,21 +208,80 @@ struct Landed {
     message: Arc<[u8]>,
     code: u8,
     has_cname: bool,
-    upstream: Arc<str>,
+    /// `None` when the answer came from the cache.
+    upstream: Option<Arc<str>>,
 }
 
-type Flight = watch::Receiver<Option<Result<Landed, Arc<ResolveError>>>>;
+impl From<&Cached> for Landed {
+    fn from(cached: &Cached) -> Self {
+        let Cached { message, code, has_cname, .. } = cached;
+        Self { message: message.clone(), code: *code, has_cname: *has_cname, upstream: None }
+    }
+}
+
+type FlightResult = Result<Landed, ResolveError>;
+/// Announces the result to the queries that joined.
+type Announcement = watch::Receiver<Option<FlightResult>>;
+
+/// A resolution that runs in the task of the query that started it, which saves
+/// waking another task, often on another thread. Others may wait for the same
+/// answer, so it moves to a task of its own when it is dropped unfinished.
+struct OwnFlight(Option<Pin<Box<dyn Future<Output = FlightResult> + Send>>>);
+
+impl Future for OwnFlight {
+    type Output = FlightResult;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<FlightResult> {
+        // Only `drop` takes the resolution out before it is finished.
+        let Some(resolution) = &mut self.0 else { return Poll::Ready(Err(ResolveError::Exhausted)) };
+        let result = resolution.as_mut().poll(context);
+        if result.is_ready() {
+            self.0 = None;
+        }
+        result
+    }
+}
+
+impl Drop for OwnFlight {
+    fn drop(&mut self) {
+        // One that panicked cannot go on, and without a runtime nothing can.
+        if let Some(resolution) = self.0.take()
+            && !std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(resolution);
+        }
+    }
+}
+
+enum Flight {
+    Own(OwnFlight),
+    Joined(Announcement),
+}
+
+impl Flight {
+    /// The result, or `None` when the task that ran the resolution failed.
+    async fn land(self) -> Option<FlightResult> {
+        match self {
+            Self::Own(flight) => Some(flight.await),
+            Self::Joined(mut announcement) => {
+                announcement.wait_for(Option::is_some).await.ok().and_then(|result| (*result).clone())
+            }
+        }
+    }
+}
 
 /// A query that needs an upstream. Pass it to [`Resolver::finish`].
 pub struct Pending {
     request: Box<[u8]>,
-    query: Query,
+    query: Arc<Query>,
     client: IpAddr,
     who: Client,
     verdict: Verdict,
     started: Instant,
     limit: usize,
-    flight: Flight,
+    /// Taken when somebody waits for it.
+    flight: Option<Flight>,
     stale: Option<Cached>,
     /// The answer belongs to this local record and gets its name.
     alias: bool,
@@ -255,7 +317,7 @@ pub enum Step {
 /// The question as the pipeline sees it.
 struct Asked<'a> {
     request: &'a [u8],
-    query: Query,
+    query: &'a Query,
     client: IpAddr,
     who: Client,
     started: Instant,
@@ -269,7 +331,7 @@ pub struct Resolver {
     filter: ArcSwap<Filter>,
     neighbors: ArcSwap<HashMap<IpAddr, [u8; 6]>>,
     cache: Cache,
-    flights: Mutex<HashMap<Key, Flight>>,
+    flights: Mutex<HashMap<Key, Announcement>>,
     inflight: AtomicU32,
     /// Client queries waiting for a flight; several can wait for one.
     waiting: AtomicU32,
@@ -437,7 +499,7 @@ impl Resolver {
         }
         let filter = self.filter.load();
         let who = self.identify_with(&filter, client);
-        let asked = Asked { request, query, client, who, started, limit };
+        let asked = Asked { request, query: &query, client, who, started, limit };
         self.answer(&settings, &filter, asked, out)
     }
 
@@ -448,7 +510,7 @@ impl Resolver {
         asked: Asked<'_>,
         out: &mut Vec<u8>,
     ) -> Step {
-        let Asked { request, ref query, limit, .. } = asked;
+        let Asked { request, query, limit, .. } = asked;
         let name = query.name.as_str();
         let mut local = |code: u8, data: LocalData<'_>, ttl: u32| {
             wire::write_local(out, request, query, code, data, ttl, limit);
@@ -459,16 +521,15 @@ impl Resolver {
             // RFC 8482: a minimal answer is enough and cannot be abused.
             return local(rcode::NOERROR, LocalData::Empty, LOCAL_TTL);
         }
-        let mut resolved = *query;
-        let mut alias = false;
+        // The question for the upstream when it is not the client's.
+        let mut alias = None;
         if let Some(record) = settings.record(name) {
             match record.alias {
                 Some(target) if matches!(query.qtype, qtype::A | qtype::AAAA) => {
                     if let Some(record) = settings.record(target.as_str()).filter(|r| r.alias.is_none()) {
                         return local(rcode::NOERROR, LocalData::Addresses(&record.addresses), record.ttl);
                     }
-                    resolved.name = target;
-                    alias = true;
+                    alias = Some(Query { name: target, ..*query });
                 }
                 Some(target) if query.qtype == qtype::CNAME => {
                     return local(rcode::NOERROR, LocalData::Name(&target), record.ttl);
@@ -499,25 +560,22 @@ impl Resolver {
             return Step::Reply;
         }
 
-        let key = Key::new(&resolved);
+        let resolved = alias.as_ref().unwrap_or(query);
+        let key = Key::new(resolved);
         let mut stale = None;
         if let Some(cached) = self.cache.get(&key, settings.stale) {
             if !cached.expired {
                 if cached.refresh && settings.prefetch {
-                    self.fly(settings, key, &resolved, asked.client);
+                    // Dropping it lets it run on its own.
+                    drop(self.fly(settings, key, || Arc::new(*resolved), asked.client));
                 }
-                let landed = Landed {
-                    message: cached.message,
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    upstream: Arc::from(""),
-                };
+                let landed = Landed::from(&cached);
                 self.deliver(
                     settings,
                     filter,
                     &asked,
                     verdict,
-                    alias,
+                    alias.is_some(),
                     &landed,
                     Age::Fresh(cached.age),
                     Outcome::Cached,
@@ -528,16 +586,13 @@ impl Resolver {
             stale = Some(cached);
         }
         let is_full = self.waiting.load(Ordering::Relaxed) >= settings.inflight_limit;
-        let flight = if is_full { None } else { self.fly(settings, key, &resolved, asked.client) };
+        let shared = Arc::new(*query);
+        let asked_upstream = || alias.map_or_else(|| shared.clone(), Arc::new);
+        let flight = if is_full { None } else { self.fly(settings, key, asked_upstream, asked.client) };
         let Some(flight) = flight else {
-            let local = settings.destination(&resolved).is_none();
-            if let Some(cached) = stale.filter(|_| !local) {
-                let landed = Landed {
-                    message: cached.message,
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    upstream: Arc::from(""),
-                };
+            let local = settings.destination(resolved).is_none();
+            if let Some(cached) = stale.as_ref().filter(|_| !local) {
+                let (landed, alias) = (Landed::from(cached), alias.is_some());
                 let (age, outcome) = (Age::Stale(STALE_TTL), Outcome::Stale);
                 self.deliver(settings, filter, &asked, verdict, alias, &landed, age, outcome, out);
                 return Step::Reply;
@@ -550,40 +605,42 @@ impl Resolver {
         };
         Step::Wait(Box::new(Pending {
             request: request.into(),
-            query: *query,
+            query: shared,
             client: asked.client,
             who: asked.who,
             verdict,
             started: asked.started,
             limit,
-            flight,
+            flight: Some(flight),
             stale,
-            alias,
+            alias: alias.is_some(),
             settings: settings.clone(),
             filter: filter.clone(),
             _waiting: Waiting::new(self),
         }))
     }
 
-    /// Joins the resolution already running for this question, or starts one.
-    /// `None` means that the name is local or that too many queries wait.
+    /// Joins the resolution already running for this question, or prepares one
+    /// that runs when the caller waits for it or drops it. `None` means that
+    /// the name is local or that too many queries wait.
     fn fly(
         self: &Arc<Self>,
         settings: &Arc<Settings>,
         key: Key,
-        query: &Query,
+        query: impl FnOnce() -> Arc<Query>,
         client: IpAddr,
     ) -> Option<Flight> {
-        let (pool, fallback) = settings.destination(query)?;
+        let query = query();
+        let (pool, fallback) = settings.destination(&query)?;
         let mut flights = self.flights.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(flight) = flights.get(&key) {
-            return Some(flight.clone());
+        if let Some(announcement) = flights.get(&key) {
+            return Some(Flight::Joined(announcement.clone()));
         }
         if flights.len() >= settings.inflight_limit as usize {
             return None;
         }
         let (sender, receiver) = watch::channel(None);
-        flights.insert(key.clone(), receiver.clone());
+        flights.insert(key.clone(), receiver);
         self.inflight.store(flights.len() as u32, Ordering::Relaxed);
         drop(flights);
         // An answer under settings that were just replaced is not for the cache.
@@ -591,52 +648,50 @@ impl Resolver {
         let generation = self.cache.generation();
         let is_current = Arc::ptr_eq(settings, &self.settings.load());
         let guard = FlightGuard { resolver: self.clone(), key };
-        let (settings, query) = (settings.clone(), Arc::new(*query));
+        let settings = settings.clone();
         let client_hash = client_hash(client);
-        tokio::spawn(async move {
+        Some(Flight::Own(OwnFlight(Some(Box::pin(async move {
             let result =
                 settings.upstreams.resolve(pool, fallback, &query, client_hash, settings.limits).await;
             let result = match result {
                 Ok(resolved) => {
-                    let Answer { message, code, has_cname, .. } = &resolved.answer;
+                    let Answer { ref message, code, has_cname, .. } = resolved.answer;
                     if is_current {
                         guard.resolver.cache.insert(guard.key.clone(), &resolved.answer, generation);
                     }
                     Ok(Landed {
-                        message: message.as_ref().into(),
-                        code: *code,
-                        has_cname: *has_cname,
-                        upstream: resolved.upstream,
+                        message: message.clone(),
+                        code,
+                        has_cname,
+                        upstream: Some(resolved.upstream),
                     })
                 }
-                Err(error) => Err(Arc::new(error)),
+                Err(error) => Err(error),
             };
             // Leave the table first, so that nobody joins a finished flight.
             drop(guard);
-            let _ = sender.send(Some(result));
-        });
-        Some(receiver)
+            // Most have no company. Nobody can join any more.
+            if sender.receiver_count() > 0 {
+                let _ = sender.send(Some(result.clone()));
+            }
+            result
+        })))))
     }
 
     /// Waits for the upstream answer and writes the reply.
     pub async fn finish(&self, mut pending: Box<Pending>, out: &mut Vec<u8>) {
-        let result = {
-            let landed = async {
-                match pending.flight.wait_for(Option::is_some).await {
-                    Ok(result) => (*result).clone(),
-                    Err(_) => None,
-                }
-            };
-            match &pending.stale {
-                // A slow refresh continues in the background for the next client.
-                Some(_) => timeout(STALE_AFTER, landed).await.unwrap_or(None),
-                None => landed.await,
+        let result = match pending.flight.take() {
+            // A slow refresh continues in the background for the next client.
+            Some(flight) if pending.stale.is_some() => {
+                timeout(STALE_AFTER, flight.land()).await.unwrap_or(None)
             }
+            Some(flight) => flight.land().await,
+            None => None,
         };
         let Pending { settings, filter, .. } = &*pending;
         let asked = Asked {
             request: &pending.request,
-            query: pending.query,
+            query: &pending.query,
             client: pending.client,
             who: pending.who,
             started: pending.started,
@@ -644,33 +699,17 @@ impl Resolver {
         };
         let (landed, age, outcome) = match (result, &pending.stale) {
             (Some(Ok(landed)), _) => (landed, Age::Fresh(0), Outcome::Forwarded),
-            (Some(Err(error)), stale) if stale.is_none() || *error == ResolveError::Bogus => {
+            (Some(Err(error)), stale) if stale.is_none() || error == ResolveError::Bogus => {
                 return self.fail(filter, &asked, pending.verdict, out);
             }
-            (_, Some(cached)) => {
-                let landed = Landed {
-                    message: cached.message.clone(),
-                    code: cached.code,
-                    has_cname: cached.has_cname,
-                    upstream: Arc::from(""),
-                };
-                (landed, Age::Stale(STALE_TTL), Outcome::Stale)
-            }
+            (_, Some(cached)) => (Landed::from(cached), Age::Stale(STALE_TTL), Outcome::Stale),
             _ => return self.fail(filter, &asked, pending.verdict, out),
         };
         self.deliver(settings, filter, &asked, pending.verdict, pending.alias, &landed, age, outcome, out);
     }
 
     fn fail(&self, filter: &Filter, asked: &Asked<'_>, verdict: Verdict, out: &mut Vec<u8>) {
-        wire::write_local(
-            out,
-            asked.request,
-            &asked.query,
-            rcode::SERVFAIL,
-            LocalData::Empty,
-            0,
-            asked.limit,
-        );
+        wire::write_local(out, asked.request, asked.query, rcode::SERVFAIL, LocalData::Empty, 0, asked.limit);
         self.report(filter, asked, Outcome::Failed, rcode::SERVFAIL, None, verdict, &asked.query.name);
     }
 
@@ -701,10 +740,10 @@ impl Resolver {
                 }
             }
         }
-        let upstream = Some(&*landed.upstream).filter(|u| !u.is_empty());
+        let upstream = landed.upstream.as_deref();
         if alias {
             let answer = Answer {
-                message: landed.message.as_ref().into(),
+                message: landed.message.clone(),
                 code: landed.code,
                 ttl: 0,
                 has_cname: false,
@@ -769,35 +808,29 @@ impl Resolver {
                 let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
                 // Clients may need an expired answer too, so the cache has to keep it.
                 let cached = self.cache.get(&key, settings.stale);
+                let fly = || self.fly(settings, key, || Arc::new(query), client);
                 let message = match cached {
                     Some(cached) if !cached.expired => {
                         if cached.refresh && settings.prefetch {
-                            self.fly(settings, key, &query, client);
+                            // Dropping it lets it run on its own.
+                            drop(fly());
                         }
                         cached.message
                     }
                     expired => {
-                        let result = match self.fly(settings, key, &query, client) {
-                            Some(mut flight) => {
-                                flight.wait_for(Option::is_some).await.ok().and_then(|r| (*r).clone())
-                            }
+                        let result = match fly() {
+                            Some(flight) => flight.land().await,
                             None => None,
                         };
                         match result {
                             Some(Ok(landed)) => landed.message,
-                            Some(Err(error)) if *error == ResolveError::Bogus => return None,
+                            Some(Err(ResolveError::Bogus)) => return None,
                             _ => expired?.message,
                         }
                     }
                 };
-                let answer = Answer {
-                    message: message.as_ref().into(),
-                    code: 0,
-                    ttl: 0,
-                    has_cname: false,
-                    truncated: false,
-                    bogus: false,
-                };
+                let answer =
+                    Answer { message, code: 0, ttl: 0, has_cname: false, truncated: false, bogus: false };
                 Some(answer.addresses())
             }
         };
@@ -1243,5 +1276,110 @@ mod tests {
             assert_eq!(answer.addresses().len(), 1, "{change}: the waiting client gets its answer");
             assert_eq!(bench.resolver.cache_used(), 0, "bytes in the cache after {change}");
         }
+    }
+
+    impl Bench {
+        /// Starts a query that must wait. Returns it with its request.
+        fn begin(&self, name: &str) -> (Query, Box<Pending>) {
+            let query = Query::new(name.parse().unwrap(), qtype::A);
+            let step =
+                self.resolver.begin(&query.encode(9, false), CLIENT.parse().unwrap(), true, &mut Vec::new());
+            match step {
+                Step::Wait(pending) => (query, pending),
+                _ => panic!("{name}: answered at once | expected: waits for the upstream"),
+            }
+        }
+
+        async fn finish(&self, (query, pending): (Query, Box<Pending>)) -> Answer {
+            let mut out = Vec::new();
+            self.resolver.finish(pending, &mut out).await;
+            Answer::parse(&out, &query, TtlLimits { min: 0, max: u32::MAX, negative: u32::MAX }).unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_joined_query_survives_the_one_that_started_the_resolution() {
+        for wait_ms in [None, Some(0), Some(50)] {
+            let bench = bench(|_| {});
+            bench.main.set(Behavior::Reply { after_ms: 100 });
+            let owner = bench.begin("example.com");
+            let joined = bench.begin("example.com");
+            assert!(matches!(joined.1.flight, Some(Flight::Joined(_))), "the second query joins");
+            match wait_ms {
+                None => drop(owner),
+                Some(ms) => {
+                    let cancelled = timeout(Duration::from_millis(ms), bench.finish(owner)).await;
+                    assert!(cancelled.is_err(), "cancelled after {ms} ms");
+                }
+            }
+            let answer = timeout(Duration::from_secs(1), bench.finish(joined)).await;
+            let answer =
+                answer.unwrap_or_else(|_| panic!("owner dropped after {wait_ms:?} ms: still waiting"));
+            assert_eq!(answer.addresses().len(), 1, "owner dropped after {wait_ms:?} ms");
+            assert_eq!((bench.main.received(), bench.resolver.inflight()), (1, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_refresh_goes_on_for_those_who_joined_after_a_stale_answer() {
+        let bench = bench(|c| c.dns.block_ipv6 = true);
+        bench.ask("example.com", qtype::A).await;
+        tokio::time::sleep(Duration::from_secs(400)).await;
+        bench.main.set(Behavior::Reply { after_ms: 1_000 });
+        let started = tokio::time::Instant::now();
+        assert_eq!(bench.ask("example.com", qtype::A).await.ttl, STALE_TTL);
+        assert_eq!(started.elapsed(), STALE_AFTER, "time to the stale answer");
+        assert_eq!(bench.resolver.inflight(), 1, "the refresh still runs");
+        // The server itself takes no stale answers, so it waits for the refresh.
+        let addresses = timeout(Duration::from_secs(1), bench.resolver.addresses("example.com")).await;
+        assert!(!addresses.expect("the refresh ends").is_empty());
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "time to the fresh answer");
+        assert_eq!((bench.main.received(), bench.resolver.inflight()), (2, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_joins_a_finished_resolution() {
+        let bench = bench(|_| {});
+        // An answer that is not cached, so only the table could serve it again.
+        bench.main.set(Behavior::Code { code: rcode::SERVFAIL, after_ms: 10 });
+        let (owner, joined) = (bench.begin("example.com"), bench.begin("example.com"));
+        let later = async {
+            assert_eq!(bench.finish(joined).await.code, rcode::SERVFAIL);
+            // The announcement is out, so the resolution must have left the table.
+            let next = bench.begin("example.com");
+            assert!(matches!(next.1.flight, Some(Flight::Own(_))), "joined a finished resolution");
+            bench.finish(next).await;
+        };
+        tokio::join!(later, bench.finish(owner));
+        assert_eq!((bench.main.received(), bench.resolver.inflight()), (2, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_defect_in_a_resolution_does_not_leave_others_waiting() {
+        let bench = bench(|_| {});
+        bench.main.set(Behavior::Panic);
+        let (owner, joined) = (bench.begin("example.com"), bench.begin("example.com"));
+        let resolver = bench.resolver.clone();
+        let owner = tokio::spawn(async move { resolver.finish(owner.1, &mut Vec::new()).await });
+        let answer = timeout(Duration::from_secs(1), bench.finish(joined)).await.expect("an answer");
+        assert_eq!(answer.code, rcode::SERVFAIL);
+        assert!(owner.await.unwrap_err().is_panic());
+        bench.main.set(Behavior::Reply { after_ms: 1 });
+        assert_eq!(bench.address("example.com").await, "10.0.0.1", "the name can be asked again");
+        assert_eq!(bench.resolver.inflight(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_popular_name_is_refreshed_without_anyone_waiting() {
+        let bench = bench(|_| {});
+        for _ in 0..5 {
+            bench.ask("example.com", qtype::A).await;
+        }
+        tokio::time::sleep(Duration::from_secs(290)).await;
+        assert_eq!(bench.address("example.com").await, "10.0.0.1");
+        assert_eq!(bench.last_outcome(), Outcome::Cached);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((bench.main.received(), bench.resolver.inflight()), (2, 0));
+        assert!(bench.ask("example.com", qtype::A).await.ttl > 290, "the refreshed answer");
     }
 }

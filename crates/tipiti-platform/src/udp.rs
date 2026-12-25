@@ -5,7 +5,7 @@ use quinn_udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     io::{self, IoSliceMut},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr, UdpSocket},
 };
 
 /// Queries are small; anything longer than this is not a DNS query.
@@ -18,15 +18,22 @@ const SOCKET_BUFFER: usize = 512 << 10;
 /// reports a socket as writable again after every datagram it sends, and each
 /// report would wake the daemon for nothing.
 #[cfg(unix)]
-struct Watched(tokio::io::unix::AsyncFd<UdpSocket>);
+type Arrivals = tokio::io::unix::AsyncFd<UdpSocket>;
+
+#[cfg(unix)]
+fn watch_arrivals(socket: UdpSocket) -> io::Result<Arrivals> {
+    // SAFETY: a `UdpSocket` keeps its descriptor open and never changes it.
+    let watched = unsafe { Arrivals::register_with_interest(socket, tokio::io::Interest::READABLE) };
+    Ok(watched?)
+}
+
+#[cfg(unix)]
+struct Watched(Arrivals);
 
 #[cfg(unix)]
 impl Watched {
     fn new(socket: UdpSocket) -> io::Result<Self> {
-        use tokio::io::{Interest, unix::AsyncFd};
-        // SAFETY: a `UdpSocket` keeps its descriptor open and never changes it.
-        let watched = unsafe { AsyncFd::register_with_interest(socket, Interest::READABLE) };
-        Ok(Self(watched?))
+        watch_arrivals(socket).map(Self)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -200,23 +207,85 @@ impl ServerSocket {
     }
 }
 
-/// A socket connected to a DNS server. Its port is random, because a forged
-/// answer must match it. Must run inside a Tokio runtime.
-pub fn query_socket(server: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    let any_port: SocketAddr =
-        if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let socket = with_random_port(|_is_random| {
-        let socket = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
-        #[cfg(windows)]
-        if _is_random {
-            randomize_port(&socket);
+fn transmit(peer: Peer, contents: &[u8]) -> Transmit<'_> {
+    Transmit { destination: peer.address, ecn: None, contents, segment_size: None, src_ip: peer.local }
+}
+
+/// Longer than any answer that an upstream may send over UDP.
+const MAX_ANSWER: usize = 4096;
+
+/// A socket for one question to one server.
+pub struct QuerySocket {
+    #[cfg(unix)]
+    socket: Arrivals,
+    #[cfg(not(unix))]
+    socket: tokio::net::UdpSocket,
+}
+
+impl QuerySocket {
+    /// Connects a new socket and sends the first datagram. The port is random,
+    /// because a forged answer must match it. Must run inside a Tokio runtime.
+    pub fn send_first(server: SocketAddr, contents: &[u8]) -> io::Result<Self> {
+        let socket = with_random_port(|_is_random| {
+            let socket = Socket::new(Domain::for_address(server), Type::DGRAM, Some(Protocol::UDP))?;
+            socket.set_nonblocking(true)?;
+            #[cfg(windows)]
+            if _is_random {
+                randomize_port(&socket);
+            }
+            // Unix picks the port in the same way when a socket only connects.
+            #[cfg(not(unix))]
+            socket.bind(&any_port(server).into())?;
+            socket.connect(&server.into())?;
+            Ok(socket)
+        })?;
+        // The runtime does not watch the socket yet, which is fine: the buffer
+        // is empty. A datagram that does not fit anyway counts as lost.
+        match socket.send(contents) {
+            Err(error) if error.kind() != io::ErrorKind::WouldBlock => return Err(error),
+            _ => {}
         }
-        socket.set_nonblocking(true)?;
-        socket.bind(&any_port.into())?;
-        socket.connect(&server.into())?;
-        Ok(socket)
-    })?;
-    tokio::net::UdpSocket::from_std(socket.into())
+        #[cfg(unix)]
+        let socket = watch_arrivals(socket.into())?;
+        #[cfg(not(unix))]
+        let socket = tokio::net::UdpSocket::from_std(socket.into())?;
+        Ok(Self { socket })
+    }
+
+    pub async fn send(&self, contents: &[u8]) -> io::Result<()> {
+        #[cfg(unix)]
+        return send_patiently(|| self.socket.get_ref().send(contents).map(drop)).await;
+        #[cfg(not(unix))]
+        self.socket.send(contents).await.map(drop)
+    }
+
+    /// Waits for a datagram and hands it to `read`. The buffer lives only
+    /// during that call, because thousands of queries can wait in an outage.
+    pub async fn receive<T>(&self, read: impl Fn(&[u8]) -> T) -> io::Result<T> {
+        #[cfg(unix)]
+        return self
+            .socket
+            .async_io(tokio::io::Interest::READABLE, |socket| {
+                let mut buffer = [0; MAX_ANSWER];
+                socket.recv(&mut buffer).map(|length| read(&buffer[..length]))
+            })
+            .await;
+        #[cfg(not(unix))]
+        loop {
+            self.socket.readable().await?;
+            let mut buffer = [0; MAX_ANSWER];
+            match self.socket.try_recv(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                received => return received.map(|length| read(&buffer[..length])),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn any_port(server: SocketAddr) -> SocketAddr {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    if server.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() }
 }
 
 /// How often to ask for a random port.
@@ -253,10 +322,6 @@ fn randomize_port(socket: &Socket) {
             size_of::<i32>() as i32,
         );
     }
-}
-
-fn transmit(peer: Peer, contents: &[u8]) -> Transmit<'_> {
-    Transmit { destination: peer.address, ecn: None, contents, segment_size: None, src_ip: peer.local }
 }
 
 /// `quinn-udp` lets the kernel merge datagrams of one flow, which suits QUIC.
@@ -440,22 +505,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_sockets_have_random_ports() {
-        for server in ["127.0.0.1:53", "[::1]:53"] {
-            // Some containers have no IPv6.
-            let Ok(first) = query_socket(server.parse().unwrap()) else { continue };
-            let mut sockets = vec![first];
-            sockets.extend((1..50).map(|_| query_socket(server.parse().unwrap()).unwrap()));
-            let mut ports: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap().port()).collect();
-            let neighbours = ports.windows(2).filter(|pair| pair[0].abs_diff(pair[1]) <= 2).count();
-            assert!(neighbours < 5, "ports {ports:?} | expected: random, not one after the other");
-            ports.sort_unstable();
-            ports.dedup();
-            assert_eq!(ports.len(), sockets.len(), "every query has a port of its own");
-        }
-    }
-
-    #[tokio::test]
     async fn wildcard_socket_replies_from_the_queried_address() {
         let server = ServerSocket::bind("0.0.0.0:0".parse().unwrap()).unwrap();
         let port = server.local_addr().unwrap().port();
@@ -479,6 +528,35 @@ mod tests {
         for n in 0..40u8 {
             let len = client.recv(&mut buffer).await.unwrap();
             assert_eq!(buffer[..len], [n; 40]);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_sockets_have_random_ports_and_hear_only_their_server() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            // Some containers have no IPv6.
+            let Ok(server) = UdpSocket::bind(address).await else { continue };
+            let stranger = UdpSocket::bind(address).await.unwrap();
+            let mut ports = Vec::new();
+            let mut buffer = [0; 64];
+            let mut sockets = Vec::new();
+            for n in 0..50u8 {
+                let socket = QuerySocket::send_first(server.local_addr().unwrap(), &[n]).unwrap();
+                let (length, client) = server.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(buffer[..length], [n]);
+                ports.push(client.port());
+                stranger.send_to(b"forged", client).await.unwrap();
+                server.send_to(&[n, n], client).await.unwrap();
+                assert_eq!(socket.receive(<[u8]>::to_vec).await.unwrap(), [n, n]);
+                socket.send(b"again").await.unwrap();
+                assert_eq!(server.recv_from(&mut buffer).await.unwrap(), (5, client));
+                sockets.push(socket);
+            }
+            let neighbours = ports.windows(2).filter(|pair| pair[0].abs_diff(pair[1]) <= 2).count();
+            assert!(neighbours < 5, "ports {ports:?} | expected: random, not one after the other");
+            ports.sort_unstable();
+            ports.dedup();
+            assert_eq!(ports.len(), sockets.len(), "every query has a port of its own");
         }
     }
 }

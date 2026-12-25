@@ -234,7 +234,7 @@ impl Cache {
         let entry = Entry {
             hash,
             key,
-            message: answer.message.as_ref().into(),
+            message: answer.message.clone(),
             stored: Instant::now(),
             ttl: answer.ttl,
             code: answer.code,

@@ -1,18 +1,12 @@
 use super::{Connector, TransportError, random, stream};
-use crate::wire::{HEADER, Name, Query, UDP_PAYLOAD};
-use std::{io, net::SocketAddr, time::Duration};
-use tipiti_platform::udp::query_socket;
-use tokio::{
-    net::UdpSocket,
-    time::{Instant, timeout_at},
-};
+use crate::wire::{HEADER, Name, Query};
+use std::{net::SocketAddr, time::Duration};
+use tipiti_platform::udp::QuerySocket;
+use tokio::time::{Instant, timeout_at};
 
 /// UDP loses packets. Without a second try, one lost packet would cost the
 /// whole timeout when there is no other upstream to ask.
 const RESEND_AFTER: Duration = Duration::from_secs(1);
-/// Longer than any answer to a query that announces `UDP_PAYLOAD`.
-const MAX_ANSWER: usize = 4096;
-const _: () = assert!(MAX_ANSWER >= UDP_PAYLOAD as usize);
 
 pub async fn exchange(connector: &Connector, query: &Query) -> Result<Vec<u8>, TransportError> {
     let addresses = connector.addresses().await?;
@@ -28,49 +22,43 @@ pub async fn exchange(connector: &Connector, query: &Query) -> Result<Vec<u8>, T
 /// Each query uses its own socket, so an attacker has to guess the source
 /// port as well as the id.
 pub async fn exchange_with(server: SocketAddr, query: &Query) -> Result<Vec<u8>, TransportError> {
-    let socket = query_socket(server)?;
     let id = random() as u16;
     let request = query.encode(id, false);
-    socket.send(&request).await?;
+    let socket = QuerySocket::send_first(server, &request)?;
     let mut resend_after = RESEND_AFTER;
     let mut resend_at = Instant::now() + resend_after;
+    // Anything that does not match may be forged, so keep listening.
+    let read = |datagram: &[u8]| is_answer(datagram, id, query).then(|| datagram.to_vec());
     loop {
         // The caller limits the whole exchange, so this ends in any case. The
         // socket stays the same, because the first answer may still arrive.
-        let Ok(ready) = timeout_at(resend_at, socket.readable()).await else {
-            socket.send(&request).await?;
-            resend_after *= 2;
-            resend_at = Instant::now() + resend_after;
-            continue;
-        };
-        ready?;
-        if let Some(answer) = receive_answer(&socket, id, query)? {
-            return Ok(answer);
+        match timeout_at(resend_at, socket.receive(read)).await {
+            Ok(received) => {
+                if let Some(answer) = received? {
+                    return Ok(answer);
+                }
+            }
+            Err(_) => {
+                socket.send(&request).await?;
+                resend_after *= 2;
+                resend_at = Instant::now() + resend_after;
+            }
         }
     }
 }
 
-/// Takes one datagram. The buffer lives only during this call, because
-/// thousands of queries can wait for an answer during an outage.
-fn receive_answer(socket: &UdpSocket, id: u16, query: &Query) -> io::Result<Option<Vec<u8>>> {
-    let mut buffer = [0; MAX_ANSWER];
-    let length = match socket.try_recv(&mut buffer) {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        received => received?,
-    };
-    let answer = &buffer[..length];
-    // Anything that does not match may be forged, so keep listening.
-    let is_answer = length > HEADER
-        && answer[..2] == id.to_be_bytes()
-        && answer[2] & 0x80 != 0
-        && Name::read(answer, HEADER).is_ok_and(|(name, _)| name == query.name);
-    Ok(is_answer.then(|| answer.to_vec()))
+fn is_answer(datagram: &[u8], id: u16, query: &Query) -> bool {
+    datagram.len() > HEADER
+        && datagram[..2] == id.to_be_bytes()
+        && datagram[2] & 0x80 != 0
+        && Name::read(datagram, HEADER).is_ok_and(|(name, _)| name == query.name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::wire::{LocalData, qtype, rcode, write_local};
+    use tokio::net::UdpSocket;
 
     #[tokio::test]
     async fn a_lost_packet_is_sent_again() {

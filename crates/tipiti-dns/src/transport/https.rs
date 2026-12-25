@@ -6,11 +6,12 @@ use bytes::Bytes;
 use h2::client::SendRequest;
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+use tipiti_protocol::config::UpstreamUrl;
 use tokio::sync::Mutex;
 
 const MESSAGE_TYPE: &str = "application/dns-message";
@@ -40,6 +41,33 @@ struct Connection {
 #[derive(Default)]
 pub struct Shared {
     current: Mutex<Option<Connection>>,
+    /// What every request to this upstream has in common.
+    template: OnceLock<Box<http::Request<()>>>,
+}
+
+impl Shared {
+    fn request(&self, connector: &Connector, length: usize) -> Result<http::Request<()>, TransportError> {
+        let mut request = match self.template.get() {
+            Some(template) => http::Request::clone(template),
+            None => {
+                let template = template(&connector.url)?;
+                http::Request::clone(self.template.get_or_init(|| Box::new(template)))
+            }
+        };
+        request.headers_mut().insert(http::header::CONTENT_LENGTH, length.into());
+        Ok(request)
+    }
+}
+
+fn template(url: &UpstreamUrl) -> Result<http::Request<()>, TransportError> {
+    let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
+    let port = if url.port == 443 { String::new() } else { format!(":{}", url.port) };
+    let message_type = http::HeaderValue::from_static(MESSAGE_TYPE);
+    http::Request::post(format!("https://{host}{port}{}", url.path))
+        .header(http::header::CONTENT_TYPE, message_type.clone())
+        .header(http::header::ACCEPT, message_type)
+        .body(())
+        .map_err(|e| TransportError::new("request", e))
 }
 
 async fn connect(connector: &Connector) -> Result<Connection, TransportError> {
@@ -104,7 +132,7 @@ pub async fn exchange(
             }
         };
         connection.activity.touch();
-        let result = request(connector, connection.sender, query).await;
+        let result = request(connector, shared, connection.sender, query).await;
         match result {
             // The server may have just closed the idle connection.
             Err(Failure::Connection(_)) if reused => {
@@ -128,20 +156,13 @@ enum Failure {
 
 async fn request(
     connector: &Connector,
+    shared: &Shared,
     sender: SendRequest<Bytes>,
     query: &Query,
 ) -> Result<Vec<u8>, Failure> {
     let broken = |e: h2::Error| Failure::Connection(TransportError::new("HTTP/2", e));
-    let url = &connector.url;
-    let host = if url.host.contains(':') { format!("[{}]", url.host) } else { url.host.clone() };
-    let port = if url.port == 443 { String::new() } else { format!(":{}", url.port) };
     let body = query.encode(0, true);
-    let request = http::Request::post(format!("https://{host}{port}{}", url.path))
-        .header("content-type", MESSAGE_TYPE)
-        .header("accept", MESSAGE_TYPE)
-        .header("content-length", body.len())
-        .body(())
-        .map_err(|e| Failure::Response(TransportError::new("request", e)))?;
+    let request = shared.request(connector, body.len()).map_err(Failure::Response)?;
     let mut sender = sender.ready().await.map_err(broken)?;
     let (response, mut stream) = sender.send_request(request, false).map_err(broken)?;
     stream.send_data(body.into(), true).map_err(broken)?;
@@ -163,4 +184,31 @@ async fn request(
         return Err(Failure::Response(TransportError("answer is too short".into())));
     }
     Ok(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::Resources;
+
+    #[test]
+    fn requests_name_the_upstream_and_their_own_length() {
+        let resources = Resources::new(vec![], rustls::RootCertStore::empty());
+        for (url, uri) in [
+            ("https://dns.example/dns-query", "https://dns.example/dns-query"),
+            ("https://dns.example:8443/dns-query", "https://dns.example:8443/dns-query"),
+            ("https://[2001:db8::1]/q", "https://[2001:db8::1]/q"),
+        ] {
+            let connector = Connector::new(url.parse().unwrap(), vec![], &resources);
+            let shared = Shared::default();
+            for length in [128, 256] {
+                let request = shared.request(&connector, length).unwrap();
+                assert_eq!((request.method(), request.uri().to_string()), (&http::Method::POST, uri.into()));
+                let headers = request.headers();
+                assert_eq!(headers.len(), 3, "{headers:?}");
+                assert!(headers["content-type"] == MESSAGE_TYPE && headers["accept"] == MESSAGE_TYPE);
+                assert_eq!(headers["content-length"], length.to_string());
+            }
+        }
+    }
 }
