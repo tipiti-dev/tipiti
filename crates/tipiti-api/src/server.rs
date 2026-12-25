@@ -562,7 +562,7 @@ async fn api<B: Backend>(
         RouteId::Status => ok(backend.status()),
         RouteId::Stats => {
             let minutes = query_parameter(request, "minutes").and_then(|m| m.parse().ok()).unwrap_or(60);
-            ok(backend.stats(minutes))
+            ok(backend.stats(minutes).await)
         }
         RouteId::Events => events(panel.clone(), identity),
         RouteId::Queries => {

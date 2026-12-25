@@ -2,9 +2,10 @@
 //! touched only when the disk log is enabled and there is something to write.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::{self, File, OpenOptions},
-    hash::Hash,
+    hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState},
     io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
@@ -13,7 +14,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tipiti_api::QueryFilter;
 use tipiti_dns::{Event, Observer, wire};
@@ -186,8 +187,8 @@ where
         }
     }
 
-    fn get(&self, id: SharedId) -> Option<&T> {
-        self.slots.get(id.index())?.value.as_deref()
+    fn get(&self, id: SharedId) -> Option<&Arc<T>> {
+        self.slots.get(id.index())?.value.as_ref()
     }
 
     /// A value with the two counters of its `Arc`.
@@ -222,6 +223,8 @@ struct Minute {
 
 struct Recent {
     entries: VecDeque<Stored>,
+    /// How many entries left, which is also the number of the oldest one here.
+    dropped: u64,
     /// The sum of [`Stored::cost`].
     own: usize,
     limit: usize,
@@ -237,6 +240,7 @@ impl Recent {
     fn new(limit: usize, last_id: u64) -> Self {
         Self {
             entries: VecDeque::new(),
+            dropped: 0,
             own: 0,
             limit,
             last_id,
@@ -285,6 +289,7 @@ impl Recent {
     /// Returns `false` when there is none.
     fn drop_oldest(&mut self) -> bool {
         let Some(oldest) = self.entries.pop_front() else { return false };
+        self.dropped += 1;
         self.release(&oldest);
         let (length, step) = (self.entries.len(), self.step());
         if length == 0 {
@@ -320,12 +325,41 @@ impl Recent {
     }
 
     fn name(&self, id: Option<SharedId>) -> Option<&str> {
-        self.names.get(id?)
+        self.names.get(id?).map(|name| &**name)
     }
 
-    fn lists(&self, entry: &Stored) -> &[String] {
-        let reason = entry.detail.as_ref().and_then(|d| d.reason.as_ref());
-        reason.and_then(|(lists, _)| self.lists.get(*lists)).unwrap_or_default()
+    fn lists(&self, entry: &Stored) -> Option<&Arc<[String]>> {
+        let (lists, _) = entry.detail.as_ref()?.reason.as_ref()?;
+        self.lists.get(*lists)
+    }
+
+    /// Entries are numbered in the order they came. The number of an entry
+    /// that left is never used again.
+    fn numbered(&self, number: u64) -> Option<&Stored> {
+        self.entries.get(usize::try_from(number.checked_sub(self.dropped)?).ok()?)
+    }
+
+    /// Copies what statistics need from the newest entries before a number, as
+    /// many as one step may read. Returns the number to go on from, or `None`
+    /// at the end of the log or at an entry older than `since`.
+    fn scan(&self, before: u64, since: u64, seed: &RandomState, found: &mut Vec<Scanned>) -> Option<u64> {
+        let end = before.saturating_sub(self.dropped).min(self.entries.len() as u64) as usize;
+        let start = end.saturating_sub(SCAN_STEP);
+        for (index, entry) in self.entries.range(start..end).enumerate().rev() {
+            if entry.id < since {
+                return None;
+            }
+            let is_blocked = entry.outcome == Outcome::Blocked;
+            found.push(Scanned {
+                number: self.dropped + (start + index) as u64,
+                domain: seed.hash_one(&*entry.domain),
+                client: entry.client,
+                device: entry.device.and_then(|name| self.names.get(name)).cloned(),
+                is_blocked,
+                lists: self.lists(entry).filter(|_| is_blocked).cloned(),
+            });
+        }
+        (start > 0).then(|| self.dropped + start as u64)
     }
 
     fn entry(&self, stored: &Stored) -> QueryEntry {
@@ -353,8 +387,78 @@ impl Recent {
             upstream: self.name(stored.upstream).map(str::to_owned),
             reason: detail
                 .and_then(|d| d.reason.as_ref())
-                .map(|(_, rule)| Reason { lists: self.lists(stored).to_vec(), rule: rule.to_string() }),
+                .zip(self.lists(stored))
+                .map(|((_, rule), lists)| Reason { lists: lists.to_vec(), rule: rule.to_string() }),
             url: detail.and_then(|d| d.url.as_deref()).map(str::to_owned),
+        }
+    }
+}
+
+/// Entries that statistics read before others get the lock. A step takes about
+/// 25 µs on a desktop, and holds the lock for a part of that.
+const SCAN_STEP: usize = 128;
+
+/// What statistics need from an entry.
+struct Scanned {
+    number: u64,
+    /// Hash of the domain with a seed of this request, because clients choose
+    /// the names. That two of 30,000 names share one has a chance of 1 in 40
+    /// billion (n² / 2⁶⁵), so names are not compared.
+    domain: u64,
+    client: IpAddr,
+    device: Option<Arc<str>>,
+    is_blocked: bool,
+    /// Only for blocked entries.
+    lists: Option<Arc<[String]>>,
+}
+
+/// For every hash of a name, its count and the number of its newest entry.
+type NameCounts = HashMap<u64, (u32, u64), BuildHasherDefault<AlreadyHashed>>;
+
+/// Uses keys that are hashes as they are.
+#[derive(Default)]
+struct AlreadyHashed(u64);
+
+impl Hasher for AlreadyHashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys are hashes already");
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+/// Who waits for a lock, so that a long task can let them go first. Unlocking
+/// is not enough: the task would lock again before a waiting thread wakes up.
+#[derive(Default)]
+struct Waiting {
+    arrived: AtomicU64,
+    served: AtomicU64,
+}
+
+impl Waiting {
+    fn lock<'a, T>(&self, mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
+        if let Ok(guard) = mutex.try_lock() {
+            return guard;
+        }
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        let guard = lock(mutex);
+        self.served.fetch_add(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// Returns when as many got the lock as had asked for it. Those who come
+    /// later wait for one step at most, so they cannot hold the task up forever.
+    fn let_them_go(&self) {
+        let arrived = self.arrived.load(Ordering::SeqCst);
+        while self.served.load(Ordering::SeqCst) < arrived {
+            // Sleeping frees the only core of a small router.
+            std::thread::sleep(Duration::from_micros(50));
         }
     }
 }
@@ -386,7 +490,9 @@ struct Settings {
 pub struct Journal {
     totals: Totals,
     settings: Mutex<Settings>,
+    /// Every DNS answer needs it. Use [`Self::recent`] to lock it.
     recent: Mutex<Recent>,
+    waiting: Waiting,
     seen: Mutex<HashMap<IpAddr, Seen>>,
     live: broadcast::Sender<Arc<QueryEntry>>,
     disk: Mutex<DiskLog>,
@@ -411,15 +517,20 @@ impl Journal {
             totals: Totals::default(),
             settings: Mutex::new(Settings { mode: config.log.queries, anonymize: config.log.anonymize }),
             recent: Mutex::new(Recent::new(config.limits.log_memory.as_usize(), disk.last_id())),
+            waiting: Waiting::default(),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
             disk: Mutex::new(disk),
         })
     }
 
+    fn recent(&self) -> MutexGuard<'_, Recent> {
+        self.waiting.lock(&self.recent)
+    }
+
     pub fn configure(&self, config: &Config) {
         *lock(&self.settings) = Settings { mode: config.log.queries, anonymize: config.log.anonymize };
-        lock(&self.recent).set_limit(config.limits.log_memory.as_usize());
+        self.recent().set_limit(config.limits.log_memory.as_usize());
         lock(&self.disk).set_limit(config.limits.log_disk.bytes());
     }
 
@@ -428,7 +539,7 @@ impl Journal {
     }
 
     pub fn memory_used(&self) -> usize {
-        lock(&self.recent).used()
+        self.recent().used()
     }
 
     pub fn disk_used(&self) -> u64 {
@@ -468,7 +579,7 @@ impl Journal {
     /// Stores an entry and passes it to the disk log and open panels.
     fn store(&self, build: impl FnOnce(&mut Recent, u64, Settings) -> Stored) {
         let settings = *lock(&self.settings);
-        let mut recent = lock(&self.recent);
+        let mut recent = self.recent();
         let id = unix_micros().max(recent.last_id + 1);
         recent.last_id = id;
         let entry = build(&mut recent, id, settings);
@@ -508,7 +619,7 @@ impl Journal {
         let mut entries = Vec::new();
         let mut oldest_in_memory = u64::MAX;
         {
-            let recent = lock(&self.recent);
+            let recent = self.recent();
             for stored in recent.entries.iter().rev() {
                 oldest_in_memory = stored.id;
                 if stored.id >= before {
@@ -536,7 +647,7 @@ impl Journal {
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        lock(&self.recent).clear();
+        self.recent().clear();
         lock(&self.disk).clear()
     }
 
@@ -545,14 +656,103 @@ impl Journal {
         lock(&self.disk).flush();
     }
 
+    /// Reads the whole log in memory, so call it off the async threads.
     pub fn stats(&self, minutes: u32) -> Stats {
+        self.stats_at(unix_seconds() / 60, minutes, || self.waiting.let_them_go())
+    }
+
+    /// `pause` runs before each step, while the log is not locked. Entries that
+    /// come meanwhile are not counted, and those that leave before their step
+    /// are not either.
+    fn stats_at(&self, now: u64, minutes: u32, mut pause: impl FnMut()) -> Stats {
         let minutes = u64::from(minutes).clamp(1, BUCKETS as u64);
         // About 60 points are enough for a chart of any length.
         let step = minutes.div_ceil(60);
-        let now = unix_seconds() / 60;
         let first = (now / step + 1).saturating_sub(minutes / step) * step;
+        let buckets = self.buckets(first, now, step);
+        let since = first * 60 * 1_000_000;
+
+        let mut blocked = NameCounts::default();
+        let mut domains = NameCounts::default();
+        let mut lists: HashMap<Arc<[String]>, u32> = HashMap::new();
+        let mut clients: HashMap<(IpAddr, Option<Arc<str>>), u32> = HashMap::new();
+        let seed = RandomState::new();
+        let mut found = Vec::with_capacity(SCAN_STEP);
+        let mut before = Some(u64::MAX);
+        while let Some(number) = before {
+            pause();
+            before = lock(&self.recent).scan(number, since, &seed, &mut found);
+            for entry in found.drain(..) {
+                *clients.entry((entry.client, entry.device)).or_default() += 1;
+                let names = if entry.is_blocked { &mut blocked } else { &mut domains };
+                names.entry(entry.domain).or_insert((0, entry.number)).0 += 1;
+                if let Some(names) = entry.lists {
+                    *lists.entry(names).or_default() += 1;
+                }
+            }
+        }
+        let mut by_list: HashMap<&str, u32> = HashMap::new();
+        for (names, count) in &lists {
+            for list in names.iter() {
+                *by_list.entry(list).or_default() += count;
+            }
+        }
+        Stats {
+            bucket_seconds: step as u32 * 60,
+            buckets,
+            top_blocked: self.top_names(blocked, &mut pause),
+            top_domains: self.top_names(domains, &mut pause),
+            top_lists: top(by_list.into_iter().map(|(name, count)| (name.to_owned(), count))),
+            top_clients: top(clients
+                .into_iter()
+                .map(|((ip, name), c)| (name.map_or_else(|| ip.to_string(), |n| n.to_string()), c))),
+        }
+    }
+
+    /// Equal counts are ordered by name. On a quiet network most names have a
+    /// count of one, so all of those have to be compared.
+    fn top_names(&self, counts: NameCounts, pause: &mut impl FnMut()) -> Vec<Count> {
+        let mut counts: Vec<(u32, u64)> = counts.into_values().collect();
+        counts.sort_unstable_by_key(|(count, _)| Reverse(*count));
+        let mut top = Vec::with_capacity(TOP);
+        for equal in counts.chunk_by(|a, b| a.0 == b.0) {
+            // Names that left the log meanwhile make room for the next ones.
+            let names = self.first_names(equal, TOP - top.len(), pause);
+            top.extend(names.into_iter().map(|name| Count { name, count: equal[0].0 }));
+            if top.len() == TOP {
+                break;
+            }
+        }
+        top
+    }
+
+    /// The first names in alphabetical order, of entries given by number.
+    fn first_names(
+        &self,
+        entries: &[(u32, u64)],
+        wanted: usize,
+        pause: &mut impl FnMut(),
+    ) -> BTreeSet<String> {
+        let mut first = BTreeSet::new();
+        for step in entries.chunks(SCAN_STEP) {
+            pause();
+            let recent = lock(&self.recent);
+            for entry in step.iter().filter_map(|(_, number)| recent.numbered(*number)) {
+                if first.len() < wanted || first.last().is_some_and(|last: &String| *entry.domain < **last) {
+                    first.insert(entry.domain.to_string());
+                }
+                if first.len() > wanted {
+                    first.pop_last();
+                }
+            }
+        }
+        first
+    }
+
+    /// Queries per `step` minutes.
+    fn buckets(&self, first: u64, now: u64, step: u64) -> Vec<Bucket> {
         let recent = lock(&self.recent);
-        let buckets = (first..=now)
+        (first..=now)
             .step_by(step as usize)
             .map(|start| {
                 let mut bucket = Bucket { start: start * 60, queries: 0, blocked: 0, cached: 0 };
@@ -566,34 +766,7 @@ impl Journal {
                 }
                 bucket
             })
-            .collect();
-        let since = first * 60 * 1_000_000;
-        let mut blocked: HashMap<&str, u32> = HashMap::new();
-        let mut domains: HashMap<&str, u32> = HashMap::new();
-        let mut lists: HashMap<&str, u32> = HashMap::new();
-        let mut clients: HashMap<(IpAddr, Option<&str>), u32> = HashMap::new();
-        for entry in recent.entries.iter().rev().take_while(|e| e.id >= since) {
-            *clients.entry((entry.client, recent.name(entry.device))).or_default() += 1;
-            if entry.outcome == Outcome::Blocked {
-                *blocked.entry(&entry.domain).or_default() += 1;
-                for list in recent.lists(entry) {
-                    *lists.entry(list).or_default() += 1;
-                }
-            } else {
-                *domains.entry(&entry.domain).or_default() += 1;
-            }
-        }
-        let by_name = |counts: HashMap<&str, u32>| top(counts.into_iter().map(|(n, c)| (n.to_owned(), c)));
-        Stats {
-            bucket_seconds: step as u32 * 60,
-            buckets,
-            top_blocked: by_name(blocked),
-            top_domains: by_name(domains),
-            top_lists: by_name(lists),
-            top_clients: top(clients
-                .into_iter()
-                .map(|((ip, name), c)| (name.map_or_else(|| ip.to_string(), str::to_owned), c))),
-        }
+            .collect()
     }
 }
 
@@ -626,7 +799,7 @@ impl Observer for Journal {
         self.note_seen(event.client, blocked);
         {
             let minute = unix_seconds() / 60;
-            let mut recent = lock(&self.recent);
+            let mut recent = self.recent();
             let slot = &mut recent.minutes[(minute % BUCKETS as u64) as usize];
             if slot.minute != minute {
                 *slot = Minute { minute, ..Minute::default() };
@@ -1407,7 +1580,7 @@ mod tests {
                     *names.entry(recent.names.get(name).unwrap()).or_default() += 1;
                 }
                 if entry.detail.as_ref().is_some_and(|d| d.reason.is_some()) {
-                    *lists.entry(recent.lists(entry)).or_default() += 1;
+                    *lists.entry(recent.lists(entry).unwrap()).or_default() += 1;
                 }
             }
             check_shared(&recent.names, &names, when);
@@ -1513,19 +1686,22 @@ mod tests {
 
     #[test]
     fn shared_values_leave_with_their_last_use() {
+        fn text(shared: &Shared<str>, id: SharedId) -> Option<&str> {
+            shared.get(id).map(|value| &**value)
+        }
         let mut shared = Shared::<str>::new(str::len);
         let first = shared.share("first");
         assert!(shared.share("first") == first, "the same value has to get the same id");
         let second = shared.share("second");
         assert!(second != first, "another value has to get another id");
-        assert_eq!((shared.get(first), shared.get(second)), (Some("first"), Some("second")));
+        assert_eq!((text(&shared, first), text(&shared, second)), (Some("first"), Some("second")));
         shared.release(first);
-        assert_eq!(shared.get(first), Some("first"), "one use is left");
+        assert_eq!(text(&shared, first), Some("first"), "one use is left");
         shared.release(first);
-        assert_eq!(shared.get(first), None, "no use is left");
+        assert_eq!(text(&shared, first), None, "no use is left");
         let third = shared.share("third");
         assert!(third == first, "a free slot has to be used again");
-        assert_eq!((shared.get(second), shared.get(third)), (Some("second"), Some("third")));
+        assert_eq!((text(&shared, second), text(&shared, third)), (Some("second"), Some("third")));
         shared.release(second);
         shared.release(third);
         assert_eq!(shared.used(), 0, "bytes used without any value");
@@ -1663,6 +1839,315 @@ mod tests {
             assert_eq!(stats.top_blocked, [Count { name: "ads.example".into(), count: 3 }]);
             assert_eq!(stats.top_clients[0].count, 4);
         }
+    }
+
+    /// The minute at which the logs of these tests end.
+    const NOW: u64 = 29_000_003;
+
+    /// What an entry adds to the statistics.
+    #[derive(Clone)]
+    struct Visit {
+        /// Microseconds before the end of the minute `NOW`.
+        age: u64,
+        client: IpAddr,
+        device: Option<&'static str>,
+        domain: String,
+        blocked_by: Option<Vec<String>>,
+    }
+
+    impl Visit {
+        fn to(domain: impl Into<String>) -> Self {
+            Self {
+                age: 1,
+                client: IpAddr::from([10, 0, 0, 1]),
+                device: None,
+                domain: domain.into(),
+                blocked_by: None,
+            }
+        }
+    }
+
+    fn add_visit(recent: &mut Recent, visit: Visit) {
+        let reason = visit.blocked_by.map(|lists| Reason { lists, rule: "||example^".into() });
+        let id = ((NOW + 1) * 60_000_000 - visit.age).max(recent.last_id + 1);
+        recent.last_id = id;
+        let entry = Stored {
+            id,
+            client: visit.client,
+            device: visit.device.map(|name| recent.names.share(name)),
+            domain: visit.domain.into(),
+            kind: Kind::Dns(1),
+            outcome: if reason.is_some() { Outcome::Blocked } else { Outcome::Cached },
+            code: 0,
+            duration_us: 1,
+            upstream: None,
+            detail: recent.detail(reason, None),
+        };
+        recent.push(entry);
+    }
+
+    fn log_of(name: &str, visits: impl IntoIterator<Item = Visit>) -> TestJournal {
+        let test = TestJournal::new(name, |_| {});
+        let mut recent = test.journal.recent();
+        for visit in visits {
+            add_visit(&mut recent, visit);
+        }
+        assert_eq!(recent.dropped, 0, "entries that did not fit into the log of this test");
+        drop(recent);
+        test
+    }
+
+    /// Blocked names, other names, lists and clients, counted by text in one go.
+    fn count_everything(recent: &Recent, minutes: u64) -> [Vec<Count>; 4] {
+        let minutes = minutes.clamp(1, 1440);
+        let step = minutes.div_ceil(60);
+        let since = ((NOW / step + 1) - minutes / step) * step * 60_000_000;
+        let mut names = [HashMap::new(), HashMap::new(), HashMap::new()];
+        let mut clients = HashMap::<(IpAddr, Option<&str>), u32>::new();
+        for entry in recent.entries.iter().filter(|e| e.id >= since) {
+            *clients.entry((entry.client, recent.name(entry.device))).or_default() += 1;
+            let is_blocked = entry.outcome == Outcome::Blocked;
+            *names[usize::from(!is_blocked)].entry(entry.domain.to_string()).or_default() += 1;
+            for list in recent.lists(entry).filter(|_| is_blocked).into_iter().flat_map(|l| l.iter()) {
+                *names[2].entry(list.clone()).or_default() += 1;
+            }
+        }
+        let [blocked, domains, lists] = names.map(|counts| top(counts.into_iter()));
+        let clients = clients.into_iter().map(|((ip, device), count)| match device {
+            Some(device) => (device.to_owned(), count),
+            None => (ip.to_string(), count),
+        });
+        [blocked, domains, lists, top(clients)]
+    }
+
+    fn tops(stats: Stats) -> [Vec<Count>; 4] {
+        [stats.top_blocked, stats.top_domains, stats.top_lists, stats.top_clients]
+    }
+
+    fn counts(expected: &[(&str, u32)]) -> Vec<Count> {
+        expected.iter().map(|(name, count)| Count { name: (*name).into(), count: *count }).collect()
+    }
+
+    #[test]
+    fn stats_equal_a_simple_count() {
+        let mut dice = Dice(0xc0_1217);
+        for round in 0..40 {
+            let size = dice.pick(&[0, 1, SCAN_STEP as u64, SCAN_STEP as u64 + 1, 1_000, 5_000]);
+            // From few names with high counts to almost only names seen once.
+            let distinct = dice.pick(&[1, 9, 11, 300, 100_000]);
+            let mut ages: Vec<u64> = (0..size).map(|_| 1 + dice.below(1500 * 60_000_000)).collect();
+            ages.sort_unstable_by_key(|age| Reverse(*age));
+            let visits = ages.into_iter().map(|age| Visit {
+                age,
+                client: dice.pick(&["10.0.0.1", "10.0.0.2", "2001:db8::1", "2001:db8::2"]).parse().unwrap(),
+                device: dice.pick(&[None, Some("phone"), Some("tv")]),
+                domain: format!("{}.example", dice.below(distinct)),
+                blocked_by: (dice.below(3) == 0)
+                    .then(|| (0..dice.below(4)).map(|n| format!("list {}", n * dice.below(9))).collect()),
+            });
+            let test = log_of(&format!("count-{round}"), visits.collect::<Vec<_>>());
+            for minutes in [0, 1, 7, 60, 61, 100, 1440, 9_999] {
+                let expected = count_everything(&test.journal.recent(), minutes);
+                let received = tops(test.journal.stats_at(NOW, minutes as u32, || {}));
+                assert_eq!(received, expected, "{minutes} minutes, {size} entries of {distinct} names");
+            }
+        }
+    }
+
+    #[test]
+    fn stats_order_any_number_of_ties_by_name() {
+        // The first names are neither the oldest nor the newest.
+        let names = (0..5_000).map(|n| format!("{:04}.example", (n * 7 + 2_500) % 5_000));
+        let mut visits: Vec<Visit> = names.map(Visit::to).collect();
+        visits.extend(["zz.example", "zz.example", "yy.example", "yy.example"].map(Visit::to));
+        let stats = log_of("ties", visits).journal.stats_at(NOW, 60, || {});
+        let expected = [
+            ("yy.example", 2),
+            ("zz.example", 2),
+            ("0000.example", 1),
+            ("0001.example", 1),
+            ("0002.example", 1),
+            ("0003.example", 1),
+            ("0004.example", 1),
+            ("0005.example", 1),
+            ("0006.example", 1),
+            ("0007.example", 1),
+        ];
+        assert_eq!(stats.top_domains, counts(&expected));
+    }
+
+    #[test]
+    fn stats_keep_a_row_for_each_address_of_a_device() {
+        let visit = |client: &str, device| Visit {
+            client: client.parse().unwrap(),
+            device,
+            ..Visit::to("site.example")
+        };
+        let visits = [
+            visit("10.0.0.7", Some("phone")),
+            visit("2001:db8::7", Some("phone")),
+            visit("10.0.0.7", Some("phone")),
+            visit("10.0.0.8", None),
+        ];
+        let stats = log_of("addresses", visits).journal.stats_at(NOW, 60, || {});
+        assert_eq!(stats.top_clients, counts(&[("phone", 2), ("10.0.0.8", 1), ("phone", 1)]));
+    }
+
+    #[test]
+    fn stats_begin_exactly_at_the_first_bucket() {
+        let minute = 60_000_000;
+        let at = |age, name: &str| Visit { age, ..Visit::to(name) };
+        let test = log_of(
+            "boundary",
+            [
+                at(60 * minute + 1, "before.example"),
+                at(60 * minute, "first.example"),
+                at(minute + 1, "second to last.example"),
+                at(minute, "last.example"),
+            ],
+        );
+        let names = |minutes| {
+            let stats = test.journal.stats_at(NOW, minutes, || {});
+            stats.top_domains.into_iter().map(|c| c.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(1), ["last.example"]);
+        assert_eq!(names(60), ["first.example", "last.example", "second to last.example"]);
+        assert_eq!(names(1440).len(), 4, "entries of the last day");
+    }
+
+    #[test]
+    fn names_that_leave_during_stats_make_room_for_others() {
+        let old = (0..12).flat_map(|n| vec![Visit::to(format!("old{n}.example")); 3]);
+        let new = (0..12).map(|n| Visit::to(format!("new{n:02}.example")));
+        let both = [Visit::to("both.example"), Visit::to("both.example")];
+        let visits = old.chain(both.clone()).chain(new).chain(both);
+        let test = log_of("leaving", visits);
+        let mut pauses = 0;
+        // The first pause is before all entries are read, the second before
+        // the names are looked up.
+        let stats = test.journal.stats_at(NOW, 60, || {
+            pauses += 1;
+            if pauses == 2 {
+                let mut recent = test.journal.recent();
+                for _ in 0..36 {
+                    recent.drop_oldest();
+                }
+                for _ in 0..50 {
+                    add_visit(&mut recent, Visit::to("later.example"));
+                }
+            }
+        });
+        let mut expected = vec![("both.example".to_owned(), 4)];
+        expected.extend((0..9).map(|n| (format!("new{n:02}.example"), 1)));
+        let expected: Vec<_> = expected.iter().map(|(name, count)| (name.as_str(), *count)).collect();
+        assert_eq!(stats.top_domains, counts(&expected));
+        assert_eq!(stats.top_clients, counts(&[("10.0.0.1", 52)]), "entries read before the others left");
+    }
+
+    #[test]
+    fn stats_end_when_the_log_is_cleared_or_replaced_meanwhile() {
+        let step = SCAN_STEP as u32;
+        for refill in [0, 10 * SCAN_STEP] {
+            let visits = (0..5 * SCAN_STEP).map(|n| Visit::to(format!("{n}.example")));
+            let test = log_of(&format!("cleared-{refill}"), visits);
+            let mut pauses = 0;
+            let stats = test.journal.stats_at(NOW, 60, || {
+                pauses += 1;
+                if pauses == 3 {
+                    test.journal.clear().unwrap();
+                    let mut recent = test.journal.recent();
+                    for _ in 0..refill {
+                        add_visit(&mut recent, Visit { device: Some("tv"), ..Visit::to("later.example") });
+                    }
+                }
+            });
+            assert_eq!(
+                stats.top_clients,
+                counts(&[("10.0.0.1", 2 * step)]),
+                "two steps, then {refill} others"
+            );
+            assert_eq!(stats.top_domains, [], "names of entries that left, then {refill} others");
+        }
+    }
+
+    #[test]
+    fn stats_lock_the_log_for_one_step_at_a_time() {
+        let visits = (0..10 * SCAN_STEP).map(|n| Visit::to(format!("{n}.example")));
+        let test = log_of("steps", visits);
+        let mut pauses = 0;
+        test.journal.stats_at(NOW, 60, || {
+            pauses += 1;
+            assert!(test.journal.recent.try_lock().is_ok(), "the log is locked during pause {pauses}");
+        });
+        assert_eq!(pauses, 20, "pauses | expected: 10 to read the entries and 10 to compare the names");
+    }
+
+    #[test]
+    fn numbers_belong_to_one_entry_forever() {
+        let test = log_of("numbers", (0..4).map(|n| Visit::to(format!("{n}.example"))));
+        let mut recent = test.journal.recent();
+        let domain = |recent: &Recent, number| recent.numbered(number).map(|e| e.domain.to_string());
+        assert_eq!(domain(&recent, 3).as_deref(), Some("3.example"));
+        recent.drop_oldest();
+        assert_eq!(domain(&recent, 0), None, "an entry that left");
+        assert_eq!(domain(&recent, 3).as_deref(), Some("3.example"), "after another one left");
+        recent.clear();
+        add_visit(&mut recent, Visit::to("new.example"));
+        assert_eq!(domain(&recent, 3), None, "an entry from before the log was cleared");
+        assert_eq!(domain(&recent, 4).as_deref(), Some("new.example"));
+        assert_eq!(domain(&recent, 5), None, "an entry that did not come yet");
+    }
+
+    #[test]
+    fn buckets_ignore_minutes_of_the_day_before() {
+        let test = TestJournal::new("buckets", |_| {});
+        let day = BUCKETS as u64;
+        let mut recent = test.journal.recent();
+        for (minute, queries) in [(NOW - 1, 5), (NOW, 7), (NOW - 2 - day, 100)] {
+            recent.minutes[(minute % day) as usize] = Minute { minute, queries, blocked: 2, cached: 1 };
+        }
+        drop(recent);
+        let start = NOW - 3;
+        let expected = [
+            Bucket { start: start * 60, queries: 0, blocked: 0, cached: 0 },
+            Bucket { start: (start + 2) * 60, queries: 12, blocked: 4, cached: 2 },
+        ];
+        assert_eq!(test.journal.buckets(start, NOW, 2), expected);
+    }
+
+    #[test]
+    fn hashes_are_used_as_they_are() {
+        for hash in [0, 1, u64::MAX] {
+            assert_eq!(BuildHasherDefault::<AlreadyHashed>::default().hash_one(hash), hash);
+        }
+    }
+
+    #[test]
+    fn a_long_task_lets_those_who_wait_go_first() {
+        let (mutex, waiting) = (Mutex::new(0), Waiting::default());
+        drop(waiting.lock(&mutex));
+        assert_eq!(waiting.arrived.load(Ordering::SeqCst), 0, "who gets the lock at once does not wait");
+        std::thread::scope(|scope| {
+            for round in 1..=20 {
+                let guard = lock(&mutex);
+                scope.spawn(|| *waiting.lock(&mutex) += 1);
+                while waiting.arrived.load(Ordering::SeqCst) < round {
+                    std::thread::yield_now();
+                }
+                assert_eq!(*guard, round - 1, "the other thread waits for this one");
+                drop(guard);
+                waiting.let_them_go();
+                assert_eq!(*lock(&mutex), round, "the other thread had to be first in round {round}");
+            }
+            // A thread that needs long to wake up.
+            waiting.arrived.fetch_add(1, Ordering::SeqCst);
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                waiting.served.fetch_add(1, Ordering::SeqCst);
+            });
+            waiting.let_them_go();
+            assert_eq!(waiting.served.load(Ordering::SeqCst), 21, "threads that went first");
+        });
     }
 
     #[test]

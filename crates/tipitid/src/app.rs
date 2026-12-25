@@ -496,8 +496,10 @@ impl Backend for App {
         }
     }
 
-    fn stats(&self, minutes: u32) -> Stats {
-        self.journal.stats(minutes)
+    async fn stats(&self, minutes: u32) -> Stats {
+        let journal = self.journal.clone();
+        let stats = tokio::task::spawn_blocking(move || journal.stats(minutes)).await;
+        stats.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>> {
