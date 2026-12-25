@@ -89,11 +89,24 @@ async fn serve_frames(mut stream: impl AsyncRead + AsyncWrite + Unpin, queries: 
     }
 }
 
+/// Sockets with the same port. A port that is free for UDP can be in use or
+/// reserved for TCP, which happens on Windows.
+async fn udp_and_tcp() -> (UdpSocket, TcpListener) {
+    let mut last_error = None;
+    for _ in 0..50 {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        match TcpListener::bind(udp.local_addr().unwrap()).await {
+            Ok(tcp) => return (udp, tcp),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    panic!("no port is free for both UDP and TCP after 50 attempts | last error: {last_error:?}");
+}
+
 #[tokio::test]
 async fn udp_falls_back_to_tcp_when_truncated() {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (udp, tcp) = udp_and_tcp().await;
     let address = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(address).await.unwrap();
     tokio::spawn(async move {
         let mut buffer = [0; 1500];
         loop {
