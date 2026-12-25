@@ -187,12 +187,15 @@ impl Daemon {
             length
         } else {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            // Only the daemon may answer. The port may have been its own a moment
+            // ago, and a late reply of an upstream would arrive here.
+            socket.connect(("127.0.0.1", port)).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             // Windows loses some local datagrams, even without Tipiti. There,
             // ask again as real clients do.
             let attempts = if cfg!(windows) { 3 } else { 1 };
             (0..attempts).find_map(|_| {
-                socket.send_to(&request, ("127.0.0.1", port)).unwrap();
+                socket.send(&request).unwrap();
                 socket.recv(&mut buffer).ok()
             })?
         };
