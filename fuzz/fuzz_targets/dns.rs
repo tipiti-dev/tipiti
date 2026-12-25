@@ -56,7 +56,9 @@ fn check_answer(
             Answer::parse(&stripped, query, limits).expect("an answer without ECH still parses");
         }
         for age in [Age::Fresh(30), Age::Stale(30)] {
-            wire::write_reply(out, &answer.message, request, query, age, limit);
+            out.clear();
+            out.extend_from_slice(&answer.message);
+            wire::personalize(out, request, query, age, limit);
             assert!(out.len() <= limit, "reply: {} bytes | expected: at most {limit}", out.len());
             let records = wire::Records::new(out).expect("a reply has a question");
             assert!(records.into_iter().all(|r| r.is_ok()), "expected: whole records | received: {out:02x?} for {request:02x?}, stored {:02x?}", answer.message);
