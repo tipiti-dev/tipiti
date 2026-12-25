@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     fmt,
     future::{Future, poll_fn},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
@@ -19,7 +20,7 @@ use std::{
 };
 use tipiti_protocol::{
     api::{HealthState, UpstreamStatus},
-    config::{DnsConfig, NO_FALLBACK, Strategy, UpstreamDetail},
+    config::{DnsConfig, NO_FALLBACK, Strategy, UpstreamDetail, UpstreamUrl},
 };
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
@@ -181,9 +182,12 @@ pub enum ResolveError {
 pub struct Upstreams {
     pools: Vec<Pool>,
     timeout: Duration,
-    /// By URL and pinned addresses, so a reload keeps health and connections.
-    known: HashMap<(String, Vec<String>), Arc<Upstream>>,
+    /// A reload keeps the health and the connections of unchanged upstreams.
+    known: HashMap<Identity, Arc<Upstream>>,
 }
+
+/// URL, pinned addresses, and the bootstrap servers if they find the address.
+type Identity = (String, Vec<String>, Arc<[SocketAddr]>);
 
 impl fmt::Debug for Upstreams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -227,7 +231,10 @@ impl Upstreams {
     pub fn new(config: &DnsConfig, resources: &Resources, previous: Option<&Self>) -> Result<Self, String> {
         let mut known = HashMap::new();
         let mut build = |detail: &UpstreamDetail| -> Result<Arc<Upstream>, String> {
-            let key = (detail.url.clone(), detail.addresses.clone());
+            let is_address = |url: UpstreamUrl| url.host.parse::<IpAddr>().is_ok();
+            let is_found = detail.addresses.is_empty() && !detail.url.parse().is_ok_and(is_address);
+            let bootstrap = if is_found { resources.bootstrap.clone() } else { [].into() };
+            let key = (detail.url.clone(), detail.addresses.clone(), bootstrap);
             if let Some(existing) = known.get(&key).or_else(|| previous?.known.get(&key)) {
                 let existing = Arc::clone(existing);
                 known.insert(key, existing.clone());
@@ -656,6 +663,7 @@ mod tests {
     use super::{testing::*, *};
     use crate::wire::testing::LIMITS;
     use Behavior::*;
+    use tipiti_protocol::config::UpstreamConfig;
 
     fn query() -> Arc<Query> {
         Arc::new(Query::new("example.com".parse().unwrap(), qtype::A))
@@ -670,6 +678,32 @@ mod tests {
     }
 
     const FAST: Behavior = Reply { after_ms: 10 };
+
+    #[test]
+    fn new_bootstrap_servers_replace_only_the_upstreams_that_ask_them() {
+        let urls = ["udp://dns.example", "udp://pinned.example", "udp://192.0.2.1", "udp://[2001:db8::1]"];
+        let mut config = DnsConfig::default();
+        config.pool.truncate(1);
+        config.pool[0].upstreams = urls
+            .iter()
+            .map(|url| {
+                let addresses = if url.contains("pinned") { vec!["192.0.2.2".into()] } else { vec![] };
+                UpstreamConfig::Detail(UpstreamDetail { url: (*url).into(), addresses, weight: 1 })
+            })
+            .collect();
+        let build = |bootstrap: &str, previous: Option<&Upstreams>| {
+            let resources = Resources::new(vec![bootstrap.parse().unwrap()], rustls::RootCertStore::empty());
+            Upstreams::new(&config, &resources, previous).unwrap()
+        };
+        let first = build("192.0.2.53:53", None);
+        let kept = |new: &Upstreams| -> Vec<_> {
+            let pairs = first.pools[0].members.iter().zip(&new.pools[0].members);
+            pairs.map(|((old, _), (new, _))| Arc::ptr_eq(old, new)).collect()
+        };
+        assert_eq!(kept(&build("192.0.2.53:53", Some(&first))), [true; 4], "kept without a change");
+        let changed = build("192.0.2.54:53", Some(&first));
+        assert_eq!(kept(&changed), [false, true, true, true], "kept with another bootstrap server");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn hedging_asks_a_second_upstream_only_when_the_first_is_slow() {
