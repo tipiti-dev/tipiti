@@ -46,6 +46,7 @@ wait_until() { # <seconds> <command...>
     done
 }
 redirects() { api /proxy | grep -q '"transparent":true'; }
+has_rules() { api /proxy | grep -q '"rules":[1-9]'; }
 replaced() { new=$(proxy_pid); [ "$new" != "$1" ] && [ "$new" != 0 ] && redirects; }
 is_direct() { [ "$(fetch 198.51.100.2 1 blocked.example)" = "origin 200" ]; }
 start() {
@@ -93,7 +94,7 @@ bind = ["127.0.0.1"]
 bind = ["127.0.0.1"]
 tls = "off"
 [filter]
-rules = ["blocked.example"]
+rules = ["blocked.example", '/ads/*\$script']
 [proxy]
 enabled = true
 default_level = "connection"
@@ -108,6 +109,11 @@ id = "tv"
 match = ["10.9.0.3"]
 policy = "default"
 level = "dns"
+[[device]]
+id = "laptop"
+match = ["10.9.0.4"]
+policy = "default"
+level = "inspect"
 TOML
 
 wait_until 10 is_direct || { echo "FAILED: the simulated network does not work"; exit 1; }
@@ -154,6 +160,10 @@ check "the core cannot read the CA key" denied "$(as tipiti "$key")"
 check "the core cannot read the proxy's memory" denied "$(as tipiti "/proc/$proxy/mem")"
 check "the proxy cannot read the core's files" denied "$(as tipiti-proxy "$work/data/local.json")"
 check "the panel reports the isolation" yes "$(api /info | grep -q '"isolated_ca":true' && echo yes)"
+check "the URL rules are loaded" yes "$(wait_until 20 has_rules && echo yes)"
+rules=$(ls "$work/data-proxy/url-rules/"*.rules)
+check "the proxy owns the compiled rules" "$(id -u tipiti-proxy)" "$(stat -c %u "$rules")"
+check "the core cannot read the compiled rules" denied "$(as tipiti "$rules")"
 
 echo "# failures"
 # As an upgrade does: the file is replaced while the daemon runs.
@@ -163,6 +173,8 @@ kill -KILL "$proxy"
 wait_until 20 replaced "$proxy" || true
 proxy=$(proxy_pid)
 check "the proxy restarts after the program was replaced" tipitid-proxy "$(cat "/proc/$proxy/comm")"
+wait_until 20 has_rules || true
+check "the new proxy uses the compiled rules" "$rules" "$(has_rules && ls "$work/data-proxy/url-rules/"*.rules)"
 measure() { # <description> <seconds>
     started=$(date +%s)
     wait_until 30 is_direct || true

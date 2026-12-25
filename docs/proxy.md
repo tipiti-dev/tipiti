@@ -43,6 +43,10 @@ The proxy uses the enabled block lists and your own rules, in AdBlock syntax. DN
 browser list such as EasyList for URLs and page elements. The engine loads only while a device has the level `inspect`.
 If a list file cannot be read, the proxy uses the other lists, and the log names the one that is missing.
 
+The compiled rules are in `url-rules` below the proxy's directory, a few megabytes that the system can drop from memory and
+read again. The next start uses them if nothing changed. You can delete the directory while Tipiti is stopped. When it
+cannot be written, for example because the disk is full, the rules stay in memory and every start compiles them again.
+
 A policy with `blocking = false` turns off inspection for its devices. The `lists` of a policy apply to domains; URL rules
 of all enabled lists apply to every inspected device.
 

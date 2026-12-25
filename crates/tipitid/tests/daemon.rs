@@ -541,6 +541,14 @@ mod proxy {
         assert!(command("remove-ca-key").status.success());
         assert!(!command("export-ca-key").status.success());
 
+        let rules_directory = daemon.directory.join("data/proxy/url-rules");
+        let saved = || -> Vec<_> {
+            let files = std::fs::read_dir(&rules_directory).unwrap();
+            files.map(|file| file.unwrap().file_name()).collect()
+        };
+        let (rules_file, rules) = (saved(), proxy(&daemon)["rules"].clone());
+        assert_eq!(rules_file.len(), 1, "files with compiled rules: {rules_file:?} | expected: one");
+
         // DNS does not notice when the process dies, and a new one starts.
         let old = proxy(&daemon)["pid"].as_u64().unwrap();
         kill(old);
@@ -552,6 +560,9 @@ mod proxy {
             status["running"] == true && status["pid"].as_u64() != Some(old)
         });
         assert_eq!(proxy(&daemon)["ca"]["root_offline"], true);
+        // Every build has a file of its own, so the same name means no build.
+        daemon.wait("the saved rules", |d| proxy(d)["rules"] == rules);
+        assert_eq!(saved(), rules_file, "the new process built the same rules again");
 
         enable(&daemon, false);
         daemon.wait("the proxy to end", |d| proxy(d)["running"] == false && proxy(d)["pid"] == 0);

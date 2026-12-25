@@ -12,22 +12,24 @@ pub mod ipc;
 mod link;
 mod origin;
 mod relay;
+mod saved;
 mod state;
 
 use aws_lc_rs::hmac;
 use ipc::{Bootstrap, Settings, ToCore, ToProxy};
 use link::Link;
+use saved::SavedRules;
 use state::Shared;
 use std::{
     future::Future,
     io,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 use tipiti_ca::Authority;
-use tipiti_filter::url::{Scriptlet, UrlEngine};
+use tipiti_filter::url::{RulesKey, UrlEngine};
 use tipiti_platform::{
     activity,
     listen::{self, Listeners},
@@ -160,6 +162,8 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
         link: link.clone(),
         engine: arc_swap::ArcSwapOption::empty(),
         authority: arc_swap::ArcSwap::from_pointee(authority),
+        // A directory of its own, so that cleaning up never touches the CA.
+        saved_rules: SavedRules::new(ca_directory.join("url-rules")),
         ca_directory,
         origin_tls: state::origin_tls(roots),
         path_key: hmac::Key::new(hmac::HMAC_SHA256, state::random_token().as_bytes()),
@@ -201,9 +205,9 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
                 shared.settings.store(settings.clone());
                 shared.failures.store(Arc::new(services.apply(&shared, &settings).await));
             }
-            ToProxy::BeginRules { generation, lists, resources } => {
-                pending.begin(generation, lists, resources);
-                pending.build_when_complete(&shared);
+            ToProxy::BeginRules { generation, lists, inputs, resources } => {
+                pending.begin(generation, lists, &inputs, resources);
+                pending.reuse_or_ask(&shared);
             }
             ToProxy::ListPart { generation, text } => pending.add_part(generation, &text),
             ToProxy::List { generation, text } => {
@@ -229,24 +233,59 @@ pub async fn run_with_roots(bootstrap: Bootstrap, roots: rustls::RootCertStore) 
     }
 }
 
+/// The generation of the latest set of rules. Builds compare with it before
+/// they take effect, because an earlier one may finish later.
+#[derive(Clone, Default)]
+struct Latest(Arc<Mutex<u64>>);
+
+impl Latest {
+    fn lock(&self) -> MutexGuard<'_, u64> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is(&self, generation: u64) -> bool {
+        *self.lock() == generation
+    }
+
+    /// Puts an engine to use unless a newer set has begun.
+    fn install(&self, generation: u64, engine: UrlEngine, shared: &Shared) -> bool {
+        let latest = self.lock();
+        let is_latest = *latest == generation;
+        if is_latest {
+            shared.engine.store(Some(Arc::new(engine)));
+        }
+        is_latest
+    }
+}
+
 /// Lists arrive one by one; the engine is built when all are there.
 #[derive(Default)]
 struct PendingRules {
-    /// The latest set. Builds compare with it before they take effect, because
-    /// an earlier one may finish later.
-    latest: Arc<Mutex<u64>>,
+    latest: Latest,
     generation: u64,
     expected: usize,
+    /// `None` when a list is missing, so the result is not for later use.
+    key: Option<RulesKey>,
     lists: Vec<String>,
     /// The parts of the list that is arriving.
     partial: String,
-    resources: Option<String>,
+    resources: Resources,
+}
+
+/// The text of `resources.json`. A build needs it, and so does opening a file,
+/// which happens on another thread. Whichever succeeds takes it away.
+type Resources = Arc<Mutex<Option<Arc<str>>>>;
+
+fn lock_resources(resources: &Resources) -> MutexGuard<'_, Option<Arc<str>>> {
+    resources.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl PendingRules {
-    fn begin(&mut self, generation: u64, expected: usize, resources: Option<String>) {
-        *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = generation;
-        *self = Self { latest: self.latest.clone(), generation, expected, resources, ..Self::default() };
+    fn begin(&mut self, generation: u64, expected: usize, inputs: &str, resources: Option<String>) {
+        *self.latest.lock() = generation;
+        let key = Some(saved::key(inputs, resources.as_deref()));
+        let (latest, resources) = (self.latest.clone(), Arc::new(Mutex::new(resources.map(Arc::from))));
+        *self = Self { latest, generation, expected, key, resources, ..Self::default() };
     }
 
     fn expects(&self, generation: u64) -> bool {
@@ -268,7 +307,7 @@ impl PendingRules {
             match last {
                 Some(last) if list.is_empty() => list = last,
                 Some(last) => list.push_str(&last),
-                None => list = String::new(),
+                None => (list, self.key) = (String::new(), None),
             }
             self.lists.push(list);
         }
@@ -280,24 +319,107 @@ impl PendingRules {
             return;
         }
         self.expected = 0;
-        let (lists, resources) = (std::mem::take(&mut self.lists), self.resources.take());
+        let (lists, resources) = (std::mem::take(&mut self.lists), lock_resources(&self.resources).take());
         let (latest, generation) = (self.latest.clone(), self.generation);
+        let key = self.key.take();
         let shared = shared.clone();
         // Takes seconds with large lists; the previous engine works meanwhile.
         tokio::task::spawn_blocking(move || {
-            let scriptlets = tipiti_rewrite::scriptlets::BUILT_IN.iter().map(|s| Scriptlet {
-                name: s.name,
-                aliases: s.aliases,
-                source: s.source,
-            });
-            let engine = UrlEngine::new(lists, scriptlets, resources.as_deref());
-            {
-                let latest = latest.lock().unwrap_or_else(PoisonError::into_inner);
-                if *latest == generation {
-                    shared.engine.store(Some(Arc::new(engine)));
-                }
-            }
+            let engine = UrlEngine::new(lists, saved::scriptlets(), resources.as_deref());
+            install(&shared, &latest, generation, engine, key, resources.as_deref());
             tipiti_platform::memory::trim();
         });
+    }
+
+    /// Uses the file of an earlier build if it has the same rules. Otherwise
+    /// asks the core for the lists.
+    fn reuse_or_ask(&self, shared: &Arc<Shared>) {
+        let (latest, generation) = (self.latest.clone(), self.generation);
+        let (key, resources, shared) = (self.key, self.resources.clone(), shared.clone());
+        tokio::spawn(async move {
+            let opener = shared.clone();
+            let open = move || {
+                let install = |engine| latest.install(generation, engine, &opener);
+                key.is_some_and(|key| reuse(&opener.saved_rules, &key, &resources, install))
+            };
+            if !tokio::task::spawn_blocking(open).await.unwrap_or(false) {
+                let _ = shared.link.send(ToCore::SendRules { generation }).await;
+            }
+        });
+    }
+}
+
+/// Puts the rules of an earlier build to use. Returns `false` if there are none
+/// for `key`; the resources then stay for the build.
+fn reuse(
+    saved: &SavedRules,
+    key: &RulesKey,
+    resources: &Resources,
+    install: impl FnOnce(UrlEngine) -> bool,
+) -> bool {
+    let _in_use = saved.lock();
+    let text = lock_resources(resources).clone();
+    let Some((engine, file)) = saved.open(key, text.as_deref()) else { return false };
+    *lock_resources(resources) = None;
+    if install(engine) {
+        saved.remove_others(Some(&file));
+    }
+    true
+}
+
+/// Puts a new engine to use, from a file if possible. `key` is for the next
+/// start; without one the rules are incomplete and not worth keeping.
+fn install(
+    shared: &Shared,
+    latest: &Latest,
+    generation: u64,
+    engine: UrlEngine,
+    key: Option<RulesKey>,
+    resources: Option<&str>,
+) {
+    // An empty engine needs no file. The rules of the last one stay, because
+    // the user may turn inspection on again.
+    let Some(key) = key.filter(|_| engine.rules > 0) else {
+        latest.install(generation, engine, shared);
+        return;
+    };
+    let saved = &shared.saved_rules;
+    let _in_use = saved.lock();
+    if !latest.is(generation) {
+        return;
+    }
+    let (engine, file) = saved.save(engine, &key, resources);
+    if latest.install(generation, engine, shared) {
+        // Without a new file the old one is out of date as well, and removing
+        // it may make the room that was missing.
+        saved.remove_others(file.as_deref());
+    } else if let Some(file) = file {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_rules_release_the_resources_and_a_build_still_gets_them() {
+        let directory = std::env::temp_dir().join(format!("tipiti-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let saved = SavedRules::new(directory.clone());
+        let built = UrlEngine::new(["/ad.js".to_owned()], saved::scriptlets(), Some("[]"));
+        let (built, file) = saved.save(built, &[1; 32], Some("[]"));
+        drop(built);
+        assert!(file.is_some(), "the rules were not saved");
+        for (key, is_saved) in [([2; 32], false), ([1; 32], true)] {
+            let resources: Resources = Arc::new(Mutex::new(Some("[]".into())));
+            let mut installed = None;
+            let is_reused =
+                reuse(&saved, &key, &resources, |engine| installed.replace(engine.rules).is_none());
+            assert_eq!((is_reused, installed), (is_saved, is_saved.then_some(1)), "key {}", key[0]);
+            let is_kept = lock_resources(&resources).is_some();
+            assert_eq!(is_kept, !is_saved, "key {}: the resources are still in memory", key[0]);
+        }
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

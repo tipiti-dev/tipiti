@@ -29,6 +29,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **A blocked name is blocked in the proxy too**, whatever the device's level, because the proxy resolves names for it.
 - **Domain sets** store 64-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
   so a domain takes about 8 bytes in most sets and 7 in large ones.
+- **Compiled URL rules** are a memory-mapped file too. `adblock` does not check the offsets in it, and a checksum finds
+  damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
+  next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the
+  program's version.
 
 ## Dependencies
 
@@ -48,7 +52,7 @@ All licenses are compatible with GPL-3.0; `deny.toml` enforces the list, and CI 
 | `rcgen`, `x509-parser` | MIT or Apache-2.0 | Certificates | Own encoder |
 | `qrcodegen` | MIT | QR code of the enrollment page | Leaving it out |
 | `flate2` | MIT or Apache-2.0 | gzip | None |
-| `memmap2`, `xxhash-rust`, `hashbrown`, `arc-swap` | MIT, Apache-2.0, BSL-1.0 | Domain sets, cache, shared state | Standard library, slower or larger |
+| `memmap2`, `xxhash-rust`, `hashbrown`, `arc-swap` | MIT, Apache-2.0, BSL-1.0 | Domain sets, compiled URL rules, cache, shared state | Standard library, slower or larger |
 | `toml`, `toml_edit`, `serde`, `serde_json` | MIT or Apache-2.0 | Configuration and API | None |
 | `if-addrs`, `socket2`, `libc`, `windows-sys` | MIT, BSD-3-Clause or Apache-2.0 | System interfaces | Own bindings |
 | `utoipa` | MIT or Apache-2.0 | OpenAPI; not part of the program | Writing the description by hand |

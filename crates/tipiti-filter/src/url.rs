@@ -9,7 +9,14 @@ use adblock::{
     resources::{MimeType, PermissionMask, Resource, ResourceType},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use std::collections::HashSet;
+use memmap2::Mmap;
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
+use xxhash_rust::xxh3::xxh3_64;
 
 /// Decision for one HTTP request.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -50,6 +57,22 @@ pub struct UrlEngine {
     pub scriptlets: usize,
 }
 
+/// Identifies what compiled rules were made from.
+pub type RulesKey = [u8; 32];
+
+/// The end of a file with compiled rules: the key, the number of rules and a
+/// checksum of both. The engine has its own checksum.
+const TRAILER: usize = size_of::<RulesKey>() + 8 + 8;
+
+/// The engine's part of a mapped file.
+struct MappedRules(Mmap);
+
+impl AsRef<[u8]> for MappedRules {
+    fn as_ref(&self) -> &[u8] {
+        &self.0[..self.0.len().saturating_sub(TRAILER)]
+    }
+}
+
 fn is_rule(line: &str) -> bool {
     let line = line.trim();
     !line.is_empty() && !line.starts_with(['!', '[']) && (!line.starts_with('#') || line.starts_with("##"))
@@ -80,7 +103,69 @@ impl UrlEngine {
             drop(list);
             set.add_filter_list(kept, ParseOptions::default());
         }
-        let mut engine = Engine::new_with_filter_set(set);
+        Self::with_resources(Engine::new_with_filter_set(set), rules, scriptlets, extra)
+    }
+
+    /// The compiled rules as the content of a file for [`open`](Self::open).
+    /// `key` stands for everything they were made from.
+    pub fn to_file(&self, key: &RulesKey) -> Vec<u8> {
+        let mut bytes = self.engine.serialize();
+        bytes.reserve_exact(TRAILER);
+        let trailer = bytes.len();
+        bytes.extend_from_slice(key);
+        bytes.extend_from_slice(&self.rules.to_le_bytes());
+        let checksum = xxh3_64(&bytes[trailer..]);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
+        bytes
+    }
+
+    /// Maps a file made by [`to_file`](Self::to_file), so that the rules are
+    /// not on the heap. `None` means that the file is not for `key`, and an
+    /// error that it is damaged. Scriptlets are not part of the file.
+    ///
+    /// # Safety
+    ///
+    /// The file must come from `to_file`, and nobody may change it while the
+    /// engine exists. The engine follows offsets in the file without checking
+    /// them. Checksums find damage, but whoever can write the file can also
+    /// write a matching checksum.
+    pub unsafe fn open(
+        path: &Path,
+        key: &RulesKey,
+        scriptlets: impl IntoIterator<Item = Scriptlet>,
+        extra: Option<&str>,
+    ) -> io::Result<Option<Self>> {
+        let mut file = File::open(path)?;
+        let mut trailer = [0; TRAILER];
+        file.seek(SeekFrom::End(-(TRAILER as i64)))?;
+        file.read_exact(&mut trailer)?;
+        let (content, checksum) = trailer.split_at(TRAILER - 8);
+        if checksum != xxh3_64(content).to_le_bytes() {
+            return Err(io::Error::other("bad checksum of the trailer"));
+        }
+        let (found, rules) = content.split_at(key.len());
+        if found != key {
+            return Ok(None);
+        }
+        let rules = u64::from_le_bytes(rules.as_chunks().0[0]);
+        // A disk that fails while mapped memory is read ends the process, and
+        // would do so again after every restart. Here it is only an error.
+        file.rewind()?;
+        io::copy(&mut file, &mut io::sink())?;
+        // SAFETY: the caller promises that the file does not change.
+        let map = unsafe { Mmap::map(&file) }?;
+        let mut engine = Engine::default();
+        // SAFETY: as above, and the caller promises that the content is ours.
+        unsafe { engine.deserialize_from_owner(MappedRules(map)) }.map_err(io::Error::other)?;
+        Ok(Some(Self::with_resources(engine, rules, scriptlets, extra)))
+    }
+
+    fn with_resources(
+        mut engine: Engine,
+        rules: u64,
+        scriptlets: impl IntoIterator<Item = Scriptlet>,
+        extra: Option<&str>,
+    ) -> Self {
         let mut resources: Vec<Resource> =
             extra.and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default();
         for scriptlet in scriptlets {
@@ -168,6 +253,60 @@ mod tests {
         assert!(!is_blocked("https://good.example/banner.js"));
         // As a URL pattern, a bare name would match in the middle of any URL.
         assert!(!is_blocked("https://cdn.example/?from=bare.example"));
+    }
+
+    /// Opens `bytes` as a file of rules for `key`.
+    fn open(name: &str, bytes: &[u8], key: &RulesKey) -> io::Result<Option<UrlEngine>> {
+        let path = std::env::temp_dir().join(format!("tipiti-rules-{name}-{}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        // SAFETY: this test alone uses the file, and damage does not get past
+        // the checksums.
+        let engine = unsafe { UrlEngine::open(&path, key, [MARK], None) };
+        // Windows refuses while the file is mapped.
+        let _ = std::fs::remove_file(path);
+        engine
+    }
+
+    #[test]
+    fn mapped_rules_answer_like_built_ones() {
+        let built = engine();
+        let mapped = open("same", &built.to_file(&[7; 32]), &[7; 32]).unwrap().expect("rules for the key");
+        assert_eq!((mapped.rules, mapped.scriptlets), (built.rules, built.scriptlets));
+        for (url, kind) in [
+            ("https://ads.example/a.js", "script"),
+            ("https://ads.example/allowed", "script"),
+            ("https://cdn.example/banner/1.png", "image"),
+            ("https://cdn.example/?a=1&utm_source=x", "document"),
+            ("https://cdn.example/fine", "image"),
+        ] {
+            let check = |engine: &UrlEngine| engine.check(url, "https://shop.example/", kind, "GET");
+            assert_eq!(check(&mapped), check(&built), "{url}");
+        }
+        let page = |engine: &UrlEngine, url| {
+            let page = engine.page(url);
+            let generic = engine.generic_selectors(["generic-ad", "other"], ["id"], &page.exceptions);
+            (page.hide, page.script, page.generic, generic)
+        };
+        for url in ["https://shop.example/", "https://quiet.example/"] {
+            assert_eq!(page(&mapped, url), page(&built, url), "{url}");
+        }
+    }
+
+    #[test]
+    fn rules_for_other_inputs_and_damaged_files_are_not_used() {
+        let good = engine().to_file(&[7; 32]);
+        assert!(open("other", &good, &[8; 32]).unwrap().is_none(), "rules for another key were used");
+        let last = good.len() - 1;
+        for at in [0, 40, good.len() / 2, last - TRAILER, last - 40, last - 10, last] {
+            let mut damaged = good.clone();
+            damaged[at] ^= 1;
+            let result = open("damaged", &damaged, &[7; 32]);
+            assert!(result.is_err(), "byte {at} of {} is damaged | expected: an error", good.len());
+        }
+        for length in [0, 10, TRAILER, good.len() / 2, last] {
+            let result = open("short", &good[..length], &[7; 32]);
+            assert!(result.is_err(), "{length} of {} bytes | expected: an error", good.len());
+        }
     }
 
     #[test]

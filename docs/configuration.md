@@ -230,5 +230,5 @@ A forgotten password: `echo 'new password' | sudo tipitid set-password`, then re
 | `/etc/tipiti/tipiti.toml` | `--config`, `TIPITI_CONFIG` | Configuration |
 | `/var/lib/tipiti` | `--data`, `TIPITI_DATA` | Password hash, API tokens, lists, logs |
 | same | `--cache`, `TIPITI_CACHE` | Another place for lists and logs, such as a RAM disk |
-| `/var/lib/tipiti-proxy` | `--proxy-data`, `TIPITI_PROXY_DATA` | Certificate authority |
+| `/var/lib/tipiti-proxy` | `--proxy-data`, `TIPITI_PROXY_DATA` | Certificate authority, compiled URL rules |
 | `/usr/share/tipiti/panel` | `--panel`, `TIPITI_PANEL` | Panel files for builds without an embedded panel |

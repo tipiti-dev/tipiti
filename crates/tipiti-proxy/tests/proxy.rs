@@ -171,6 +171,8 @@ struct FakeCore {
     to_proxy: mpsc::UnboundedSender<ToProxy>,
     events: mpsc::UnboundedReceiver<ToCore>,
     report: Arc<Mutex<Report>>,
+    /// Generations whose lists the proxy asked for.
+    asked: Arc<Mutex<Vec<u64>>>,
     process: JoinHandle<Result<(), String>>,
     server: JoinHandle<()>,
     directory: PathBuf,
@@ -229,6 +231,8 @@ impl FakeCore {
         let (event, events) = mpsc::unbounded_channel();
         let report = Arc::new(Mutex::new(Report::default()));
         let (latest, answers) = (report.clone(), to_proxy.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let questions = asked.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (mut reader, mut writer) = stream.into_split();
@@ -251,6 +255,7 @@ impl FakeCore {
                             answers.send(ToProxy::Decision { id, decision }).unwrap();
                         }
                         ToCore::Status(new) => *latest.lock().unwrap() = *new,
+                        ToCore::SendRules { generation } => questions.lock().unwrap().push(generation),
                         other => drop(event.send(other)),
                     }
                 }
@@ -269,7 +274,8 @@ impl FakeCore {
             name: "Home".into(),
         };
         let process = tokio::spawn(tipiti_proxy::run_with_roots(bootstrap, roots));
-        let mut core = Self { proxy, enroll, settings, to_proxy, events, report, process, server, directory };
+        let mut core =
+            Self { proxy, enroll, settings, to_proxy, events, report, asked, process, server, directory };
         core.wait("the first report", |r| r.ca.is_some()).await;
         assert_eq!(core.report.lock().unwrap().failures, Vec::<String>::new());
         core
@@ -286,9 +292,37 @@ impl FakeCore {
     }
 
     async fn load(&mut self, rules: &str) {
-        self.to_proxy.send(ToProxy::BeginRules { generation: 1, lists: 1, resources: None }).unwrap();
+        self.to_proxy
+            .send(ToProxy::BeginRules { generation: 1, lists: 1, inputs: rules.into(), resources: None })
+            .unwrap();
         self.to_proxy.send(ToProxy::List { generation: 1, text: rules.into() }).unwrap();
         self.wait("the rules", |r| r.rules > 0).await;
+    }
+
+    /// Offers one list as the real core does. Returns whether the proxy asked
+    /// for it.
+    async fn offer(&mut self, generation: u64, inputs: &str, rules: &str) -> bool {
+        let expected = rules.lines().count() as u64;
+        let begin = ToProxy::BeginRules { generation, lists: 1, inputs: inputs.into(), resources: None };
+        self.to_proxy.send(begin).unwrap();
+        for _ in 0..200 {
+            if self.asked.lock().unwrap().contains(&generation) {
+                self.to_proxy.send(ToProxy::List { generation, text: rules.into() }).unwrap();
+                self.wait("the new rules", |r| r.rules == expected).await;
+                return true;
+            }
+            if self.report.lock().unwrap().rules == expected {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the proxy neither asked for set {generation} nor used a file");
+    }
+
+    /// Files with compiled rules.
+    fn saved(&self) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(self.directory.join("url-rules")).unwrap();
+        files.map(|file| file.unwrap().path()).collect()
     }
 
     /// Roots of a device that trusts the public authority and maybe the proxy.
@@ -665,7 +699,8 @@ async fn enrollment_page_and_trust_test() {
 async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
     let authority = FakeAuthority::new();
     let mut core = FakeCore::start(&authority, &[], |_| {}).await;
-    let begin = |generation| ToProxy::BeginRules { generation, lists: 2, resources: None };
+    let begin =
+        |generation| ToProxy::BeginRules { generation, lists: 2, inputs: String::new(), resources: None };
     let list = |generation, name: &str, rules: usize| ToProxy::List {
         generation,
         text: (0..rules).map(|n| format!("/{name}{n}/*$script\n")).collect(),
@@ -688,12 +723,92 @@ async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
     assert_eq!(rules, 7, "rules in use: {rules} | expected: the 7 of both lists of the latest update");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_rules_replace_the_transfer_until_an_input_changes() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let mut core = FakeCore::start(&authority, &[("site.example", Action::Inspect)], |_| {}).await;
+    assert!(core.offer(1, "a", "/one/*$script\n/two/*$script\n").await, "the first set has to be sent");
+    let first = core.saved();
+    assert_eq!(first.len(), 1, "files: {first:?} | expected: one");
+    let scriptlets = core.report.lock().unwrap().scriptlets;
+
+    // As when inspection is turned off for a while.
+    assert!(core.offer(2, "", "").await);
+    assert!(!core.offer(3, "a", "/one/*$script\n/two/*$script\n").await, "the same set was sent again");
+    assert_eq!(core.saved(), first);
+    let report = core.report.lock().unwrap().clone();
+    assert_eq!((report.rules, report.scriptlets), (2, scriptlets), "rules and scriptlets after reuse");
+    let mut sender = http1(TcpStream::connect(core.proxy).await.unwrap()).await;
+    let request = get(&format!("http://site.example:{port}/one/x.js"), "script");
+    assert_eq!(sender.send_request(request).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    assert!(core.offer(4, "b", "/one/*$script\n").await, "another set has to be sent");
+    // Nothing uses the first file any more, so this set can remove the second
+    // where the system did not allow it before.
+    assert!(core.offer(5, "", "").await);
+    let current = core.saved().into_iter().find(|file| !first.contains(file)).expect("a new file");
+    let mut bytes = std::fs::read(&current).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&current, bytes).unwrap();
+    assert!(core.offer(6, "b", "/one/*$script\n").await, "a damaged file was used");
+    let saved = core.saved();
+    assert!(saved.len() == 1 && saved[0] != current, "files: {saved:?} | expected: only a new one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builds_at_the_same_time_leave_only_the_file_of_the_latest() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    // The last set is the smallest, so earlier builds tend to finish later.
+    for generation in 1..=6 {
+        let rules = if generation == 6 { 3 } else { 2_000 };
+        let text = (0..rules).map(|n| format!("/set{generation}/{n}/*$script\n")).collect();
+        let inputs = generation.to_string();
+        core.to_proxy.send(ToProxy::BeginRules { generation, lists: 1, inputs, resources: None }).unwrap();
+        core.to_proxy.send(ToProxy::List { generation, text }).unwrap();
+    }
+    core.wait("the latest rules", |r| r.rules == 3).await;
+    tokio::time::sleep(tipiti_proxy::REPORT_INTERVAL * 3).await;
+    let rules = core.report.lock().unwrap().rules;
+    assert_eq!(rules, 3, "rules in use: {rules} | expected: the 3 of the latest set");
+    let saved = core.saved();
+    assert_eq!(saved.len(), 1, "files: {saved:?} | expected: one");
+    assert!(core.offer(7, "", "").await);
+    let text = "/set6/0/*$script\n/set6/1/*$script\n/set6/2/*$script\n";
+    assert!(!core.offer(8, "6", text).await, "the file is not the one of the latest set");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_rules_are_not_kept_for_later() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    let begin = ToProxy::BeginRules { generation: 1, lists: 2, inputs: "a".into(), resources: None };
+    let list = ToProxy::List { generation: 1, text: "/one/*$script\n".into() };
+    for message in [begin, list, ToProxy::DropList { generation: 1 }] {
+        core.to_proxy.send(message).unwrap();
+    }
+    core.wait("the rules", |r| r.rules == 1).await;
+    assert!(!core.directory.join("url-rules").exists(), "a set without one of its lists was saved");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_work_without_a_place_for_the_file() {
+    let authority = FakeAuthority::new();
+    let mut core = FakeCore::start(&authority, &[], |_| {}).await;
+    std::fs::write(core.directory.join("url-rules"), "not a directory").unwrap();
+    assert!(core.offer(1, "a", "/one/*$script\n").await);
+    assert!(core.offer(2, "", "").await);
+    assert!(core.offer(3, "a", "/one/*$script\n").await, "there is no file to use");
+}
+
 /// Long lists arrive in parts, and one of them breaks off.
 #[tokio::test(flavor = "multi_thread")]
 async fn lists_in_parts_count_only_when_they_are_complete() {
     let authority = FakeAuthority::new();
     let mut core = FakeCore::start(&authority, &[], |_| {}).await;
-    let begin = |generation| ToProxy::BeginRules { generation, lists: 3, resources: None };
+    let begin =
+        |generation| ToProxy::BeginRules { generation, lists: 3, inputs: String::new(), resources: None };
     let part = |generation, text: &str| ToProxy::ListPart { generation, text: text.into() };
     let list = |generation, text: &str| ToProxy::List { generation, text: text.into() };
     for message in [
