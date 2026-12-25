@@ -324,7 +324,8 @@ impl Resolver {
         let upstreams = Upstreams::new(&config.dns, resources, Some(&previous.upstreams))?;
         self.settings.store(Arc::new(Settings::new(config, upstreams)));
         self.cache.resize(config.limits.dns_cache.as_usize());
-        // Routes and TTL limits shape what is stored.
+        // Routes and TTL limits shape what is stored, so answers that the old
+        // settings still bring must not get in either.
         self.cache.clear();
         Ok(())
     }
@@ -574,6 +575,10 @@ impl Resolver {
         flights.insert(key.clone(), receiver.clone());
         self.inflight.store(flights.len() as u32, Ordering::Relaxed);
         drop(flights);
+        // An answer under settings that were just replaced is not for the cache.
+        // `configure` replaces them before it clears, so ask in the other order.
+        let generation = self.cache.generation();
+        let is_current = Arc::ptr_eq(settings, &self.settings.load());
         let guard = FlightGuard { resolver: self.clone(), key };
         let (settings, query) = (settings.clone(), *query);
         let client_hash = client_hash(client);
@@ -583,7 +588,9 @@ impl Resolver {
             let result = match result {
                 Ok(resolved) => {
                     let Answer { message, code, has_cname, .. } = &resolved.answer;
-                    guard.resolver.cache.insert(guard.key.clone(), &resolved.answer);
+                    if is_current {
+                        guard.resolver.cache.insert(guard.key.clone(), &resolved.answer, generation);
+                    }
                     Ok(Landed {
                         message: message.as_ref().into(),
                         code: *code,
@@ -1143,5 +1150,25 @@ mod tests {
         assert!(matches!(ask(), Step::Reply));
         drop(waiting);
         assert!(matches!(ask(), Step::Wait(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_of_the_previous_configuration_are_not_cached() {
+        for change in ["configure", "flush"] {
+            let bench = bench(|_| {});
+            bench.main.set(Behavior::Reply { after_ms: 100 });
+            let (answer, ()) = tokio::join!(bench.ask("example.com", qtype::A), async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                match change {
+                    "configure" => {
+                        let resources = Resources::new(vec![], rustls::RootCertStore::empty());
+                        bench.resolver.configure(&Config::default(), &resources).unwrap();
+                    }
+                    _ => bench.resolver.flush_cache(),
+                }
+            });
+            assert_eq!(answer.addresses().len(), 1, "{change}: the waiting client gets its answer");
+            assert_eq!(bench.resolver.cache_used(), 0, "bytes in the cache after {change}");
+        }
     }
 }
