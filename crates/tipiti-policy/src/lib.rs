@@ -5,7 +5,7 @@ use std::{collections::HashMap, fmt, net::IpAddr, sync::Arc};
 use tipiti_filter::{Compiler, DomainSet, Hit, Rule, Scope, parse_line};
 use tipiti_protocol::{
     api::Reason,
-    config::{Config, DEFAULT_POLICY, Level},
+    config::{Config, DEFAULT_POLICY, Level, ListKind},
     net::{Cidr, canonical, parse_mac},
 };
 
@@ -32,6 +32,9 @@ struct Policy {
     blocking: bool,
     /// Lists this policy uses; `None` means all of them.
     lists: Option<Vec<String>>,
+    /// Those of them that are enabled and have URL rules for the proxy. `None`
+    /// if that is all of the enabled ones.
+    url_lists: Option<Vec<String>>,
     block: DomainSet,
     allow: DomainSet,
 }
@@ -122,6 +125,16 @@ impl fmt::Debug for PolicyEngine {
 impl PolicyEngine {
     /// Expects a configuration that passed validation; invalid parts are ignored.
     pub fn new(config: &Config) -> Self {
+        // The proxy does not use lists of exceptions.
+        let has_urls = |id: &&str| {
+            config.filter.list.iter().any(|l| l.id == **id && l.enabled && l.kind == ListKind::Block)
+        };
+        let all_url_lists = config.filter.list.iter().map(|l| l.id.as_str()).filter(has_urls).count();
+        let url_lists = |lists: &[String]| {
+            let ids = config.filter.list.iter().map(|l| l.id.as_str()).filter(has_urls);
+            let chosen: Vec<_> = ids.filter(|id| lists.iter().any(|l| l == id)).map(str::to_owned).collect();
+            (!lists.is_empty() && chosen.len() < all_url_lists).then_some(chosen)
+        };
         let mut policies: Vec<Policy> = config
             .policy
             .iter()
@@ -129,6 +142,7 @@ impl PolicyEngine {
                 name: p.name.clone(),
                 blocking: p.blocking,
                 lists: (!p.lists.is_empty()).then(|| p.lists.clone()),
+                url_lists: url_lists(&p.lists),
                 block: suffix_set(p.block.iter().map(String::as_str)),
                 allow: suffix_set(p.allow.iter().map(String::as_str)),
             })
@@ -142,6 +156,7 @@ impl PolicyEngine {
                     name: DEFAULT_POLICY.into(),
                     blocking: true,
                     lists: None,
+                    url_lists: None,
                     block: DomainSet::default(),
                     allow: DomainSet::default(),
                 },
@@ -218,6 +233,28 @@ impl PolicyEngine {
 
     pub fn policy_name(&self, client: Client) -> &str {
         &self.policies[client.policy].name
+    }
+
+    /// Lists whose URL rules apply to the client; `None` means all of them.
+    pub fn url_lists(&self, client: Client) -> &Option<Vec<String>> {
+        &self.policies[client.policy].url_lists
+    }
+
+    /// The different choices of lists among clients that the proxy inspects.
+    /// All lists come first, then the choices in the order of the devices.
+    pub fn inspected_url_lists(&self) -> Vec<&Option<Vec<String>>> {
+        let devices = self.devices.iter().map(|d| (d.policy, d.level.unwrap_or(self.default_level)));
+        let inspected =
+            devices.chain([(0, self.default_level)]).filter(|(_, level)| *level == Level::Inspect);
+        let policies = inspected.map(|(policy, _)| &self.policies[policy]).filter(|p| p.blocking);
+        let mut choices: Vec<_> = Vec::new();
+        for policy in policies {
+            if !choices.contains(&&policy.url_lists) {
+                choices.push(&policy.url_lists);
+            }
+        }
+        choices.sort_by_key(|lists| lists.is_some());
+        choices
     }
 
     /// Combines a compiled set with this configuration's custom rules.
@@ -384,6 +421,47 @@ mod tests {
         assert_eq!(decide("192.168.0.2", tablet, "a.games.com"), (true, text("policy:kids ||games.com^")));
         assert_eq!(decide("10.0.0.5", None, "ads.com"), (false, text("policy:work @@||ads.com^")));
         assert_eq!(decide("10.0.0.9", None, "ads.com"), (false, None));
+    }
+
+    #[test]
+    fn inspected_devices_choose_the_lists_of_their_url_rules() {
+        let mut config = config();
+        let list = |id: &str| tipiti_protocol::config::ListConfig {
+            id: id.into(),
+            name: String::new(),
+            url: String::new(),
+            enabled: true,
+            kind: ListKind::Block,
+        };
+        config.filter.list = vec![list("ads"), list("social"), list("off"), list("exceptions")];
+        config.filter.list[2].enabled = false;
+        config.filter.list[3].kind = ListKind::Allow;
+        let choice = |ids: &[&str]| Some(ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+        let choices = |config: &Config| -> Vec<_> {
+            PolicyEngine::new(config).inspected_url_lists().into_iter().cloned().collect()
+        };
+        assert_eq!(choices(&config), [None], "only the laptop is inspected, and it has all lists");
+
+        config.device[0].level = Some(Level::Inspect);
+        assert_eq!(choices(&config), [None, choice(&["social"])]);
+        let engine = PolicyEngine::new(&config);
+        let tablet = engine.identify(ip("fd00::77"), parse_mac("aa:bb:cc:dd:ee:ff"));
+        assert_eq!(engine.url_lists(tablet), &choice(&["social"]));
+        assert_eq!(engine.url_lists(engine.identify(ip("10.0.0.5"), None)), &None);
+
+        // Lists without URL rules for the proxy make no difference.
+        for (lists, expected) in [
+            (["social", "ads"], vec![None]),
+            (["social", "off"], vec![None, choice(&["social"])]),
+            (["off", "exceptions"], vec![None, choice(&[])]),
+        ] {
+            config.policy[0].lists = lists.map(str::to_owned).to_vec();
+            assert_eq!(choices(&config), expected, "choices with {lists:?}");
+        }
+        config.policy[0].blocking = false;
+        assert_eq!(choices(&config), [None], "nothing is inspected without blocking");
+        config.proxy.enabled = false;
+        assert_eq!(choices(&config), [], "nothing is inspected without the proxy");
     }
 
     #[test]

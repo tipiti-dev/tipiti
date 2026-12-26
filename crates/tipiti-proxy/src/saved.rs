@@ -131,11 +131,11 @@ impl SavedRules {
         unsafe { UrlEngine::open(path, key, scriptlets(), resources) }.map_err(|e| e.to_string())
     }
 
-    /// Removes everything but `current`, such as older rules and what a crash
+    /// Removes everything but `current` files, such as older rules and what a crash
     /// left behind. Windows cannot delete a mapped file; the next call tries
     /// again.
-    pub fn remove_others(&self, current: Option<&Path>) {
-        for path in self.files().filter(|path| Some(path.as_path()) != current) {
+    pub fn remove_others(&self, current: &[PathBuf]) {
+        for path in self.files().filter(|path| !current.contains(path)) {
             let _ = fs::remove_file(path);
         }
     }
@@ -235,11 +235,12 @@ mod tests {
         let (old, _) = fixture.save("/old.js", &[1; 32]);
         fs::write(fixture.saved.directory.join("crashed.rules.tmp"), "half").unwrap();
         let (new, file) = fixture.save("/new.js", &[2; 32]);
-        fixture.saved.remove_others(file.as_deref());
+        let files = [file.unwrap()];
+        fixture.saved.remove_others(&files);
         assert!(blocks(&old, "/old.js") && blocks(&new, "/new.js"), "both work while both are in use");
         drop(old);
-        fixture.saved.remove_others(file.as_deref());
-        assert_eq!(fixture.saved.files().collect::<Vec<_>>(), [file.unwrap()]);
+        fixture.saved.remove_others(&files);
+        assert_eq!(fixture.saved.files().collect::<Vec<_>>(), files);
     }
 
     #[test]

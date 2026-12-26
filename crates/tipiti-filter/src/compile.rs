@@ -453,6 +453,11 @@ pub struct Inspection {
     pub url_hash: u64,
 }
 
+/// The [`Inspection::url_hash`] of a list without rules for the URL engine.
+pub fn url_hash_of_nothing() -> u64 {
+    Xxh3::new().digest()
+}
+
 /// Counts the rules of a list as [`Compiler::add_list`] does and hashes them,
 /// without keeping them.
 pub fn inspect_list(reader: impl BufRead) -> io::Result<Inspection> {
@@ -1081,6 +1086,7 @@ mod tests {
     #[test]
     fn the_url_hash_leaves_out_exactly_the_rules_of_the_core() {
         let empty = inspect("", 10).url_hash;
+        assert_eq!(empty, url_hash_of_nothing());
         for line in [
             "||a.com^",
             "  ||a.com^\r",

@@ -3,10 +3,11 @@
 use crate::{
     ipc::{Report, Settings},
     link::Link,
+    rules::Engines,
     saved::SavedRules,
     sessions::OriginSessions,
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use aws_lc_rs::hmac;
 use rustls::{ClientConfig, RootCertStore, client::Resumption};
 use std::{
@@ -20,7 +21,6 @@ use std::{
     time::Duration,
 };
 use tipiti_ca::Authority;
-use tipiti_filter::url::UrlEngine;
 use tipiti_platform::activity::Activity;
 use tipiti_protocol::{
     api::CaStatus,
@@ -48,7 +48,7 @@ pub struct Totals {
 pub struct Shared {
     pub settings: ArcSwap<Settings>,
     pub link: Arc<Link>,
-    pub engine: ArcSwapOption<UrlEngine>,
+    pub engines: ArcSwap<Engines>,
     pub saved_rules: SavedRules,
     pub authority: ArcSwap<Authority>,
     pub ca_directory: PathBuf,
@@ -175,15 +175,16 @@ impl Shared {
     pub fn report(&self) -> Report {
         let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let authority = self.authority.load();
-        let engine = self.engine.load();
+        let engines = self.engines.load();
         Report {
             pid: std::process::id(),
             connections: self.connections.load(Ordering::Relaxed),
             inspected: get(&self.totals.inspected),
             passed: get(&self.totals.passed),
             blocked: get(&self.totals.blocked),
-            rules: engine.as_ref().map_or(0, |e| e.rules),
-            scriptlets: engine.as_ref().map_or(0, |e| e.scriptlets as u32),
+            // Sets have most rules in common, so a sum would say little.
+            rules: engines.iter().map(|e| e.rules).max().unwrap_or(0),
+            scriptlets: engines.iter().map(|e| e.scriptlets as u32).max().unwrap_or(0),
             ca: Some(CaStatus {
                 fingerprint: authority.fingerprint(),
                 expires: authority.root_expires().max(0) as u64,
