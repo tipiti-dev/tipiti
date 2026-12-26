@@ -1599,7 +1599,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "rustls",
  "serde",
  "serde_json",
  "tipiti-platform",
@@ -1701,6 +1700,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "aws-lc-rs",
+ "base64",
  "bytes",
  "futures-core",
  "http-body-util",
