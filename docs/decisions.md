@@ -45,8 +45,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   itself: one transaction that restarts the timeout, and the question who listens on the proxy's port. `nft` still
   installs and removes the rules, and it renews them when the kernel refuses the message. Without the kernel's
   `inet_diag`, which OpenWrt has as `kmod-inet-diag`, `/proc/net/tcp` names the owner of the port.
-- **Domain sets** store 64-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
-  so a domain takes about 8 bytes in most sets and 7 in large ones.
+- **Domain sets** store 54-bit hashes with list bits in a memory-mapped file. Buckets stand for the first bits of a hash,
+  so a domain takes about 5 bytes in sets of 200,000 domains, and one more when several lists share the set. A name that
+  no list has matches such a set once in about 10 billion names. The secret seed keeps others from preparing such names.
 - **The query log in memory** consists of encoded blocks of 16 KiB that need nothing from outside. The oldest block leaves
   as a whole. Full blocks never change, so statistics and searches share them and read without the lock that DNS needs. A
   block that leaves meanwhile stays in memory, outside `limits.log_memory`, until its last reader is done.

@@ -1,4 +1,4 @@
-//! The compiled domain set: sorted 64-bit hashes plus, for each one, which
+//! The compiled domain set: sorted 54-bit hashes plus, for each one, which
 //! lists it came from. The whole set is one byte buffer, usually a mapped file.
 //!
 //! Layout, little-endian and without padding:
@@ -8,7 +8,7 @@
 //! section[4]: { count:u64 bits:u64 at:u64 }
 //! combo_count:u64 masks_at:u64 names_at:u64 names_len:u64
 //! for each section that is not empty, at `at`:
-//!     count entries: { rest of the hash: 4 to 8 bytes, combo index: 0 to 2 bytes }
+//!     count entries: { rest of the hash: 3 to 7 bytes, combo index: 0 to 2 bytes }
 //!     directory: u32 for each bucket, and one more for the end
 //! combo masks: u64 | list ids, one per line
 //! ```
@@ -29,7 +29,7 @@ use std::{fmt, fs::File, io, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 pub(crate) const MAGIC: [u8; 8] = *b"TIPITISD";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 pub(crate) const SECTIONS: usize = 4;
 pub(crate) const HEADER_LEN: usize = 32 + SECTIONS * 24 + 32;
 /// The checksum covers everything after itself.
@@ -38,6 +38,12 @@ pub(crate) const CHECKSUM_AT: usize = 24;
 /// Sections in order of precedence: `(allow, important)`.
 pub(crate) const PRECEDENCE: [(bool, bool); SECTIONS] =
     [(true, true), (false, true), (true, false), (false, false)];
+
+/// Bits of a hash that a set keeps. A name matches a set of a million rules by
+/// mistake once in about 2 billion names. The usual sets of 200,000 to 500,000
+/// rules need 5 bytes for a hash; more bits would make that 6.
+pub(crate) const KEY_BITS: u32 = 54;
+pub(crate) const LAST_KEY: u64 = u64::MAX >> (64 - KEY_BITS);
 
 /// Buckets are numbered with at most this many bits.
 const MAX_BITS: u32 = 32;
@@ -49,13 +55,12 @@ const USUAL_LABELS: usize = 16;
 
 /// The bucket of a key when there are `1 << bits` of them.
 pub(crate) fn bucket(key: u64, bits: u32) -> usize {
-    // Two steps, because no bits at all would shift by 64 at once.
-    (key >> 32 >> (32 - bits)) as usize
+    (key >> (KEY_BITS - bits)) as usize
 }
 
 /// Bytes that hold the bits of a key that its bucket does not give.
 pub(crate) fn rest_size(bits: u32) -> usize {
-    (64 - bits).div_ceil(8) as usize
+    (KEY_BITS - bits).div_ceil(8) as usize
 }
 
 /// Bytes of the directory: one offset for each bucket, and the end.
@@ -78,11 +83,12 @@ const EXACT: u64 = 0x9e37_79b9_7f4a_7c15;
 const SUBDOMAINS: u64 = 0xc2b2_ae3d_27d4_eb4f;
 
 pub(crate) fn scope_key(hash: u64, scope: Scope) -> u64 {
-    match scope {
+    let own = match scope {
         Scope::Suffix => hash,
         Scope::Exact => hash ^ EXACT,
         Scope::Subdomains => hash ^ SUBDOMAINS,
-    }
+    };
+    own >> (64 - KEY_BITS)
 }
 
 /// `(hash, offset)` of a name and all its parents, top-level domain first, in
@@ -428,7 +434,7 @@ impl Iterator for Keys<'_> {
             if mask != 0 {
                 // As in `find`, this reads no further than the directory.
                 let low = read_u64(&self.set.bytes, entry) & (u64::MAX >> (64 - rest * 8));
-                return Some(((self.bucket as u64) << (32 - section.bits) << 32 | low, mask));
+                return Some(((self.bucket as u64) << (KEY_BITS - section.bits) | low, mask));
             }
         }
         None
@@ -460,9 +466,10 @@ mod tests {
 
     #[test]
     fn hashes_split_at_every_number_of_bits() {
-        let key = 0x89ab_cdef_0123_4567;
+        let key = 0x89ab_cdef_0123_4567 >> (64 - KEY_BITS);
+        assert_eq!(scope_key(u64::MAX, Scope::Suffix), LAST_KEY);
         for (bits, expected_bucket, expected_rest) in
-            [(0, 0, 8), (1, 1, 8), (7, 0x44, 8), (8, 0x89, 7), (16, 0x89ab, 6), (32, 0x89ab_cdef, 4)]
+            [(0, 0, 7), (1, 1, 7), (6, 0x22, 6), (8, 0x89, 6), (14, 0x226a, 5), (32, 0x89ab_cdef, 3)]
         {
             assert_eq!(bucket(key, bits), expected_bucket, "bucket with {bits} bits");
             assert_eq!(rest_size(bits), expected_rest, "bytes left with {bits} bits");
