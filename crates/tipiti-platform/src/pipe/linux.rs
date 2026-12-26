@@ -107,6 +107,59 @@ pub struct InTransit {
     held: usize,
 }
 
+/// Makes the system report received data only from this amount on. It always
+/// reports the end and errors, and a full buffer. Refuses more than one byte if
+/// [`look`] would not find the rest.
+pub fn report_from(stream: &TcpStream, bytes: i32) -> bool {
+    if bytes > 1 && IS_REFUSED.get() {
+        return false;
+    }
+    // SAFETY: the kernel reads one integer of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVLOWAT,
+            (&raw const bytes).cast(),
+            size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    result == 0
+}
+
+/// Like [`poll_fill`], but asks the connection itself, for data that the system
+/// did not report because of [`report_from`]. `None` when there is none.
+pub fn look(from: &TcpStream) -> io::Result<Option<InTransit>> {
+    if IS_REFUSED.get() {
+        return Ok(None);
+    }
+    let Some(pipe) = SPARE.take().or_else(|| Pipe::open(&PIPES, max_pipes(descriptor_limit()))) else {
+        return Ok(None);
+    };
+    let result = loop {
+        match splice(from.as_raw_fd(), pipe.writer.as_raw_fd(), LIMIT) {
+            // The end is reported, and left to a read.
+            Ok(0) => break Ok(None),
+            Ok(held) => {
+                #[cfg(any(test, feature = "test-util"))]
+                testing::LOOKS.set(testing::LOOKS.get() + 1);
+                return Ok(Some(InTransit { pipe: Some(pipe), held }));
+            }
+            Err(error) => match error.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory => break Ok(None),
+                _ if is_refusal(&error) => {
+                    IS_REFUSED.set(true);
+                    break Ok(None);
+                }
+                _ => break Err(error),
+            },
+        }
+    };
+    SPARE.set(Some(pipe));
+    result
+}
+
 /// Takes data that `from` received. `None` means that an ordinary read has to
 /// do it, which also tells the end of the data.
 pub fn poll_fill(context: &mut Context<'_>, from: &TcpStream) -> Poll<io::Result<Option<InTransit>>> {
@@ -192,11 +245,17 @@ pub mod testing {
 
     thread_local! {
         pub(super) static FILLS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static LOOKS: Cell<usize> = const { Cell::new(0) };
     }
 
     /// How often this thread put data into a pipe.
     pub fn fills() -> usize {
         FILLS.get()
+    }
+
+    /// How often this thread found data that the system had not reported.
+    pub fn looks() -> usize {
+        LOOKS.get()
     }
 
     /// Makes `splice` fail in this thread from now on, as a filter of system
