@@ -21,6 +21,10 @@ PKG_BUILD_PARALLEL:=1
 include $(INCLUDE_DIR)/package.mk
 include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk
 
+# Without this, aws-lc gathers extra randomness from CPU timing, which takes most
+# of the CPU time at startup. See "Randomness" in docs/decisions.md.
+CARGO_PKG_VARS+=AWS_LC_SYS_NO_JITTER_ENTROPY=1
+
 define Package/tipiti
   SECTION:=net
   CATEGORY:=Network

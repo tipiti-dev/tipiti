@@ -78,6 +78,22 @@ megabytes() { echo $((($(stat -c %s "$1") + 999999) / 1000000)); }
 budget "minimal: program size" "$(megabytes "$minimal")" 10 MB
 budget "standard: program size" "$(megabytes "$standard")" 30 MB
 
+# Builds without the proxy are made with AWS_LC_SYS_NO_JITTER_ENTROPY=1. If that
+# stops working, this takes about ten times as long.
+startup() { # <program>: CPU time of the first two seconds without lists, in ms
+    directory=$work/startup
+    mkdir "$directory"
+    printf '[dns]\nbind = ["127.0.0.1"]\nport = 5453\n[panel]\nbind = ["127.0.0.1"]\n[filter]\nlist = []\n' > "$directory/tipiti.toml"
+    "$1" --config "$directory/tipiti.toml" --data "$directory/data" 2> "$directory/log" &
+    daemon=$!
+    sleep 2
+    kill -0 "$daemon" || { cat "$directory/log"; exit 1; }
+    used=$(cat "/proc/$daemon/task/"*/schedstat | awk '{s += $1} END {print int(s / 1e6 + 0.999)}')
+    stop
+}
+startup "$minimal"
+budget "minimal: CPU time at startup" "$used" 40 ms
+
 for name in minimal standard; do
     eval "program=\$$name"
     run "$name" "$program" ""
