@@ -8,6 +8,7 @@ use crate::{
     origin::Body,
     state::{Shared, random_token},
 };
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use hyper::{
     Request, Response, StatusCode,
     body::Incoming,
@@ -86,19 +87,6 @@ pub fn pac(shared: &Shared, host: &str) -> Response<Body> {
     respond("application/x-ns-proxy-autoconfig", script)
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let number = chunk.iter().fold(0u32, |n, b| n << 8 | u32::from(*b)) << (8 * (3 - chunk.len()));
-        for position in 0..4 {
-            let digit = DIGITS[(number >> (18 - 6 * position) & 63) as usize];
-            text.push(if position <= chunk.len() { digit.into() } else { '=' });
-        }
-    }
-    text
-}
-
 /// A profile that installs the root on iPhones, iPads and Macs.
 fn mobileconfig(name: &str, der: &[u8]) -> String {
     let uuid = || {
@@ -126,7 +114,7 @@ fn mobileconfig(name: &str, der: &[u8]) -> String {
 <key>PayloadDescription</key><string>Lets {name} inspect the HTTPS traffic of this device.</string>\n\
 </dict></plist>\n",
         uuid(),
-        base64(der),
+        BASE64_STANDARD.encode(der),
         uuid()
     )
 }
@@ -339,14 +327,6 @@ mod tests {
         for bad in ["", "a\"b", "<script>", "a b", ":80"] {
             assert_eq!(safe_host(bad), None, "{bad:?}");
         }
-    }
-
-    #[test]
-    fn base64_padding() {
-        assert_eq!(
-            ["", "f", "fo", "foo", "foob"].map(|t| base64(t.as_bytes())),
-            ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]
-        );
     }
 
     #[test]

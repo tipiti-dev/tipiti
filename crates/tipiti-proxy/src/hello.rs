@@ -8,6 +8,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tipiti_protocol::config::is_host_name;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::TcpStream,
@@ -119,10 +120,6 @@ fn parse_body(body: &mut Reader<'_>) -> Option<ClientHello> {
         }
     }
     Some(hello)
-}
-
-fn is_host_name(name: &str) -> bool {
-    tipiti_protocol::config::is_host_name(name)
 }
 
 /// A stream whose first bytes were already read.

@@ -1,7 +1,7 @@
 //! DNS over QUIC (RFC 9250): one stream per query.
 
 use super::{CONNECT_TIMEOUT, Connector, IDLE, TransportError};
-use crate::wire::{HEADER, MAX_MESSAGE, Query};
+use crate::wire::{HEADER, MAX_MESSAGE, Query, framed};
 use quinn::{ClientConfig, Connection, Endpoint, crypto::rustls::QuicClientConfig};
 use rustls::RootCertStore;
 use std::{
@@ -97,10 +97,7 @@ pub async fn exchange(
 async fn request(connection: &Connection, query: &Query) -> Result<Vec<u8>, TransportError> {
     let (mut send, mut receive) = connection.open_bi().await.map_err(|e| TransportError::new("QUIC", e))?;
     // The stream identifies the query, so its id must be 0.
-    let message = query.encode(0, true);
-    let mut frame = Vec::with_capacity(message.len() + 2);
-    frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
-    frame.extend_from_slice(&message);
+    let frame = framed(&query.encode(0, true));
     send.write_all(&frame).await.map_err(|e| TransportError::new("QUIC", e))?;
     let _ = send.finish();
     let answer = receive.read_to_end(MAX_MESSAGE + 2).await.map_err(|e| TransportError::new("QUIC", e))?;

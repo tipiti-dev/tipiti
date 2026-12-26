@@ -177,6 +177,11 @@ impl App {
         Ok(app)
     }
 
+    /// The API talks to a shared `App`, so the methods that apply changes need the `Arc`.
+    fn shared(&self) -> ApiResult<Arc<App>> {
+        self.panel.get().map(|p| p.backend.clone()).ok_or_else(|| ApiFailure::new(503, "still starting"))
+    }
+
     pub fn settings(&self) -> Arc<Config> {
         read(&self.document).config.clone()
     }
@@ -477,15 +482,6 @@ impl Lookup for ResolverLookup {
     }
 }
 
-/// The API talks to a shared `App`, so the methods that apply changes need the `Arc`.
-struct Shared<'a>(&'a App);
-
-impl Shared<'_> {
-    fn app(&self) -> ApiResult<Arc<App>> {
-        self.0.panel.get().map(|p| p.backend.clone()).ok_or_else(|| ApiFailure::new(503, "still starting"))
-    }
-}
-
 impl Backend for App {
     fn name(&self) -> String {
         self.settings().server.name.clone()
@@ -505,7 +501,7 @@ impl Backend for App {
 
     async fn apply_profile(&self, profile: Profile) -> ApiResult<()> {
         let limits = Config::for_profile(profile).limits;
-        let app = Shared(self).app()?;
+        let app = self.shared()?;
         let change = move |old: &Document| old.with_config(Config { limits, ..Config::clone(&old.config) });
         app.apply(change, true).await.map(drop)
     }
@@ -574,7 +570,7 @@ impl Backend for App {
             }
             old.with_config(new.config)
         };
-        Shared(self).app()?.apply(change, true).await
+        self.shared()?.apply(change, true).await
     }
 
     async fn put_raw_config(&self, raw: RawConfig) -> ApiResult<Applied> {
@@ -584,11 +580,11 @@ impl Backend for App {
             }
             Document::parse(raw.toml)
         };
-        Shared(self).app()?.apply(change, true).await
+        self.shared()?.apply(change, true).await
     }
 
     async fn reload_config(&self) -> ApiResult<Applied> {
-        Shared(self).app()?.reload().await
+        self.shared()?.reload().await
     }
 
     fn upstreams(&self) -> Vec<UpstreamStatus> {

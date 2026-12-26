@@ -1,5 +1,6 @@
-//! The two questions to the kernel that transparent mode repeats all the time,
-//! without starting a program or reading a whole table of connections.
+//! Netlink, and the two questions to the kernel that transparent mode repeats
+//! all the time, without starting a program or reading a whole table of
+//! connections.
 //!
 //! Numbers in the headers of netlink are in the byte order of the machine.
 //! Ports, and all numbers that belong to nf_tables, are big-endian.
@@ -14,18 +15,18 @@ use std::io::{self, Read};
 /// Space for an answer. A longer one is cut off, which counts as an error.
 const ANSWER: usize = 8192;
 /// Length of `struct nlmsghdr`.
-const HEADER: usize = 16;
+pub(crate) const HEADER: usize = 16;
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("invalid netlink message: {what}"))
 }
 
 /// Sockets do not block, because the kernel answers before `send` returns.
-fn open(protocol: libc::c_int) -> io::Result<Socket> {
+pub(crate) fn open(protocol: libc::c_int) -> io::Result<Socket> {
     Socket::new(Domain::from(libc::AF_NETLINK), Type::RAW.nonblocking(), Some(Protocol::from(protocol)))
 }
 
-fn send(socket: &Socket, message: &[u8]) -> io::Result<()> {
+pub(crate) fn send(socket: &Socket, message: &[u8]) -> io::Result<()> {
     match socket.send(message)? {
         sent if sent == message.len() => Ok(()),
         sent => Err(io::Error::other(format!("sent {sent} bytes | expected: {}", message.len()))),
@@ -33,7 +34,7 @@ fn send(socket: &Socket, message: &[u8]) -> io::Result<()> {
 }
 
 /// `struct nlmsghdr` and what follows it. `body` has to be aligned.
-fn message(kind: u16, flags: libc::c_int, sequence: u32, body: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn message(kind: u16, flags: libc::c_int, sequence: u32, body: &[u8]) -> io::Result<Vec<u8>> {
     let length = u32::try_from(HEADER + body.len()).map_err(|_| invalid("too long"))?;
     let flags = u16::try_from(flags | libc::NLM_F_REQUEST).map_err(|_| invalid("unknown flags"))?;
     let sender = 0u32;
@@ -49,10 +50,10 @@ fn message(kind: u16, flags: libc::c_int, sequence: u32, body: &[u8]) -> io::Res
 }
 
 #[derive(Debug, PartialEq)]
-struct Message<'a> {
-    kind: libc::c_int,
+pub(crate) struct Message<'a> {
+    pub(crate) kind: libc::c_int,
     sequence: u32,
-    body: &'a [u8],
+    pub(crate) body: &'a [u8],
 }
 
 fn number(bytes: &[u8], at: usize) -> io::Result<u32> {
@@ -61,7 +62,7 @@ fn number(bytes: &[u8], at: usize) -> io::Result<u32> {
 }
 
 /// Takes the first message off `bytes`.
-fn take_message<'a>(bytes: &mut &'a [u8]) -> io::Result<Option<Message<'a>>> {
+pub(crate) fn take_message<'a>(bytes: &mut &'a [u8]) -> io::Result<Option<Message<'a>>> {
     if bytes.is_empty() {
         return Ok(None);
     }

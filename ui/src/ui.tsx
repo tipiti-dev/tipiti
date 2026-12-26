@@ -67,6 +67,20 @@ export function Action(props: {
   );
 }
 
+/** A small button that is either on or off. */
+export function Chip(props: {
+  on: boolean;
+  title?: string;
+  onClick: () => void;
+  children: ComponentChildren;
+}) {
+  return (
+    <button type="button" class="chip" aria-pressed={props.on} title={props.title} onClick={props.onClick}>
+      {props.children}
+    </button>
+  );
+}
+
 export function Empty(props: { children: ComponentChildren }) {
   return <p class="empty">{props.children}</p>;
 }

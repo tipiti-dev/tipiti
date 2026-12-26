@@ -1,9 +1,9 @@
-// Form controls bound to a setting by its path. `test/coverage.test.ts` checks
+// Form controls bound to a setting by its path. `test/panel.test.ts` checks
 // that every setting of the configuration has one.
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useState } from 'preact/hooks';
 import { bytes, parseBytes } from './format.ts';
-import { same, useStore } from './store.ts';
+import { getPath, same, useStore } from './store.ts';
 
 interface Common {
   path: string;
@@ -14,8 +14,9 @@ interface Common {
 function Field(props: Common & { id: string; wide?: boolean; children: ComponentChildren }) {
   const store = useStore();
   const issue = store.issue(props.path);
+  // Entries of a list have no default.
   const initial =
-    props.path.includes('.') && !/\.\d+\./.test(props.path) ? getDefault(props.path) : undefined;
+    props.path.includes('.') && !/\.\d+\./.test(props.path) ? getPath(store.defaults, props.path) : undefined;
   const changed = initial !== undefined && !same(store.value(props.path), initial);
   return (
     <div class={`field${props.wide ? ' wide' : ''}${issue ? ' invalid' : ''}`}>
@@ -32,12 +33,6 @@ function Field(props: Common & { id: string; wide?: boolean; children: Component
       {props.help && <p class="help">{props.help}</p>}
     </div>
   );
-
-  function getDefault(path: string) {
-    let value: unknown = store.defaults;
-    for (const key of path.split('.')) value = (value as Record<string, unknown> | null | undefined)?.[key];
-    return value;
-  }
 }
 
 export function Text(props: Common & { placeholder?: string; wide?: boolean }) {

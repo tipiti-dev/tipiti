@@ -87,6 +87,19 @@ pub enum Network {
     Cidr(Cidr),
 }
 
+impl Network {
+    /// `on_link` are the networks attached to this machine; loopback counts as
+    /// one of them.
+    pub fn contains(&self, ip: IpAddr, on_link: impl IntoIterator<Item = Cidr>) -> bool {
+        match self {
+            Self::Private => is_private(ip),
+            Self::OnLink => ip.is_loopback() || on_link.into_iter().any(|net| net.contains(ip)),
+            Self::Any => true,
+            Self::Cidr(net) => net.contains(ip),
+        }
+    }
+}
+
 impl FromStr for Network {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, String> {
@@ -135,15 +148,9 @@ impl FromStr for BindTarget {
             "all" => Self::All,
             _ => match text.strip_prefix("if:") {
                 Some(name) if !name.trim().is_empty() => Self::Interface(name.trim().to_owned()),
-                _ => match text.parse::<IpAddr>() {
-                    Ok(ip) if ip.is_unspecified() => Self::Address(ip),
-                    Ok(ip) => Self::Address(ip),
-                    Err(_) => {
-                        return Err(format!(
-                            "invalid bind target: {text:?} | expected: \"localhost\", \"loopback\", \"lan\", \"all\", \"if:<name>\" or an IP address"
-                        ));
-                    }
-                },
+                _ => Self::Address(text.parse().map_err(|_| {
+                    format!("invalid bind target: {text:?} | expected: \"localhost\", \"loopback\", \"lan\", \"all\", \"if:<name>\" or an IP address")
+                })?),
             },
         })
     }
@@ -211,6 +218,12 @@ pub fn resolve_bind(targets: &[BindTarget], interfaces: &[InterfaceAddress]) -> 
     endpoints
 }
 
+/// A network interface name as Linux allows it, without characters that mean
+/// something in a firewall script, which such names go into.
+pub fn is_interface_name(name: &str) -> bool {
+    (1..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+}
+
 /// Parses `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff`.
 pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
     let mut mac = [0u8; 6];
@@ -240,6 +253,29 @@ mod tests {
             prefix: 24,
             index,
             up: true,
+        }
+    }
+
+    #[test]
+    fn network_rules() {
+        let allows = |rule: &str, ip: &str, on_link: &[Cidr]| {
+            rule.parse::<Network>().unwrap().contains(ip.parse().unwrap(), on_link.iter().copied())
+        };
+        let attached = ["2001:db8::/64".parse().unwrap()];
+        assert!(allows("private", "192.168.1.1", &[]) && !allows("private", "2001:db8::1", &attached));
+        assert!(allows("onlink", "127.0.0.1", &[]) && allows("onlink", "2001:db8::1", &attached));
+        assert!(!allows("onlink", "192.168.1.1", &attached));
+        assert!(allows("any", "203.0.113.1", &[]));
+        assert!(allows("10.0.0.0/8", "10.1.2.3", &[]) && !allows("10.0.0.0/8", "11.0.0.1", &[]));
+    }
+
+    #[test]
+    fn interface_names() {
+        for name in ["br-lan", "eth0.2", "wg_0", "veth@if2", "a-name-15-chars"] {
+            assert!(is_interface_name(name), "{name:?} | expected: accepted");
+        }
+        for name in ["", "a-name-of-16-chs", "a b", "a\"b", "a;b"] {
+            assert!(!is_interface_name(name), "{name:?} | expected: refused");
         }
     }
 

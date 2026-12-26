@@ -174,13 +174,8 @@ async fn send(
 async fn save(response: Response<Incoming>, limits: Limits, path: &Path) -> Result<Fetched, String> {
     let validators =
         Validators { etag: header(&response, "etag"), modified: header(&response, "last-modified") };
-    let declared = header(&response, "content-length").and_then(|l| l.parse::<u64>().ok());
-    if declared.is_some_and(|length| length > limits.text) {
-        return Err(format!(
-            "the list has {} bytes | expected: at most {} (limits.list_download)",
-            declared.unwrap_or(0),
-            limits.text
-        ));
+    if let Some(declared) = header(&response, "content-length").and_then(|l| l.parse::<u64>().ok()) {
+        limits.check_size(declared)?;
     }
     let gzip = header(&response, "content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip"));
     // Decompressing and checking a list could delay DNS answers here.

@@ -10,7 +10,7 @@ use std::{
     io::{self, Write as _},
     process::{Command, Stdio},
 };
-use tipiti_protocol::net::{Cidr, parse_mac};
+use tipiti_protocol::net::{Cidr, is_interface_name, parse_mac};
 
 /// How long the redirection survives without [`Firewall::apply`].
 pub const EXPIRY_SECONDS: u32 = 5;
@@ -36,11 +36,6 @@ pub struct DeviceRule {
     /// Address, network or MAC address.
     pub matches: String,
     pub redirect: bool,
-}
-
-/// Interface names go into the script, so they may not contain syntax.
-pub fn is_interface_name(name: &str) -> bool {
-    (1..=15).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
 }
 
 fn condition(matches: &str) -> Result<String, String> {
