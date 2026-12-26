@@ -13,6 +13,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll, ready},
+    time::Duration,
 };
 use tipiti_platform::{
     activity::Watched,
@@ -22,10 +23,20 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
     task::coop::poll_proceed,
+    time::{Instant, Sleep, sleep},
 };
 
 /// Bytes read at once, and the most that waits for a slow side.
 const BUFFER: usize = 16 << 10;
+
+/// How often a paced direction looks for data.
+const PACE: Duration = Duration::from_millis(1);
+/// What has to arrive in each `PACE` on average before waiting pays off: this
+/// many bytes, about 33 Mbit/s, in this many reads.
+const PACED_BYTES: usize = 4 << 10;
+const PACED_READS: u32 = 3;
+/// Time without another try after pacing did not pay off.
+const PACE_REST: Duration = Duration::from_millis(20);
 
 thread_local! {
     /// Taken out while in use. A stream that itself contains a relay finds
@@ -95,6 +106,20 @@ fn write(
     }
 }
 
+/// Data that a line delivers packet by packet wakes the relay for each of them.
+/// A steady stream is therefore collected and moved once in a while.
+#[derive(Default)]
+struct Pace {
+    /// Start of the period that is measured, or the end of a rest.
+    since: Option<Instant>,
+    /// Bytes that arrived in the period.
+    moved: usize,
+    /// Counts of reads at its start, of this direction and of the other one.
+    reads: (u32, u32),
+    /// Runs while the system does not report every packet.
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
 /// The way from one side to the other.
 #[derive(Default)]
 struct Direction {
@@ -107,6 +132,9 @@ struct Direction {
     ahead: usize,
     /// The latest read filled the buffer, so more is probably waiting.
     is_bulk: bool,
+    /// Times that data arrived.
+    reads: u32,
+    pace: Pace,
     needs_flush: bool,
     /// The reader has no more data.
     has_ended: bool,
@@ -122,6 +150,7 @@ impl Direction {
         reader: &mut (impl AsyncRead + Direct + Unpin),
         writer: &mut (impl AsyncWrite + Direct + Unpin),
         buffer: &mut [u8],
+        reads_of_other: u32,
     ) -> Poll<io::Result<()>> {
         while !self.is_done {
             // Two fast sides must not keep the thread from other connections.
@@ -141,6 +170,7 @@ impl Direction {
                 budget.made_progress();
                 self.has_ended = count == 0;
                 self.is_bulk = count == room;
+                self.count(count);
                 self.unsent.reserve_exact(count);
                 self.unsent.extend_from_slice(&buffer[..count]);
             } else if self.has_ended {
@@ -155,6 +185,7 @@ impl Direction {
                 budget.made_progress();
                 self.has_ended = count == 0;
                 self.is_bulk = count == buffer.len();
+                self.count(count);
                 let mut data = &buffer[..count];
                 while !data.is_empty() {
                     let Poll::Ready(count) = write(context, writer, data)? else {
@@ -171,9 +202,75 @@ impl Direction {
                     budget.made_progress();
                     self.needs_flush = false;
                 }
-                return Poll::Pending;
+                ready!(self.poll_pace(context, reader, writer, reads_of_other))?;
+                budget.made_progress();
             }
         }
+        Poll::Ready(Ok(()))
+    }
+
+    fn count(&mut self, bytes: usize) {
+        self.reads = self.reads.wrapping_add(1);
+        self.pace.moved += bytes;
+    }
+
+    /// Called when all that was reported is done. Ready when there is more.
+    fn poll_pace(
+        &mut self,
+        context: &mut Context<'_>,
+        reader: &impl Direct,
+        writer: &impl Direct,
+        reads_of_other: u32,
+    ) -> Poll<io::Result<()>> {
+        let (Some(from), Some(_)) = (reader.tcp(), writer.tcp()) else { return Poll::Pending };
+        if let Some(timer) = &mut self.pace.timer {
+            ready!(timer.as_mut().poll(context));
+            let mut found = pipe::look(from)?;
+            let moved = self.pace.moved + found.as_ref().map_or(0, InTransit::held);
+            // Someone who answers waits for our data to do so.
+            let is_answered = reads_of_other.wrapping_sub(self.pace.reads.1) > 2;
+            if moved < PACED_BYTES / 2 || is_answered {
+                pipe::report_from(from, 1);
+                self.pace = Pace { since: Some(Instant::now() + PACE_REST), ..Pace::default() };
+                // From here on the system reports everything, but perhaps not
+                // what came before.
+                if found.is_none() {
+                    found = pipe::look(from)?;
+                }
+            } else {
+                timer.as_mut().reset(Instant::now() + PACE);
+                (self.pace.moved, self.pace.reads) = (0, (self.reads, reads_of_other));
+            }
+            let Some(found) = found else {
+                // The timer has to be asked again to wake this task.
+                return if self.pace.timer.is_some() { Poll::Ready(Ok(())) } else { Poll::Pending };
+            };
+            self.reads = self.reads.wrapping_add(1);
+            reader.touch();
+            (self.in_transit, self.ahead) = (Some(found), 0);
+            return Poll::Ready(Ok(()));
+        }
+        let now = Instant::now();
+        let start = Pace { since: Some(now), moved: 0, reads: (self.reads, reads_of_other), timer: None };
+        let Some(since) = self.pace.since else {
+            self.pace = start;
+            return Poll::Pending;
+        };
+        let Some(elapsed) = now.checked_duration_since(since).filter(|e| *e >= 2 * PACE) else {
+            return Poll::Pending;
+        };
+        let periods = u32::try_from(elapsed.as_millis() / PACE.as_millis()).unwrap_or(u32::MAX);
+        let reads = self.reads.wrapping_sub(self.pace.reads.0);
+        let of_other = reads_of_other.wrapping_sub(self.pace.reads.1);
+        let is_steady = self.pace.moved / PACED_BYTES >= periods as usize
+            && reads / PACED_READS >= periods
+            // Requests and answers in turn would each have to wait.
+            && of_other <= reads / 4;
+        self.pace = start;
+        if !is_steady || !pipe::report_from(from, BUFFER as i32 * 4) {
+            return Poll::Pending;
+        }
+        self.pace.timer = Some(Box::pin(sleep(PACE)));
         Poll::Ready(Ok(()))
     }
 
@@ -227,6 +324,7 @@ impl Direction {
             return Poll::Pending;
         }
         self.ahead = self.unsent.len();
+        self.count(self.in_transit.as_ref().map_or(0, InTransit::held));
         reader.touch();
         Poll::Ready(Ok(()))
     }
@@ -241,8 +339,9 @@ pub async fn relay(
     let (mut there, mut back) = (Direction::default(), Direction::default());
     poll_fn(|context| {
         let mut buffer = SPARE.take().unwrap_or_else(|| vec![0; BUFFER].into());
-        let there = there.poll(context, a, b, &mut buffer);
-        let back = back.poll(context, b, a, &mut buffer);
+        let (reads_there, reads_back) = (there.reads, back.reads);
+        let there = there.poll(context, a, b, &mut buffer, reads_back);
+        let back = back.poll(context, b, a, &mut buffer, reads_there);
         SPARE.set(Some(buffer));
         match (there?, back?) {
             (Poll::Ready(()), Poll::Ready(())) => Poll::Ready(Ok(())),
@@ -638,7 +737,7 @@ mod tests {
     async fn an_idle_relay_holds_no_buffer() {
         let (mut a, mut b) = (duplex(1).0, duplex(1).0);
         let size = size_of_val(&relay(&mut a, &mut b));
-        assert!(size < 256, "the future of a relay has {size} bytes | expected: less than 256");
+        assert!(size < 320, "the future of a relay has {size} bytes | expected: less than 320");
 
         // Even after data had to wait.
         let mut direction = Direction { unsent: vec![1; BUFFER], ..Direction::default() };
@@ -646,7 +745,7 @@ mod tests {
         let (_origin, mut writer) = duplex(BUFFER);
         let mut buffer = vec![0; BUFFER];
         let poll = poll_fn(|context| {
-            Poll::Ready(direction.poll(context, &mut reader, &mut writer, &mut buffer).is_pending())
+            Poll::Ready(direction.poll(context, &mut reader, &mut writer, &mut buffer, 0).is_pending())
         });
         assert!(poll.await, "expected: waiting for more data");
         assert_eq!(direction.unsent.capacity(), 0, "bytes still allocated after all were sent");
@@ -737,6 +836,73 @@ mod kernel_tests {
             block_on(exchange_over_sockets(false, 30));
             assert_eq!(testing::fills(), 0, "times that data stayed in the kernel");
         });
+    }
+
+    /// Sends `sent` as a line of a certain speed would deliver it: in packets
+    /// of `size` bytes, `gap` apart. The sender has a thread of its own.
+    fn send_slowly(mut origin: std::net::TcpStream, sent: Vec<u8>, size: usize, gap: Duration) {
+        use std::io::Write;
+        std::thread::spawn(move || {
+            for packet in sent.chunks(size) {
+                origin.write_all(packet).unwrap();
+                // Never catches up, which would be a burst.
+                let written = std::time::Instant::now();
+                while written.elapsed() < gap {
+                    std::hint::spin_loop();
+                }
+            }
+            // Keeps the connection open, so that its end reports nothing.
+            std::thread::sleep(Duration::from_secs(20));
+        });
+    }
+
+    /// The end of a relay on which the client reads, and one where the origin
+    /// sends.
+    async fn paced_pair() -> (TcpStream, std::net::TcpStream) {
+        let ((client, mut near), (origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+        origin.set_nodelay(true).unwrap();
+        let origin = origin.into_std().unwrap();
+        origin.set_nonblocking(false).unwrap();
+        tokio::spawn(async move { relay(&mut near, &mut far).await });
+        (client, origin)
+    }
+
+    #[tokio::test]
+    async fn a_steady_stream_is_collected_and_its_last_bytes_do_not_wait() {
+        let (mut client, origin) = paced_pair().await;
+        let (sent, before) = (pattern(6_000_001, 40), testing::looks());
+        send_slowly(origin, sent.clone(), 1448, Duration::from_micros(50));
+        let mut received = vec![0; sent.len()];
+        let complete = timeout(Duration::from_secs(10), client.read_exact(&mut received)).await;
+        assert!(complete.is_ok(), "the last bytes did not arrive while the connection stayed open");
+        assert!(received == sent, "the client got other bytes than the origin sent");
+        let looks = testing::looks() - before;
+        assert!(looks > 5, "{looks} collections in 200 ms or more | expected: more than 5");
+    }
+
+    #[tokio::test]
+    async fn a_slow_stream_is_not_delayed() {
+        let (mut client, origin) = paced_pair().await;
+        let (sent, before) = (pattern(200_000, 41), testing::looks());
+        send_slowly(origin, sent.clone(), 1448, Duration::from_millis(1));
+        client.read_exact(&mut vec![0; sent.len()]).await.unwrap();
+        assert_eq!(testing::looks() - before, 0, "collections at 12 Mbit/s");
+    }
+
+    /// Pacing would add a millisecond to every turn.
+    #[tokio::test]
+    async fn requests_and_answers_in_turn_are_not_delayed() {
+        let ((mut client, mut near), (mut origin, mut far)) = (tcp_pair().await, tcp_pair().await);
+        tokio::spawn(async move { relay(&mut near, &mut far).await });
+        let before = testing::looks();
+        let mut buffer = [0; 4096];
+        for _ in 0..5_000 {
+            client.write_all(&[1; 100]).await.unwrap();
+            origin.read_exact(&mut buffer[..100]).await.unwrap();
+            origin.write_all(&[2; 4096]).await.unwrap();
+            client.read_exact(&mut buffer).await.unwrap();
+        }
+        assert_eq!(testing::looks() - before, 0, "collections between requests and answers");
     }
 
     #[tokio::test]
@@ -834,7 +1000,7 @@ mod kernel_tests {
         async fn step(&mut self) -> bool {
             let Self { direction, far, near, .. } = self;
             let mut buffer = vec![0; BUFFER];
-            poll_fn(|context| Poll::Ready(direction.poll(context, far, near, &mut buffer)))
+            poll_fn(|context| Poll::Ready(direction.poll(context, far, near, &mut buffer, 0)))
                 .await
                 .map(Result::unwrap)
                 .is_ready()
@@ -855,7 +1021,7 @@ mod kernel_tests {
             self.origin.shutdown().await.unwrap();
             let Self { mut direction, mut far, mut near, client, sent, .. } = self;
             let mut buffer = vec![0; BUFFER];
-            let moving = poll_fn(|context| direction.poll(context, &mut far, &mut near, &mut buffer));
+            let moving = poll_fn(|context| direction.poll(context, &mut far, &mut near, &mut buffer, 0));
             let (received, result) = tokio::join!(receive(client, false), moving);
             result.unwrap();
             assert!(received == sent, "{} bytes arrived | expected: the {} sent", received.len(), sent.len());
@@ -913,7 +1079,7 @@ mod kernel_tests {
         let mut direction = Direction { is_bulk: true, ..Direction::default() };
         let mut buffer = vec![0; BUFFER];
         let poll = poll_fn(|context| {
-            Poll::Ready(direction.poll(context, &mut far, &mut near, &mut buffer).is_pending())
+            Poll::Ready(direction.poll(context, &mut far, &mut near, &mut buffer, 0).is_pending())
         });
         assert!(poll.await, "expected: waiting for more data");
         assert_eq!(testing::fills(), 1, "times that data stayed in the kernel");
@@ -933,7 +1099,7 @@ mod kernel_tests {
         stuck.sent.extend(&sent);
         let Stuck { mut direction, mut origin, mut far, mut near, client, sent: all, .. } = stuck;
         let mut buffer = vec![0; BUFFER];
-        let moving = poll_fn(|context| direction.poll(context, &mut far, &mut near, &mut buffer));
+        let moving = poll_fn(|context| direction.poll(context, &mut far, &mut near, &mut buffer, 0));
         let sending = async {
             origin.write_all(&sent).await.unwrap();
             origin.shutdown().await.unwrap();

@@ -67,6 +67,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   A pipe that still holds data when its connection ends is closed and never used again, or the bytes of one user would
   reach another. There are at most 64 pipes, and fewer when the process may open less than 4,096 files. Without a pipe, or
   when the system or a system call filter refuses `splice`, the proxy copies the data as on other systems.
+- **Steady streams in tunnels are collected** on Linux. A line slower than the machine delivers single packets, and each of
+  them would wake the proxy. From about 33 Mbit/s it looks once a millisecond instead, which can delay data by one or two
+  milliseconds. Requests and answers in turn do not count as steady, because each of them would have to wait.
 
 ## Dependencies
 

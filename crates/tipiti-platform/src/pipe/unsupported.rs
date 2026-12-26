@@ -25,3 +25,13 @@ impl InTransit {
 pub fn poll_fill(_: &mut Context<'_>, _: &TcpStream) -> Poll<io::Result<Option<InTransit>>> {
     Poll::Ready(Ok(None))
 }
+
+/// Every byte is reported here.
+pub fn report_from(_: &TcpStream, _: i32) -> bool {
+    false
+}
+
+/// Finds nothing that was not reported.
+pub fn look(_: &TcpStream) -> io::Result<Option<InTransit>> {
+    Ok(None)
+}

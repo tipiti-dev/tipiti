@@ -9,12 +9,12 @@
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{InTransit, poll_fill};
+pub use linux::{InTransit, look, poll_fill, report_from};
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
 #[cfg(not(target_os = "linux"))]
-pub use unsupported::{InTransit, poll_fill};
+pub use unsupported::{InTransit, look, poll_fill, report_from};
 
 /// What [`InTransit::poll_drain`] did.
 #[derive(Debug)]
