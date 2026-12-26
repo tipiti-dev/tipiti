@@ -122,6 +122,30 @@ struct State {
     failed_writes: u32,
 }
 
+impl State {
+    /// After a set could not be made, the text of its new lists can be gone. It
+    /// would be downloaded at once, only to fail again on a full RAM disk.
+    /// Returns whether that is so; those lists then have the error.
+    fn retry_later(&mut self, inputs: &[Input], error: &str) -> bool {
+        let Index { lists, compiled } = &mut self.index;
+        let new = inputs.iter().filter(|input| !compiled.reusable().contains(input));
+        let gone: Vec<_> =
+            new.map(|(id, ..)| id).filter(|id| lists.get(*id).is_some_and(|m| m.has_no_file)).collect();
+        if gone.is_empty() {
+            return false;
+        }
+        self.failed_writes = self.failed_writes.saturating_add(1);
+        for id in gone {
+            if let Some(meta) = lists.get_mut(id) {
+                meta.failures = self.failed_writes;
+                meta.retry_at = unix_seconds() + retry_delay(self.failed_writes);
+                meta.error = Some(error.to_owned());
+            }
+        }
+        true
+    }
+}
+
 pub struct Lists {
     directory: PathBuf,
     has_disk: bool,
@@ -306,7 +330,8 @@ impl Lists {
     }
 
     /// The enabled lists that have rules, in their files or among the `compiled`
-    /// lists, whose rules can be taken from the previous set.
+    /// lists, whose rules can be taken from the previous set. A list that lost
+    /// its new file keeps its previous rules, so the others can still change.
     fn inputs(&self, config: &Config, compiled: &[Input]) -> Vec<Input> {
         let state = self.state();
         let enabled = config.filter.list.iter().filter(|l| l.enabled);
@@ -316,19 +341,27 @@ impl Lists {
                 let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url && m.updated > 0)?;
                 let input = input(l, meta);
                 let is_readable = || self.file(&l.id).is_file() && !self.is_damaged(&l.id, meta);
-                (compiled.contains(&input) || is_readable()).then_some(input)
+                if compiled.contains(&input) || is_readable() {
+                    return Some(input);
+                }
+                compiled.iter().find(|(id, ..)| *id == l.id).cloned()
             })
             .collect()
     }
 
-    /// Ids of enabled lists that have to be downloaded again.
-    fn damaged(&self, config: &Config) -> Vec<String> {
+    /// Enabled lists that have to be downloaded again.
+    fn damaged(&self, config: &Config) -> Vec<Input> {
         let state = self.state();
-        let is_damaged = |l: &&ListConfig| {
-            let meta = state.index.lists.get(&l.id).filter(|m| l.enabled && m.url == l.url);
-            meta.is_some_and(|m| self.is_missing(config, &state.index.compiled, l, m))
+        let damaged = |l: &ListConfig| {
+            let meta = state.index.lists.get(&l.id).filter(|m| l.enabled && m.url == l.url)?;
+            self.is_missing(config, &state.index.compiled, l, meta).then(|| input(l, meta))
         };
-        config.filter.list.iter().filter(is_damaged).map(|l| l.id.clone()).collect()
+        config.filter.list.iter().filter_map(damaged).collect()
+    }
+
+    /// Whether [`Lists::warnings`] says why the text of a list is gone.
+    fn is_explained(&self, id: &str) -> bool {
+        self.state().index.lists.get(id).is_some_and(|m| m.has_no_file && m.error.is_some())
     }
 
     /// The last compiled set, whatever its age. Lists removed since then are
@@ -378,18 +411,21 @@ impl Lists {
         let previous = self.state().index.compiled.clone();
         let has_same_parser = previous.parser == PARSER_REVISION;
         let inputs = self.inputs(config, previous.reusable());
-        let damaged = self.damaged(config);
+        let mut damaged = self.damaged(config);
         let is_in = |inputs: &[Input], id: &String| inputs.iter().any(|(input, ..)| input == id);
-        let left_out = || damaged.iter().filter(|id| !is_in(&inputs, id));
+        damaged.retain(|(id, ..)| !is_in(&inputs, id) || !self.is_explained(id));
+        let left_out = || damaged.iter().map(|(id, ..)| id).filter(|id| !is_in(&inputs, id));
         let warning = (!damaged.is_empty()).then(|| {
-            let effect = if left_out().any(|id| is_in(&previous.inputs, id)) {
+            let has_earlier_rules = |list: &Input| is_in(&previous.inputs, &list.0) && !inputs.contains(list);
+            let effect = if damaged.iter().any(has_earlier_rules) {
                 "The previous lists stay active"
             } else if left_out().next().is_some() {
                 "Some rules are missing"
             } else {
                 "DNS still has all rules"
             };
-            let ids = damaged.join(", ");
+            let ids: Vec<_> = damaged.iter().map(|(id, ..)| id.as_str()).collect();
+            let ids = ids.join(", ");
             format!("{effect} until the next download: the files of these lists are damaged or gone: {ids}")
         });
         let is_current =
@@ -425,6 +461,11 @@ impl Lists {
                 self.save_index();
                 self.remove_old_sets(&file);
                 Some(Arc::new(set))
+            }
+            // Each of the new lists has the error until its next download.
+            Err(error) if state.retry_later(&inputs, &error) => {
+                state.compile_error = warning;
+                None
             }
             Err(error) => {
                 // An earlier set can be unreadable, or compiled before any list was there.
@@ -480,24 +521,21 @@ impl Lists {
                 }
             })
         };
-        let write = || {
-            // Hashes take the place of the text that goes.
-            has_room((rules * size_of::<u64>() as u64).saturating_sub(if takes { text_bytes } else { 0 }))?;
-            for (index, (id, allow, _)) in new {
-                let list = if takes { self.take_file(id) } else { store::open(&self.file(id)) };
-                list.and_then(|list| compiler.add_list(index, *allow, list)).map_err(|error| {
-                    self.report_unreadable(id);
-                    format!("cannot read list {id:?}: {error}")
-                })?;
-            }
-            let plan = compiler.plan().map_err(|e| e.to_string())?;
-            if deletes && plan.can_be_kept() {
-                self.delete_files(inputs);
-            }
-            has_room(plan.extra_bytes())?;
-            plan.write(path).map_err(|e| e.to_string())
-        };
-        write().inspect_err(|_| self.retry_later(inputs))
+        // Hashes take the place of the text that goes.
+        has_room((rules * size_of::<u64>() as u64).saturating_sub(if takes { text_bytes } else { 0 }))?;
+        for (index, (id, allow, _)) in new {
+            let list = if takes { self.take_file(id) } else { store::open(&self.file(id)) };
+            list.and_then(|list| compiler.add_list(index, *allow, list)).map_err(|error| {
+                self.report_unreadable(id);
+                format!("cannot read list {id:?}: {error}")
+            })?;
+        }
+        let plan = compiler.plan().map_err(|e| e.to_string())?;
+        if deletes && plan.can_be_kept() {
+            self.delete_files(inputs);
+        }
+        has_room(plan.extra_bytes())?;
+        plan.write(path).map_err(|e| e.to_string())
     }
 
     /// Opens a list whose text goes while it is read.
@@ -517,22 +555,6 @@ impl Lists {
             }
             for file in [self.compressed_file(id), self.plain_file(id)] {
                 let _ = fs::remove_file(file);
-            }
-        }
-    }
-
-    /// After a set could not be made, the text of its new lists can be gone. It
-    /// would be downloaded at once, only to fail again on a full RAM disk.
-    fn retry_later(&self, inputs: &[Input]) {
-        let mut state = self.state();
-        if !inputs.iter().any(|(id, ..)| state.index.lists.get(id).is_some_and(|m| m.has_no_file)) {
-            return;
-        }
-        state.failed_writes = state.failed_writes.saturating_add(1);
-        let (failures, compiled) = (state.failed_writes, state.index.compiled.clone());
-        for input in inputs.iter().filter(|input| !compiled.reusable().contains(input)) {
-            if let Some(meta) = state.index.lists.get_mut(&input.0).filter(|meta| meta.has_no_file) {
-                (meta.failures, meta.retry_at) = (failures, unix_seconds() + retry_delay(failures));
             }
         }
     }
@@ -652,56 +674,52 @@ impl Lists {
             Ok(Some((validators, Stored { bytes, file_bytes, found }))) => {
                 let has_same_rules =
                     |m: &Meta| (m.version, m.url_version) == (found.domain_hash, found.url_hash);
-                let same = previous.filter(has_same_rules);
-                // Someone could not read the file during the download. It stays
-                // marked, so the next pass replaces it.
-                let is_unreadable =
-                    |lists: &Index| lists.lists.get(&list.id).is_some_and(|m| m.is_unreadable);
-                if same.is_some() && is_unreadable(&self.state().index) {
-                    let _ = fs::remove_file(&temporary);
-                    return Ok(None);
-                }
-                // The file in place has the same rules, so another write and
-                // sync would only wear out the disk.
-                let file_bytes = same.as_ref().map_or(Some(file_bytes), |m| m.file_bytes);
-                let has_no_file = same.as_ref().is_some_and(|m| m.has_no_file);
-                let (new, current) = (temporary.clone(), self.compressed_file(&list.id));
-                let plain = self.plain_file(&list.id);
-                let replaced = if same.is_some() {
-                    // Waiting here could miss a report about the file that stays.
-                    Ok(())
+                let now = unix_seconds();
+                let new = Meta {
+                    url: list.url.clone(),
+                    checked: now,
+                    updated: now,
+                    version: found.domain_hash,
+                    url_version: found.url_hash,
+                    bytes,
+                    file_bytes: Some(file_bytes),
+                    domains: found.count.domains,
+                    skipped: found.count.skipped,
+                    etag: validators.etag,
+                    modified: validators.modified,
+                    ..Meta::default()
+                };
+                if previous.as_ref().is_some_and(has_same_rules) {
+                    // The file in place has the same rules, so another write and
+                    // sync would only wear out the disk.
+                    self.keep_file(&list.id, new);
+                    Ok(None)
                 } else {
-                    off_thread(move || {
-                        replace(&new, &current).map_err(|e| format!("cannot save the list: {e}"))?;
+                    let (stored, current) = (temporary.clone(), self.compressed_file(&list.id));
+                    let plain = self.plain_file(&list.id);
+                    let replaced = off_thread(move || {
+                        replace(&stored, &current).map_err(|e| format!("cannot save the list: {e}"))?;
                         let _ = fs::remove_file(plain);
                         Ok(())
-                    })
-                    .await
-                };
-                replaced.map(|()| {
-                    let now = unix_seconds();
-                    Some(Meta {
-                        url: list.url.clone(),
-                        checked: now,
-                        updated: now,
-                        version: found.domain_hash,
-                        url_version: found.url_hash,
-                        bytes,
-                        file_bytes,
-                        domains: found.count.domains,
-                        skipped: found.count.skipped,
-                        etag: validators.etag,
-                        modified: validators.modified,
-                        has_no_file,
-                        ..Meta::default()
-                    })
-                })
+                    });
+                    replaced.await.map(|()| Some(new))
+                }
             }
             Ok(None) => Ok(None),
             Err(error) => Err(error),
         };
         let _ = fs::remove_file(&temporary);
         outcome
+    }
+
+    /// Saves what is known about a new edition whose rules are in the file in
+    /// place. If someone could not read that file in the meantime, it stays
+    /// marked, so the next pass replaces it. Both happen under one lock, or a
+    /// report between them would be lost.
+    fn keep_file(&self, id: &str, new: Meta) {
+        if let Some(meta) = self.state().index.lists.get_mut(id).filter(|m| !m.is_unreadable) {
+            *meta = Meta { file_bytes: meta.file_bytes, has_no_file: meta.has_no_file, ..new };
+        }
     }
 
     async fn download(
@@ -1375,7 +1393,7 @@ mod tests {
             assert_eq!(fixture.turn_in_memory(seed).await, ["list0"]);
             assert_eq!(fixture.blocked(), ["a.com"], "the previous set");
             let warnings = fixture.lists.warnings(&fixture.config);
-            assert!(warnings[0].contains("The previous lists stay active"), "{warnings:?}");
+            assert!(matches!(&warnings[..], [w] if w.contains("\"list0\" was not updated")), "{warnings:?}");
             let (now, due) = (unix_seconds(), |at| fixture.lists.due(&fixture.config, at).len());
             assert_eq!((due(now + delay - 5), due(now + delay + 5)), (0, 1), "downloads after {delay} s");
         }
@@ -1420,6 +1438,76 @@ mod tests {
             assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0], "{step}: with enough memory again");
             assert_eq!(fixture.blocked(), ["a.com", "b.com"], "{step}");
         }
+    }
+
+    /// Otherwise one list without enough memory would keep all others from
+    /// changing, and they would need memory together from then on.
+    #[tokio::test]
+    async fn a_refused_list_does_not_hold_back_the_others() {
+        const KIB: u64 = 1024;
+        let text = |hosts: u32, last: &str| -> String {
+            let hosts = (0..hosts).map(|n| format!("||host{n}.example^\n"));
+            hosts.chain([format!("||{last}^\n")]).collect()
+        };
+        let mut fixture = Fixture::new("memory-refused", &[&text(1000, "a.com"), "||b.com^\n"]);
+        fixture.turn_in_memory(10).await;
+        fixture.rewrite(0, &text(300_000, "a.com"));
+        fixture.rewrite(1, "||c.com^\n");
+        fixture.lists.available = || RESERVE + 1000 * KIB;
+        fixture.lists.request_update(None);
+        assert_eq!(fixture.turn_in_memory(20).await, ["list0", "list1"]);
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "c.com"]), "the small list");
+        let nothing: [&str; 0] = [];
+        assert_eq!(fixture.turn_in_memory(30).await, nothing, "downloaded again at once");
+        // Still the reason, not only that the text is gone.
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(
+            matches!(&warnings[..], [w] if w.contains("list0") && w.contains("not enough memory")),
+            "{warnings:?}"
+        );
+
+        fixture.lists.available = || 0;
+        fixture.lists.request_update(Some("list0".into()));
+        fixture.turn_in_memory(40).await;
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+        assert_eq!(fixture.lists.status(&fixture.config)[0].domains, 300_001);
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "c.com"]));
+    }
+
+    #[tokio::test]
+    async fn lists_refused_together_return_one_by_one() {
+        const KIB: u64 = 1024;
+        let text = |list: u32, last: &str| -> String {
+            let hosts = (0..100_000).map(|n| format!("||host{n}.list{list}.example^\n"));
+            hosts.chain([format!("||{last}^\n")]).collect()
+        };
+        let mut fixture = Fixture::new("memory-together", &[&text(0, "a.com"), &text(1, "b.com")]);
+        fixture.turn_in_memory(10).await;
+        fixture.rewrite(0, &text(2, "a.com"));
+        fixture.rewrite(1, &text(3, "c.com"));
+        fixture.lists.available = || RESERVE + 400 * KIB;
+        fixture.lists.request_update(None);
+        fixture.turn_in_memory(20).await;
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "b.com"]), "400 KiB");
+        fixture.lists.available = || RESERVE + 700 * KIB;
+        fixture.lists.request_update(None);
+        fixture.turn_in_memory(30).await;
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "c.com"]), "700 KiB");
+    }
+
+    #[tokio::test]
+    async fn a_report_stays_when_a_new_edition_keeps_the_file() {
+        let fixture = Fixture::new("keep-file", &["||a.com^\n"]);
+        fixture.update(1).await;
+        let meta = || fixture.lists.state().index.lists["list0"].clone();
+        let edition = |bytes| Meta { bytes, file_bytes: Some(1), ..meta() };
+        let file_bytes = meta().file_bytes;
+        fixture.lists.keep_file("list0", edition(500));
+        assert_eq!((meta().bytes, meta().file_bytes), (500, file_bytes), "the file is the previous one");
+        fixture.lists.report_unreadable("list0");
+        fixture.lists.keep_file("list0", Meta { is_unreadable: false, ..edition(600) });
+        assert!(meta().is_unreadable, "the report was lost");
     }
 
     /// Otherwise a higher limit would need another download.

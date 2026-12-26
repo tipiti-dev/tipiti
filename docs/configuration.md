@@ -218,8 +218,9 @@ Sizes are written as `256KiB`, `8MiB` or `1GiB`. Each limit has a minimum, so th
 | `proxy.max_connections` | `over_limit`: connect without filtering, or refuse. One client gets half |
 | `proxy.body_buffer` | The rest of that page passes unchanged |
 
-With lists on a RAM disk, as on OpenWrt, an update also has to leave 4 MiB of memory free. If it cannot, the previous lists
-stay, with a warning, and Tipiti tries again after a minute, then after twice the time up to 6 hours.
+With lists on a RAM disk, as on OpenWrt, an update also has to leave 4 MiB of memory free. If it cannot, the list
+keeps its previous rules, with a warning, and Tipiti tries again after a minute, then after twice the time up to 6 hours.
+Other lists are still updated.
 
 DNS never waits for the disk log. If the disk is so slow that more than 1 MiB of entries waits for it (or a quarter of
 `limits.log_disk`, if that is less), new entries are not written to it, and Tipiti prints how many.
