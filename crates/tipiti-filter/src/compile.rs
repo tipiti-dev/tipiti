@@ -136,8 +136,7 @@ impl Compiler {
         let combos = self.kept.as_ref().map_or(0, |kept| kept.masks.len());
         let rules = rules.saturating_add(known as u64);
         // Every new list can at most double the groups of lists.
-        let has_few_combos =
-            (combos as u64 + 1).checked_shl(lists).is_some_and(|n| n <= MAX_COMBOS as u64 / 4);
+        let has_few_combos = (MAX_COMBOS / 4).checked_shr(lists).is_some_and(|most| combos < most);
         // A directory takes at most a byte for each key, and usually a quarter.
         let size = rules.saturating_mul(MAX_ENTRY + 1).saturating_add(TABLES);
         has_few_combos && size <= self.limit.min(u32::MAX.into())
@@ -931,6 +930,11 @@ mod tests {
         assert!(!compiler.surely_fits(1, u64::MAX));
         assert!(!Compiler::new(1, Vec::new()).surely_fits(16, 100), "16 lists can form 65,536 groups");
         assert!(!Compiler::new(1, Vec::new()).surely_fits(64, 100));
+        let mut one = Compiler::new(1, vec!["a".into()]);
+        one.add_list(0, false, &b"||a.com^\n"[..]).unwrap();
+        let mut compiler = Compiler::new(1, vec!["a".into()]);
+        assert!(compiler.keep(one.build().unwrap(), &[Some(0)]));
+        assert!(!compiler.surely_fits(63, 100), "63 lists double the one known group 63 times");
     }
 
     /// `count` random rules of every kind for up to `hosts` names.
