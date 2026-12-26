@@ -16,65 +16,45 @@ pub fn table() -> Table {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::Table;
+    use crate::netlink::{message, open, send, take_message};
     use std::{
-        io,
+        io::{self, Read},
         net::IpAddr,
-        os::fd::{AsRawFd, FromRawFd, OwnedFd},
     };
 
-    // From linux/neighbour.h and linux/rtnetlink.h.
+    // From linux/neighbour.h.
     const NDA_DST: u16 = 1;
     const NDA_LLADDR: u16 = 2;
     const NEIGHBOR_HEADER: usize = 12;
-    const MESSAGE_HEADER: usize = 16;
 
     /// Asks the kernel over netlink, which covers IPv4 and IPv6 alike.
     pub fn table() -> io::Result<Table> {
-        // SAFETY: the result is checked before it becomes an owned descriptor.
-        let socket = unsafe {
-            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            OwnedFd::from_raw_fd(fd)
-        };
-        const REQUEST: usize = MESSAGE_HEADER + NEIGHBOR_HEADER;
-        let mut request = [0u8; REQUEST];
-        request[..4].copy_from_slice(&(REQUEST as u32).to_ne_bytes());
-        request[4..6].copy_from_slice(&libc::RTM_GETNEIGH.to_ne_bytes());
-        request[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
-        // SAFETY: the pointer and length describe `request`.
-        if unsafe { libc::send(socket.as_raw_fd(), request.as_ptr().cast(), request.len(), 0) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let socket = open(libc::NETLINK_ROUTE)?;
+        send(&socket, &message(libc::RTM_GETNEIGH, libc::NLM_F_DUMP, 0, &[0; NEIGHBOR_HEADER])?)?;
         let mut table = Table::new();
         let mut buffer = vec![0u8; 32 << 10];
         loop {
-            // SAFETY: the pointer and length describe `buffer`.
-            let received =
-                unsafe { libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0) };
-            let Ok(received) = usize::try_from(received) else { return Err(io::Error::last_os_error()) };
+            let received = (&socket).read(&mut buffer)?;
             if received == 0 || !read_messages(&buffer[..received], &mut table) {
                 return Ok(table);
             }
         }
     }
 
-    /// Returns `false` after the last message of the dump.
+    /// Returns `false` after the last message of the dump, and for a damaged one.
     pub(super) fn read_messages(mut messages: &[u8], table: &mut Table) -> bool {
-        while messages.len() >= MESSAGE_HEADER {
-            let length = u32::from_ne_bytes([messages[0], messages[1], messages[2], messages[3]]) as usize;
-            let kind = u16::from_ne_bytes([messages[4], messages[5]]);
-            if i32::from(kind) == libc::NLMSG_DONE || i32::from(kind) == libc::NLMSG_ERROR {
-                return false;
+        loop {
+            let message = match take_message(&mut messages) {
+                Ok(Some(message)) => message,
+                Ok(None) => return true,
+                Err(_) => return false,
+            };
+            match message.kind {
+                libc::NLMSG_DONE | libc::NLMSG_ERROR => return false,
+                kind if kind == libc::c_int::from(libc::RTM_NEWNEIGH) => read_neighbor(message.body, table),
+                _ => {}
             }
-            let Some(message) = messages.get(MESSAGE_HEADER..length) else { return false };
-            if kind == libc::RTM_NEWNEIGH {
-                read_neighbor(message, table);
-            }
-            messages = messages.get(length.next_multiple_of(4)..).unwrap_or_default();
         }
-        true
     }
 
     fn read_neighbor(message: &[u8], table: &mut Table) {
@@ -104,11 +84,12 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::netlink::HEADER;
 
         #[test]
         fn parses_a_neighbour_message_and_survives_damage() {
             let mut message = Vec::new();
-            message.extend_from_slice(&[0; MESSAGE_HEADER + NEIGHBOR_HEADER]);
+            message.extend_from_slice(&[0; HEADER + NEIGHBOR_HEADER]);
             message.extend_from_slice(&[8, 0, 1, 0, 192, 168, 1, 9]);
             message.extend_from_slice(&[10, 0, 2, 0, 1, 2, 3, 4, 5, 6, 0, 0]);
             let length = message.len() as u32;

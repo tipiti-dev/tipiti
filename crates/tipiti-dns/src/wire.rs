@@ -40,6 +40,14 @@ pub mod rcode {
     pub const REFUSED: u8 = 5;
 }
 
+/// A message as it goes over a stream: after its length in two bytes.
+pub(crate) fn framed(message: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(message.len() + 2);
+    frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
+    frame.extend_from_slice(message);
+    frame
+}
+
 pub fn type_name(qtype: u16) -> String {
     let name = match qtype {
         qtype::A => "A",
@@ -818,6 +826,12 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{testing::*, *};
+
+    #[test]
+    fn a_frame_starts_with_the_length_in_two_bytes() {
+        assert_eq!(framed(&[7; 258])[..3], [1, 2, 7]);
+        assert_eq!(framed(&[7; 258]).len(), 260);
+    }
 
     fn write_reply(out: &mut Vec<u8>, stored: &[u8], request: &[u8], query: &Query, age: Age, limit: usize) {
         out.clear();

@@ -29,6 +29,16 @@ pub struct Limits {
     pub file: u64,
 }
 
+impl Limits {
+    /// Refuses a list whose size is known to be too large before it is read.
+    pub fn check_size(&self, bytes: u64) -> Result<(), String> {
+        if bytes <= self.text {
+            return Ok(());
+        }
+        Err(format!("the list has {bytes} bytes | expected: at most {} (limits.list_download)", self.text))
+    }
+}
+
 /// Refuses to write more than the limit.
 struct Capped<W> {
     to: W,
@@ -278,6 +288,16 @@ mod tests {
             fs::write(&file.0, damaged).unwrap();
             assert!(file.read().is_err(), "a file with {name} was read without an error");
         }
+    }
+
+    #[test]
+    fn a_known_size_above_the_limit_is_refused() {
+        let limits = Limits { text: 10, ..LIMIT };
+        assert_eq!(limits.check_size(10), Ok(()));
+        assert_eq!(
+            limits.check_size(11).unwrap_err(),
+            "the list has 11 bytes | expected: at most 10 (limits.list_download)"
+        );
     }
 
     #[test]

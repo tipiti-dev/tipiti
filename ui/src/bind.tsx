@@ -2,6 +2,7 @@
 import { useState } from 'preact/hooks';
 import type { Interface } from './api.gen.ts';
 import { usePolling, useStore } from './store.ts';
+import { Chip } from './ui.tsx';
 
 const CHOICES: [value: string, label: string, help: string][] = [
   ['localhost', 'This machine', '127.0.0.1 and ::1'],
@@ -89,18 +90,5 @@ export function Bind(props: { path: string; label: string }) {
       {issue && <p class="issue">{issue}</p>}
       <p class="help">Listens on {resolveBind(targets, interfaces).join(', ') || 'nothing'}.</p>
     </fieldset>
-  );
-}
-
-function Chip(props: {
-  on: boolean;
-  title: string;
-  onClick: () => void;
-  children: preact.ComponentChildren;
-}) {
-  return (
-    <button type="button" class="chip" aria-pressed={props.on} title={props.title} onClick={props.onClick}>
-      {props.children}
-    </button>
   );
 }

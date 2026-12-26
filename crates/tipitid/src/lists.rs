@@ -111,6 +111,13 @@ struct Index {
     compiled: Compiled,
 }
 
+impl Index {
+    /// What is known about a list. Nothing from an earlier address counts.
+    fn meta(&self, list: &ListConfig) -> Option<&Meta> {
+        self.lists.get(&list.id).filter(|m| m.url == list.url)
+    }
+}
+
 #[derive(Default)]
 struct State {
     index: Index,
@@ -276,7 +283,7 @@ impl Lists {
         let state = self.state();
         let lists = config.filter.list.iter().filter(|l| l.enabled && l.kind == ListKind::Block);
         lists
-            .map(|l| (l, state.index.lists.get(&l.id).filter(|m| m.url == l.url)))
+            .map(|l| (l, state.index.meta(l)))
             .filter(|(l, meta)| {
                 !meta.is_some_and(|m| {
                     m.is_unreadable || m.has_no_file || m.url_version == 0 && self.is_damaged(&l.id, m)
@@ -301,8 +308,7 @@ impl Lists {
     pub fn status(&self, config: &Config) -> Vec<ListStatus> {
         let state = self.state();
         let status = |list: &ListConfig| {
-            let meta =
-                state.index.lists.get(&list.id).filter(|m| m.url == list.url).cloned().unwrap_or_default();
+            let meta = state.index.meta(list).cloned().unwrap_or_default();
             ListStatus {
                 id: list.id.clone(),
                 name: if list.name.is_empty() { list.id.clone() } else { list.name.clone() },
@@ -338,7 +344,7 @@ impl Lists {
         enabled
             .filter_map(|l| {
                 // Before the first download, the file can be from an earlier address.
-                let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url && m.updated > 0)?;
+                let meta = state.index.meta(l).filter(|m| m.updated > 0)?;
                 let input = input(l, meta);
                 let is_readable = || self.file(&l.id).is_file() && !self.is_damaged(&l.id, meta);
                 if compiled.contains(&input) || is_readable() {
@@ -353,7 +359,7 @@ impl Lists {
     fn damaged(&self, config: &Config) -> Vec<Input> {
         let state = self.state();
         let damaged = |l: &ListConfig| {
-            let meta = state.index.lists.get(&l.id).filter(|m| l.enabled && m.url == l.url)?;
+            let meta = state.index.meta(l).filter(|_| l.enabled)?;
             self.is_missing(config, &state.index.compiled, l, meta).then(|| input(l, meta))
         };
         config.filter.list.iter().filter_map(damaged).collect()
@@ -583,7 +589,7 @@ impl Lists {
             if requested.iter().any(|r| r.as_deref().is_none_or(|id| id == list.id)) {
                 return true;
             }
-            match state.index.lists.get(&list.id).filter(|m| m.url == list.url) {
+            match state.index.meta(list) {
                 None => true,
                 Some(meta) if meta.failures > 0 => now >= meta.retry_at,
                 Some(meta) if self.is_missing(config, &state.index.compiled, list, meta) => true,
@@ -641,12 +647,7 @@ impl Lists {
                 }
             }
         }
-        let write = self.index_writer();
-        let _ = off_thread(move || {
-            write();
-            Ok(())
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(self.index_writer()).await;
     }
 
     /// `None` means that the list did not change. A damaged list is downloaded
@@ -660,9 +661,9 @@ impl Lists {
     ) -> Result<Option<Meta>, String> {
         let limits = Limits { text: config.limits.list_download.bytes(), file: self.room() };
         let previous = {
-            let Index { lists, compiled } = &self.state().index;
-            let known = lists.get(&list.id).filter(|m| m.url == list.url && m.updated > 0);
-            known.filter(|m| !self.is_missing(config, compiled, list, m)).cloned()
+            let index = &self.state().index;
+            let known = index.meta(list).filter(|m| m.updated > 0);
+            known.filter(|m| !self.is_missing(config, &index.compiled, list, m)).cloned()
         };
         let validators = previous
             .as_ref()
@@ -739,13 +740,7 @@ impl Lists {
         }
         let read = |error| format!("cannot read {}: {error}", list.url);
         let metadata = fs::metadata(&list.url).map_err(read)?;
-        if metadata.len() > limits.text {
-            return Err(format!(
-                "the list has {} bytes | expected: at most {} (limits.list_download)",
-                metadata.len(),
-                limits.text
-            ));
-        }
+        limits.check_size(metadata.len())?;
         // The modification time works like an ETag.
         let stamp = metadata.modified().ok().map(|t| format!("{t:?}"));
         if stamp.is_some() && stamp == validators.modified {
@@ -787,6 +782,21 @@ mod tests {
     use super::*;
     use std::net::IpAddr;
     use tipiti_protocol::ByteSize;
+
+    #[test]
+    fn what_is_known_counts_only_for_the_same_address() {
+        let list = |url: &str| ListConfig {
+            id: "ads".into(),
+            name: String::new(),
+            url: url.into(),
+            enabled: true,
+            kind: ListKind::Block,
+        };
+        let meta = Meta { url: "https://old.example/a".into(), ..Meta::default() };
+        let index = Index { lists: [("ads".to_owned(), meta)].into(), ..Index::default() };
+        assert!(index.meta(&list("https://old.example/a")).is_some());
+        assert!(index.meta(&list("https://new.example/a")).is_none());
+    }
 
     struct NoLookup;
     impl Lookup for NoLookup {

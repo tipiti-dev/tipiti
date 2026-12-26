@@ -3,7 +3,7 @@
 
 use crate::{
     ByteSize,
-    net::{BindTarget, Cidr, Network, parse_mac},
+    net::{BindTarget, Cidr, Network, is_interface_name, parse_mac},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr};
@@ -774,11 +774,7 @@ impl Config {
             }
         }
         for (n, name) in self.transparent.interfaces.iter().enumerate() {
-            // The name is written into a firewall script.
-            if name.is_empty()
-                || name.len() > 15
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
-            {
+            if !is_interface_name(name) {
                 i.add(
                     format!("transparent.interfaces[{n}]"),
                     format!("invalid interface: {name:?} | expected: a name such as br-lan"),

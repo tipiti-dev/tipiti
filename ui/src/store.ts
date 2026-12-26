@@ -4,8 +4,6 @@ import { useEffect, useState } from 'preact/hooks';
 import type { Applied, Config, ConfigDocument, ConfigIssue } from './api.gen.ts';
 import { ApiFailure, call, get, whileVisible } from './api.ts';
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-
 /** `dns.pool[0].name` and `dns.pool.0.name` are the same setting. */
 export const normalizePath = (path: string) => path.replace(/\[(\d+)\]/g, '.$1');
 
@@ -123,7 +121,6 @@ class Store {
 }
 
 export const store = new Store();
-export type { Json };
 
 /** Re-renders the component whenever the store changes. */
 export function useStore(): Store {

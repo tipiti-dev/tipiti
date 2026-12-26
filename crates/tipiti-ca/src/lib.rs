@@ -82,6 +82,11 @@ fn read_certificate(path: &Path) -> Result<(CertificateDer<'static>, OffsetDateT
     Ok((der, expires))
 }
 
+/// Writes a certificate or key that only the owner may read.
+fn write_pem(directory: &Path, file: &str, text: &str) -> Result<(), CaError> {
+    write_private(&directory.join(file), text.as_bytes()).map_err(|e| format!("cannot write {file}: {e}"))
+}
+
 /// SHA-256 as devices show it: `AB:CD:...`.
 fn fingerprint(certificate: &[u8]) -> String {
     let hash = digest::digest(&digest::SHA256, certificate);
@@ -149,12 +154,8 @@ impl Authority {
         let date = OffsetDateTime::now_utc().date();
         let params = ca_params(format!("{name} CA {date}"), 1, ROOT_LIFETIME);
         let certificate = params.self_signed(&key).map_err(failed("the root certificate"))?;
-        let write = |file: &str, text: String| {
-            write_private(&directory.join(file), text.as_bytes())
-                .map_err(|e| format!("cannot write {file}: {e}"))
-        };
-        write(ROOT_KEY, key.serialize_pem())?;
-        write(ROOT_CERT, certificate.pem())
+        write_pem(directory, ROOT_KEY, &key.serialize_pem())?;
+        write_pem(directory, ROOT_CERT, &certificate.pem())
     }
 
     fn create_intermediate(directory: &Path, root: &CertificateDer<'_>, name: &str) -> Result<(), CaError> {
@@ -166,12 +167,8 @@ impl Authority {
         let mut params = ca_params(format!("{name} intermediate CA"), 0, INTERMEDIATE_LIFETIME);
         params.use_authority_key_identifier_extension = true;
         let certificate = params.signed_by(&key, &issuer).map_err(failed("the intermediate certificate"))?;
-        let write = |file: &str, text: String| {
-            write_private(&directory.join(file), text.as_bytes())
-                .map_err(|e| format!("cannot write {file}: {e}"))
-        };
-        write(INTERMEDIATE_KEY, key.serialize_pem())?;
-        write(INTERMEDIATE_CERT, certificate.pem())
+        write_pem(directory, INTERMEDIATE_KEY, &key.serialize_pem())?;
+        write_pem(directory, INTERMEDIATE_CERT, &certificate.pem())
     }
 
     /// Replaces root, intermediate and keys. Enrolled devices stop trusting

@@ -1,7 +1,7 @@
 //! DNS over TCP and TLS, with many queries sharing one connection.
 
 use super::{Connector, IDLE, TransportError};
-use crate::wire::{HEADER, Query};
+use crate::wire::{HEADER, Query, framed};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
@@ -61,13 +61,6 @@ impl Drop for Pending<'_> {
             waiting.queries.remove(&self.id);
         }
     }
-}
-
-fn framed(message: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(message.len() + 2);
-    frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
-    frame.extend_from_slice(message);
-    frame
 }
 
 async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
