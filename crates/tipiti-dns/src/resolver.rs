@@ -17,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -296,12 +296,18 @@ pub struct Pending {
     _waiting: Waiting,
 }
 
+/// Queries waiting at once that leave enough memory behind to give it back.
+/// Each one takes about 4 KiB.
+const BURST: u32 = 128;
+
 /// Counts a waiting query until it is answered or given up.
 struct Waiting(Arc<Resolver>);
 
 impl Waiting {
     fn new(resolver: &Arc<Resolver>) -> Self {
-        resolver.waiting.fetch_add(1, Ordering::Relaxed);
+        if resolver.waiting.fetch_add(1, Ordering::Relaxed) + 1 == BURST {
+            resolver.had_burst.store(true, Ordering::Relaxed);
+        }
         Self(resolver.clone())
     }
 }
@@ -341,6 +347,8 @@ pub struct Resolver {
     inflight: AtomicU32,
     /// Client queries waiting for a flight; several can wait for one.
     waiting: AtomicU32,
+    /// Whether [`BURST`] was reached since the last [`Resolver::take_burst`].
+    had_burst: AtomicBool,
     limiter: Limiter,
     /// Unix seconds until which blocking is paused; 0 when it is not.
     paused_until: AtomicU64,
@@ -378,6 +386,7 @@ impl Resolver {
             flights: Mutex::default(),
             inflight: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
+            had_burst: AtomicBool::new(false),
             limiter: Limiter::default(),
             paused_until: AtomicU64::new(0),
             started: Instant::now(),
@@ -447,6 +456,12 @@ impl Resolver {
 
     pub fn inflight(&self) -> u32 {
         self.inflight.load(Ordering::Relaxed).max(self.waiting.load(Ordering::Relaxed))
+    }
+
+    /// Whether many queries had to wait and are done now, for example after an
+    /// outage of the upstreams. Says so once for each such time.
+    pub fn take_burst(&self) -> bool {
+        self.inflight() < BURST && self.had_burst.swap(false, Ordering::Relaxed)
     }
 
     pub fn upstream_status(&self) -> Vec<tipiti_protocol::api::UpstreamStatus> {
@@ -1308,6 +1323,25 @@ mod tests {
         assert!(matches!(ask(), Step::Reply));
         drop(waiting);
         assert!(matches!(ask(), Step::Wait(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_burst_is_reported_once() {
+        let bench = bench(|_| ());
+        bench.main.set(Behavior::Silent);
+        let query = Query::new("slow.example".parse().unwrap(), qtype::A).encode(1, false);
+        let ask = |count| -> Vec<_> {
+            let mut out = Vec::new();
+            let mut ask = || bench.resolver.begin(&query, CLIENT.parse().unwrap(), true, &mut out);
+            (0..count).map(|_| ask()).collect()
+        };
+        drop(ask(BURST - 1));
+        assert!(!bench.resolver.take_burst(), "{} queries waited | expected: no burst", BURST - 1);
+        let waiting = ask(BURST);
+        assert!(!bench.resolver.take_burst(), "{BURST} queries are still waiting");
+        drop(waiting);
+        assert!(bench.resolver.take_burst(), "{BURST} queries waited | expected: a burst");
+        assert!(!bench.resolver.take_burst(), "the same burst was reported again");
     }
 
     #[tokio::test(start_paused = true)]
