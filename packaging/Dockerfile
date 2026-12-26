@@ -11,11 +11,12 @@ COPY ui .
 RUN bun run build
 
 FROM rust:1-alpine AS build
-RUN apk add --no-cache musl-dev gcc g++ make perl
+RUN apk add --no-cache musl-dev gcc g++ make perl mimalloc
 WORKDIR /src
 COPY . .
 COPY --from=panel /src/ui/dist ui/dist
-RUN cargo build --release --locked -p tipitid -p tipiti-cli
+# The allocator of musl makes the compiler slow. The programs do not use this one.
+RUN LD_PRELOAD=$(echo /usr/lib/libmimalloc.so.?) cargo build --release --locked -p tipitid -p tipiti-cli
 # The daemon starts as root only to split into these two users.
 RUN mkdir -p /image/etc/tipiti /image/usr/bin /image/var/lib \
  && cp target/release/tipitid target/release/tipiti /image/usr/bin/ \

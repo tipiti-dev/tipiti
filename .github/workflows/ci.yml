@@ -83,11 +83,13 @@ jobs:
       - run: bun install --frozen-lockfile && bun run build
         working-directory: ui
       - run: |
-          AWS_LC_SYS_NO_JITTER_ENTROPY=1 cargo build --release --locked -p tipitid --no-default-features
-          mv target/release/tipitid tipitid-minimal
+          # At the same time, because linking uses one core. The option for aws-lc
+          # differs, and in one directory each build would compile it again.
+          AWS_LC_SYS_NO_JITTER_ENTROPY=1 cargo build --release --locked -p tipitid --no-default-features --target-dir target/minimal &
           cargo build --release --locked -p tipitid
           cargo build --release --locked -p tipiti-dns --example load
-          bench/budgets.sh target/release/tipitid tipitid-minimal target/release/examples/load
+          wait $!
+          bench/budgets.sh target/release/tipitid target/minimal/release/tipitid target/release/examples/load
 
   image:
     runs-on: ubuntu-latest
