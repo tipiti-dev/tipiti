@@ -15,6 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
     sync::mpsc,
     time::timeout,
 };
@@ -63,6 +64,14 @@ impl Read for Parts {
         buffer[..length].copy_from_slice(&self.part.split_to(length));
         Ok(length)
     }
+}
+
+/// By default the system collects several megabytes of a fast download that is
+/// stored slowly, in memory that it cannot take back. This much is enough for
+/// 300 KB/s from the other side of the world.
+fn limit_backlog(stream: &TcpStream) {
+    // Without the limit the download works too.
+    let _ = socket2::SockRef::from(stream).set_recv_buffer_size(READ_BUFFER);
 }
 
 fn header(response: &Response<Incoming>, name: &str) -> Option<String> {
@@ -130,6 +139,7 @@ async fn request(
         return Err(format!("cannot resolve {host}"));
     }
     let stream = tipiti_dns::transport::connect_any(&addresses).await.map_err(|e| e.to_string())?;
+    limit_backlog(&stream);
     let mut request = Request::get(uri.path_and_query().map_or("/", |p| p.as_str()))
         .header("host", authority.as_str())
         .header("user-agent", concat!("tipiti/", env!("CARGO_PKG_VERSION")))
@@ -267,6 +277,16 @@ mod tests {
         let Ok(Fetched::Saved(validators, _)) = result else { panic!("{result:?}") };
         assert_eq!((content.as_str(), validators.etag.as_deref()), ("||ads.x^\n", Some("\"v1\"")));
         assert!(matches!(get(port, "/new", validators, 100).await.0, Ok(Fetched::NotModified)));
+    }
+
+    /// Linux doubles the size for its own data.
+    #[tokio::test]
+    async fn little_of_a_download_waits_in_the_system() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        limit_backlog(&stream);
+        let size = socket2::SockRef::from(&stream).recv_buffer_size().unwrap();
+        assert!((READ_BUFFER..=2 * READ_BUFFER).contains(&size), "a receive buffer of {size} bytes");
     }
 
     #[tokio::test]

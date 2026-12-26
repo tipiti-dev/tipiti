@@ -3,11 +3,12 @@
 
 use flate2::{Compression, bufread::MultiGzDecoder, write::GzEncoder};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
 };
 use tipiti_filter::{Inspection, inspect_list};
+use tipiti_platform::files;
 
 /// What was found in a list while it was stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,10 +97,48 @@ pub fn open(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
     })
 }
 
+/// A file on a RAM disk that is read once. What was read takes no memory.
+struct Consumed {
+    file: File,
+    read: u64,
+    released: u64,
+}
+
+impl Consumed {
+    const STEP: u64 = 64 << 10;
+}
+
+impl Read for Consumed {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.read - self.released >= Self::STEP {
+            files::release_start(&self.file, self.read);
+            self.released = self.read;
+        }
+        let length = self.file.read(buffer)?;
+        self.read += length as u64;
+        Ok(length)
+    }
+}
+
+/// Like [`open`], but the file is gone afterwards, whether it is read to its
+/// end or not.
+pub fn take(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
+    let file = File::options().read(true).write(true).open(path)?;
+    if fs::remove_file(path).is_err() {
+        // Windows may refuse to delete an open file.
+        return open(path);
+    }
+    let file = BufReader::new(Consumed { file, read: 0, released: 0 });
+    Ok(match path.extension().is_some_and(|end| end == "gz") {
+        true => Box::new(BufReader::new(MultiGzDecoder::new(file))),
+        false => Box::new(file),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, path::PathBuf};
+    use std::path::PathBuf;
 
     const LIMIT: u64 = 1 << 20;
 
@@ -131,6 +170,23 @@ mod tests {
 
     fn sample() -> String {
         (0..20_000).map(|n| format!("||host{n}.example^\n! note {n}\n")).collect()
+    }
+
+    #[test]
+    fn a_list_can_be_read_while_its_file_disappears() {
+        // Longer than several steps, also when it is compressed.
+        let text: String = (0..60_000_u64)
+            .map(|n| format!("||{:x}.example^\n", n.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .collect();
+        for (name, is_gzip) in [("taken.gz", true), ("taken.txt", false)] {
+            let file = TestFile::new(name);
+            fs::write(&file.0, if is_gzip { gzip(&text) } else { text.clone().into_bytes() }).unwrap();
+            assert!(fs::metadata(&file.0).unwrap().len() > 4 * Consumed::STEP);
+            let mut read = String::new();
+            take(&file.0).unwrap().read_to_string(&mut read).unwrap();
+            assert!(read == text, "{name}: {} bytes | expected: the {} written", read.len(), text.len());
+            assert!(!file.0.exists() || cfg!(windows), "{name} is still there");
+        }
     }
 
     #[test]
