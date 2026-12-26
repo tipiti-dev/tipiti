@@ -126,7 +126,8 @@ impl App {
         let document = file.load(&initial).map_err(|e| format!("{}:\n{e}", paths.config.display()))?;
         let config = &*document.config;
         let journal = Journal::new(paths.cache().join("log"), config);
-        let lists = Lists::open(paths.cache().join("lists"))
+        let has_disk = !tipiti_platform::files::is_in_memory(paths.cache());
+        let lists = Lists::open(paths.cache().join("lists"), has_disk)
             .map_err(|e| format!("cannot open the list directory: {e}"))?;
         let resolver = Resolver::new(
             config,
@@ -368,8 +369,10 @@ impl App {
             loop {
                 let config = app.settings();
                 app.compile_lists(&config).await;
-                app.lists.update_due(&config, &lookup, &tls).await;
-                app.compile_lists(&config).await;
+                for lists in app.lists.due_groups(&config) {
+                    app.lists.update(lists, &config, &lookup, &tls).await;
+                    app.compile_lists(&config).await;
+                }
                 app.lists.wait(&config).await;
             }
         });

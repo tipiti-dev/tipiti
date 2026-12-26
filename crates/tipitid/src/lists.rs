@@ -60,6 +60,10 @@ struct Meta {
     /// The file could not be read to its end.
     #[serde(skip)]
     is_unreadable: bool,
+    /// The file was deleted once its rules were compiled, see
+    /// [`Lists::keeps_files`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_no_file: bool,
 }
 
 /// `(id, allow list, version)` of a list in a compiled set.
@@ -73,6 +77,27 @@ struct Compiled {
     #[serde(default)]
     parser: u32,
     inputs: Vec<Input>,
+    /// The next set cannot take lists from this one, see
+    /// [`DomainSet::can_be_kept`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    is_final: bool,
+}
+
+impl Compiled {
+    /// Lists that the next set can take from this one. Another version of the
+    /// program can find other rules in the same lists, so it has to read them.
+    fn reusable(&self) -> &[Input] {
+        if self.parser == PARSER_REVISION && !self.is_final { &self.inputs } else { &[] }
+    }
+}
+
+fn input(list: &ListConfig, meta: &Meta) -> Input {
+    (list.id.clone(), list.kind == ListKind::Allow, meta.version)
+}
+
+/// Seconds until the next try after some failures in a row.
+fn retry_delay(failures: u32) -> u64 {
+    (FIRST_RETRY << failures.saturating_sub(1).min(10)).min(MAX_RETRY)
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -90,27 +115,45 @@ struct State {
     compile_error: Option<String>,
     /// Lists the user asked to update now; `None` in the list means all.
     requested: Vec<Option<String>>,
+    /// Sets in a row that could not be written after their lists were deleted.
+    failed_writes: u32,
 }
 
 pub struct Lists {
     directory: PathBuf,
+    has_disk: bool,
     state: Mutex<State>,
     wake: Notify,
 }
 
 impl Lists {
-    pub fn open(directory: PathBuf) -> std::io::Result<Self> {
+    /// `has_disk` is false when the directory is on a RAM disk.
+    pub fn open(directory: PathBuf, has_disk: bool) -> std::io::Result<Self> {
         tipiti_platform::files::create_private_directory(&directory)?;
         // A damaged index only costs another download.
         let index = fs::read(directory.join("index.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
-        Ok(Self { directory, state: Mutex::new(State { index, ..State::default() }), wake: Notify::new() })
+        Ok(Self {
+            directory,
+            has_disk,
+            state: Mutex::new(State { index, ..State::default() }),
+            wake: Notify::new(),
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the text of a list stays after its domain rules were compiled. On
+    /// a RAM disk it would take more memory than everything else together, and
+    /// the next set can take the rules from this one. Then only a change of the
+    /// configuration can need the text again, and it is downloaded again. The
+    /// proxy reads rules of its own from it.
+    fn keeps_files(&self, config: &Config) -> bool {
+        self.has_disk || config.proxy.enabled
     }
 
     fn compressed_file(&self, id: &str) -> PathBuf {
@@ -149,6 +192,13 @@ impl Lists {
         is_downloaded && (meta.is_unreadable || !is_whole())
     }
 
+    /// Whether a list has to be downloaded although it may not have changed.
+    fn is_missing(&self, config: &Config, compiled: &Compiled, list: &ListConfig, meta: &Meta) -> bool {
+        let is_compiled =
+            meta.has_no_file && !self.keeps_files(config) && compiled.reusable().contains(&input(list, meta));
+        !is_compiled && self.is_damaged(&list.id, meta)
+    }
+
     /// Remembers that a file could not be read, so that the list is downloaded
     /// again: at once, unless that has just happened.
     pub fn report_unreadable(&self, id: &str) {
@@ -173,7 +223,9 @@ impl Lists {
         lists
             .map(|l| (l, state.index.lists.get(&l.id).filter(|m| m.url == l.url)))
             .filter(|(l, meta)| {
-                !meta.is_some_and(|m| m.is_unreadable || m.url_version == 0 && self.is_damaged(&l.id, m))
+                !meta.is_some_and(|m| {
+                    m.is_unreadable || m.has_no_file || m.url_version == 0 && self.is_damaged(&l.id, m)
+                })
             })
             .map(|(l, meta)| (l.id.clone(), meta.map_or(0, |m| m.url_version), self.file(&l.id)))
             .filter(|(_, version, path)| *version != 0 || path.is_file())
@@ -231,7 +283,7 @@ impl Lists {
             .filter_map(|l| {
                 // Before the first download, the file can be from an earlier address.
                 let meta = state.index.lists.get(&l.id).filter(|m| m.url == l.url && m.updated > 0)?;
-                let input = (l.id.clone(), l.kind == ListKind::Allow, meta.version);
+                let input = input(l, meta);
                 let is_readable = || self.file(&l.id).is_file() && !self.is_damaged(&l.id, meta);
                 (compiled.contains(&input) || is_readable()).then_some(input)
             })
@@ -243,7 +295,7 @@ impl Lists {
         let state = self.state();
         let is_damaged = |l: &&ListConfig| {
             let meta = state.index.lists.get(&l.id).filter(|m| l.enabled && m.url == l.url);
-            meta.is_some_and(|m| self.is_damaged(&l.id, m))
+            meta.is_some_and(|m| self.is_missing(config, &state.index.compiled, l, m))
         };
         config.filter.list.iter().filter(is_damaged).map(|l| l.id.clone()).collect()
     }
@@ -293,10 +345,8 @@ impl Lists {
     pub fn compile(&self, config: &Config, seed: u64) -> Option<Arc<DomainSet>> {
         self.forget_removed(config);
         let previous = self.state().index.compiled.clone();
-        // Another version can find other rules in the same lists, so it reads all.
         let has_same_parser = previous.parser == PARSER_REVISION;
-        let reusable = if has_same_parser { &previous.inputs[..] } else { &[] };
-        let inputs = self.inputs(config, reusable);
+        let inputs = self.inputs(config, previous.reusable());
         let damaged = self.damaged(config);
         let is_in = |inputs: &[Input], id: &String| inputs.iter().any(|(input, ..)| input == id);
         let left_out = || damaged.iter().filter(|id| !is_in(&inputs, id));
@@ -309,7 +359,7 @@ impl Lists {
                 "DNS still has all rules"
             };
             let ids = damaged.join(", ");
-            format!("{effect} until the next download: the files of these lists are damaged: {ids}")
+            format!("{effect} until the next download: the files of these lists are damaged or gone: {ids}")
         });
         let is_current =
             has_same_parser && previous.inputs == inputs && self.directory.join(&previous.file).is_file();
@@ -319,7 +369,7 @@ impl Lists {
             return None;
         }
         let mut earlier = None;
-        if has_same_parser && inputs.iter().any(|input| previous.inputs.contains(input)) {
+        if inputs.iter().any(|input| previous.reusable().contains(input)) {
             let Ok(set) = DomainSet::open(&self.directory.join(&previous.file)) else {
                 self.state().index.compiled = Compiled::default();
                 return self.compile(config, seed);
@@ -329,13 +379,17 @@ impl Lists {
         // The old file may still be mapped, so each set gets its own name.
         let file = format!("domains-{seed:016x}.bin");
         let limit = config.limits.lists.bytes();
-        let result = self.compile_to(&self.directory.join(&file), &inputs, earlier, limit, seed);
+        let deletes = !self.keeps_files(config);
+        let result = self.compile_to(&self.directory.join(&file), &inputs, earlier, limit, seed, deletes);
         tipiti_platform::memory::trim();
         let mut state = self.state();
         match result {
             Ok(set) => {
                 state.compile_error = warning;
-                state.index.compiled = Compiled { file: file.clone(), parser: PARSER_REVISION, inputs };
+                state.failed_writes = 0;
+                let is_final = !set.can_be_kept();
+                state.index.compiled =
+                    Compiled { file: file.clone(), parser: PARSER_REVISION, inputs, is_final };
                 drop(state);
                 self.save_index();
                 self.remove_old_sets(&file);
@@ -354,7 +408,8 @@ impl Lists {
         }
     }
 
-    /// Takes the rules of lists that did not change from the earlier set.
+    /// Takes the rules of lists that did not change from the earlier set. With
+    /// `deletes`, the files of all lists make room for the new set.
     fn compile_to(
         &self,
         path: &Path,
@@ -362,6 +417,7 @@ impl Lists {
         earlier: Option<(DomainSet, &[Input])>,
         limit: u64,
         seed: u64,
+        deletes: bool,
     ) -> Result<DomainSet, String> {
         let ids = inputs.iter().map(|(id, ..)| id.clone()).collect();
         let mut compiler = Compiler::new(seed, ids).limit(limit);
@@ -384,7 +440,42 @@ impl Lists {
                 format!("cannot read list {id:?}: {error}")
             })?;
         }
-        compiler.write(path).map_err(|e| e.to_string())
+        let plan = compiler.plan().map_err(|e| e.to_string())?;
+        let deletes = deletes && plan.can_be_kept();
+        if deletes {
+            self.delete_files(inputs);
+        }
+        plan.write(path).map_err(|error| {
+            if deletes {
+                self.retry_later(inputs);
+            }
+            error.to_string()
+        })
+    }
+
+    fn delete_files(&self, inputs: &[Input]) {
+        let mut state = self.state();
+        for (id, ..) in inputs {
+            if let Some(meta) = state.index.lists.get_mut(id) {
+                meta.has_no_file = true;
+            }
+            for file in [self.compressed_file(id), self.plain_file(id)] {
+                let _ = fs::remove_file(file);
+            }
+        }
+    }
+
+    /// After a set could not be written, its new lists are gone. They would be
+    /// downloaded at once, only to fail again on a full RAM disk.
+    fn retry_later(&self, inputs: &[Input]) {
+        let mut state = self.state();
+        state.failed_writes = state.failed_writes.saturating_add(1);
+        let (failures, compiled) = (state.failed_writes, state.index.compiled.clone());
+        for input in inputs.iter().filter(|input| !compiled.reusable().contains(input)) {
+            if let Some(meta) = state.index.lists.get_mut(&input.0) {
+                (meta.failures, meta.retry_at) = (failures, unix_seconds() + retry_delay(failures));
+            }
+        }
     }
 
     /// Windows cannot delete a mapped file; the next compilation tries again.
@@ -414,7 +505,7 @@ impl Lists {
             match state.index.lists.get(&list.id).filter(|m| m.url == list.url) {
                 None => true,
                 Some(meta) if meta.failures > 0 => now >= meta.retry_at,
-                Some(meta) if self.is_damaged(&list.id, meta) => true,
+                Some(meta) if self.is_missing(config, &state.index.compiled, list, meta) => true,
                 Some(meta) => meta.checked == 0 || interval > 0 && now >= meta.checked + interval,
             }
         };
@@ -434,14 +525,24 @@ impl Lists {
         next.min().unwrap_or(now + 24 * 3600).saturating_sub(now).max(1)
     }
 
-    /// Downloads everything that is due. Returns after one pass.
-    pub async fn update_due(&self, config: &Config, lookup: &impl Lookup, tls: &TlsConnector) {
+    /// Lists to download now, in groups to compile together. On a RAM disk each
+    /// list is compiled alone, so that never more than one takes memory.
+    pub fn due_groups(&self, config: &Config) -> Vec<Vec<ListConfig>> {
         let due = self.due(config, unix_seconds());
-        if due.is_empty() {
-            return;
-        }
-        for list in due {
-            let result = self.update_one(&list, config.limits.list_download.bytes(), lookup, tls).await;
+        let size = if self.keeps_files(config) { due.len() } else { 1 };
+        due.chunks(size.max(1)).map(<[_]>::to_vec).collect()
+    }
+
+    /// Downloads these lists. Lists that did not change stay as they are.
+    pub async fn update(
+        &self,
+        lists: Vec<ListConfig>,
+        config: &Config,
+        lookup: &impl Lookup,
+        tls: &TlsConnector,
+    ) {
+        for list in lists {
+            let result = self.update_one(&list, config, lookup, tls).await;
             let now = unix_seconds();
             let mut state = self.state();
             let meta = state.index.lists.entry(list.id.clone()).or_default();
@@ -454,7 +555,7 @@ impl Lists {
                         *meta = Meta { url: list.url.clone(), ..Meta::default() };
                     }
                     meta.failures = meta.failures.saturating_add(1);
-                    meta.retry_at = now + (FIRST_RETRY << (meta.failures - 1).min(10)).min(MAX_RETRY);
+                    meta.retry_at = now + retry_delay(meta.failures);
                     meta.error = Some(error);
                 }
             }
@@ -472,13 +573,16 @@ impl Lists {
     async fn update_one(
         &self,
         list: &ListConfig,
-        limit: u64,
+        config: &Config,
         lookup: &impl Lookup,
         tls: &TlsConnector,
     ) -> Result<Option<Meta>, String> {
-        let previous = self.state().index.lists.get(&list.id).cloned();
-        let previous = previous
-            .filter(|m| m.url == list.url && self.file(&list.id).is_file() && !self.is_damaged(&list.id, m));
+        let limit = config.limits.list_download.bytes();
+        let previous = {
+            let Index { lists, compiled } = &self.state().index;
+            let known = lists.get(&list.id).filter(|m| m.url == list.url && m.updated > 0);
+            known.filter(|m| !self.is_missing(config, compiled, list, m)).cloned()
+        };
         let validators = previous
             .as_ref()
             .map(|m| Validators { etag: m.etag.clone(), modified: m.modified.clone() })
@@ -501,6 +605,7 @@ impl Lists {
                 // The file in place has the same rules, so another write and
                 // sync would only wear out the disk.
                 let file_bytes = same.as_ref().map_or(Some(file_bytes), |m| m.file_bytes);
+                let has_no_file = same.as_ref().is_some_and(|m| m.has_no_file);
                 let (new, current) = (temporary.clone(), self.compressed_file(&list.id));
                 let plain = self.plain_file(&list.id);
                 let replaced = off_thread(move || {
@@ -525,6 +630,7 @@ impl Lists {
                         skipped: found.count.skipped,
                         etag: validators.etag,
                         modified: validators.modified,
+                        has_no_file,
                         ..Meta::default()
                     })
                 })
@@ -608,6 +714,15 @@ mod tests {
         }
     }
 
+    impl Lists {
+        /// One pass over all lists, as the daemon does it.
+        async fn update_due(&self, config: &Config, lookup: &impl Lookup, tls: &TlsConnector) {
+            for lists in self.due_groups(config) {
+                self.update(lists, config, lookup, tls).await;
+            }
+        }
+    }
+
     struct Fixture {
         directory: PathBuf,
         lists: Lists,
@@ -635,7 +750,7 @@ mod tests {
                 });
             }
             Self {
-                lists: Lists::open(directory.join("data")).unwrap(),
+                lists: Lists::open(directory.join("data"), true).unwrap(),
                 directory,
                 config,
                 tls: fetch::tls_connector(),
@@ -673,7 +788,7 @@ mod tests {
         assert!(fixture.update(2).await.is_none(), "nothing changed");
         let status = fixture.lists.status(&fixture.config);
         assert_eq!((status[1].domains, status[1].skipped), (1, 1));
-        let reopened = Lists::open(fixture.directory.join("data")).unwrap();
+        let reopened = Lists::open(fixture.directory.join("data"), true).unwrap();
         assert!(blocks(&reopened.open_compiled(), "a.com"));
         assert!(reopened.compile(&fixture.config, 3).is_none());
     }
@@ -691,7 +806,7 @@ mod tests {
             bytes[at] ^= 1;
             fs::write(data.join(&compiled), bytes).unwrap();
 
-            let restarted = Lists::open(data.clone()).unwrap();
+            let restarted = Lists::open(data.clone(), true).unwrap();
             assert!(restarted.open_compiled().is_empty(), "a file with a different byte {at} was used");
             let set = restarted.compile(&fixture.config, seed);
             let set = set.unwrap_or_else(|| panic!("byte {at} changed: not compiled | expected: a new set"));
@@ -714,7 +829,7 @@ mod tests {
         let data = fixture.directory.join("data");
         let compiled = data.join(&fixture.lists.state().index.compiled.file);
         fs::write(compiled, "from another version").unwrap();
-        let restarted = Lists::open(data).unwrap();
+        let restarted = Lists::open(data, true).unwrap();
         assert!(restarted.open_compiled().is_empty(), "an unreadable set was used");
         assert!(restarted.compile(&fixture.config, 3).is_none(), "the set has to exceed the limit");
         let warnings = restarted.warnings(&fixture.config);
@@ -853,7 +968,7 @@ mod tests {
         fixture.lists.save_index();
 
         let data = fixture.directory.join("data");
-        let upgraded = Lists::open(data).unwrap();
+        let upgraded = Lists::open(data, true).unwrap();
         let set = turn(&upgraded, &fixture, 2).await.expect("a set of the plain file");
         assert!(blocks(&set, "a.com") && blocks(&set, "b.com"));
         assert!(plain.exists() && !compressed.exists(), "an unchanged list was downloaded again");
@@ -1072,6 +1187,122 @@ mod tests {
         assert!(turns >= 2, "turns of other tasks during the update: {turns} | expected: at least 2");
     }
 
+    impl Fixture {
+        /// Like the daemon on a router, whose lists are on a RAM disk. Returns
+        /// the ids of the lists that were downloaded.
+        async fn turn_in_memory(&mut self, seed: u64) -> Vec<String> {
+            self.lists.has_disk = false;
+            let mut downloaded = Vec::new();
+            self.lists.compile(&self.config, seed);
+            for (n, group) in (1..).zip(self.lists.due_groups(&self.config)) {
+                assert_eq!(group.len(), 1, "lists that take memory at the same time");
+                downloaded.push(group[0].id.clone());
+                self.lists.update(group, &self.config, &NoLookup, &self.tls).await;
+                self.lists.compile(&self.config, seed + n);
+            }
+            downloaded
+        }
+
+        /// Files with the text of a list, in whatever form.
+        fn texts(&self) -> usize {
+            let files = fs::read_dir(self.directory.join("data")).unwrap().flatten();
+            files.filter(|file| file.file_name().to_string_lossy().contains(".txt")).count()
+        }
+
+        fn blocked(&self) -> Vec<&'static str> {
+            let set = self.lists.open_compiled();
+            ["a.com", "b.com", "c.com"].into_iter().filter(|name| blocks(&set, name)).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn on_a_ram_disk_no_text_stays() {
+        let mut fixture = Fixture::new("memory", &["||a.com^\n", "||b.com^\n"]);
+        assert_eq!(fixture.turn_in_memory(10).await, ["list0", "list1"]);
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "b.com"]));
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+        let nothing: [&str; 0] = [];
+        assert_eq!(fixture.turn_in_memory(20).await, nothing, "downloads although nothing changed");
+
+        // Another edition with the same rules, then one with others.
+        for (seed, text, expected) in
+            [(30, "! new\n||b.com^\n", ["a.com", "b.com"]), (40, "||c.com^\n", ["a.com", "c.com"])]
+        {
+            fixture.rewrite(1, text);
+            fixture.lists.request_update(None);
+            fixture.turn_in_memory(seed).await;
+            assert_eq!((fixture.texts(), fixture.blocked()), (0, expected.to_vec()), "after {text:?}");
+            assert_eq!(fixture.turn_in_memory(seed + 5).await, nothing, "downloads after {text:?}");
+        }
+
+        let reopened = Lists::open(fixture.directory.join("data"), false).unwrap();
+        fixture.lists = reopened;
+        assert_eq!(fixture.turn_in_memory(50).await, nothing, "downloads after a restart");
+        assert_eq!(fixture.blocked(), ["a.com", "c.com"]);
+    }
+
+    /// The rules of a list are gone, or are there in another form only.
+    #[tokio::test]
+    async fn a_list_without_text_is_downloaded_when_the_set_cannot_give_its_rules() {
+        let mut fixture = Fixture::new("memory-again", &["||a.com^\n", "||b.com^\n"]);
+        fixture.turn_in_memory(10).await;
+        fixture.config.filter.list[0].enabled = false;
+        assert!(fixture.turn_in_memory(20).await.is_empty(), "a disabled list was downloaded");
+        assert_eq!(fixture.blocked(), ["b.com"]);
+
+        fixture.config.filter.list[0].enabled = true;
+        assert_eq!(fixture.turn_in_memory(30).await, ["list0"]);
+        assert_eq!(fixture.blocked(), ["a.com", "b.com"]);
+
+        fixture.config.filter.list[0].kind = ListKind::Allow;
+        assert!(fixture.lists.compile(&fixture.config, 40).is_none(), "the rules went before new ones came");
+        assert_eq!(fixture.turn_in_memory(41).await, ["list0"]);
+        assert!(fixture.lists.open_compiled().lookup(b"a.com", u64::MAX).unwrap().allow);
+
+        // Another version of the program reads all lists again, and meanwhile
+        // the previous set stays.
+        fixture.lists.state().index.compiled.parser = PARSER_REVISION - 1;
+        assert_eq!(fixture.turn_in_memory(50).await, ["list0", "list1"]);
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "b.com"]));
+        assert!(fixture.turn_in_memory(60).await.is_empty());
+
+        // The proxy needs the text.
+        fixture.config.proxy.enabled = true;
+        assert_eq!(fixture.lists.due_groups(&fixture.config).concat().len(), 2);
+        fixture.lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+        fixture.lists.compile(&fixture.config, 70);
+        assert_eq!(fixture.texts(), 2);
+        #[cfg(feature = "proxy")]
+        assert_eq!(
+            fixture.lists.files(&fixture.config).len(),
+            1,
+            "lists for the proxy without the allow list"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_that_does_not_fit_costs_no_endless_downloads() {
+        let mut fixture = Fixture::new("memory-full", &["||a.com^\n"]);
+        fixture.turn_in_memory(10).await;
+        fixture.rewrite(0, "||b.com^\n");
+        let data = fixture.directory.join("data");
+        for (seed, delay) in [(20_u64, FIRST_RETRY), (30, 2 * FIRST_RETRY)] {
+            // Stands for a full disk: nothing can be written to this name.
+            fs::create_dir(data.join(format!("domains-{:016x}.tmp", seed + 1))).unwrap();
+            fixture.lists.request_update(None);
+            assert_eq!(fixture.turn_in_memory(seed).await, ["list0"]);
+            assert_eq!(fixture.blocked(), ["a.com"], "the previous set");
+            let warnings = fixture.lists.warnings(&fixture.config);
+            assert!(warnings[0].contains("The previous lists stay active"), "{warnings:?}");
+            let (now, due) = (unix_seconds(), |at| fixture.lists.due(&fixture.config, at).len());
+            assert_eq!((due(now + delay - 5), due(now + delay + 5)), (0, 1), "downloads after {delay} s");
+        }
+        fixture.lists.request_update(None);
+        fixture.turn_in_memory(40).await;
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["b.com"]));
+        assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+    }
+
     #[tokio::test]
     async fn disabling_a_list_recompiles_without_it() {
         let mut fixture = Fixture::new("disable", &["||a.com^\n", "||b.com^\n"]);
@@ -1158,7 +1389,7 @@ mod tests {
         assert_eq!(left, [false, true, true], "files of a removed, a disabled and an active list");
         assert!(!fixture.lists.plain_file("list0").exists(), "the file of an earlier version is still there");
         assert!(!partial.exists(), "a partial download of a removed list is still there");
-        let reopened = Lists::open(fixture.directory.join("data")).unwrap();
+        let reopened = Lists::open(fixture.directory.join("data"), true).unwrap();
         let known: Vec<_> = reopened.state().index.lists.keys().cloned().collect();
         assert_eq!(known, ["list1", "list2"], "lists in the saved index");
         assert!(blocks(&reopened.open_compiled(), "c.com"));

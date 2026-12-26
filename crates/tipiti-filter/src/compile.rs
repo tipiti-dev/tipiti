@@ -111,8 +111,7 @@ impl Compiler {
     /// Returns `false` if the set may not know every list of each rule.
     pub fn keep(&mut self, set: DomainSet, places: &[Option<u8>]) -> bool {
         assert!(self.runs.iter().all(Vec::is_empty), "rules were added before those of the earlier set");
-        // Out of combos, `Combos::index` dropped lists.
-        if set.combos().len() >= MAX_COMBOS {
+        if !set.can_be_kept() {
             return false;
         }
         let moved = |mask: u64| {
@@ -154,7 +153,7 @@ impl Compiler {
 
     /// Works out what the file will hold, or reports the size it would have
     /// needed. Writes nothing.
-    fn finish(mut self) -> Result<Plan, CompileError> {
+    pub fn plan(mut self) -> Result<Plan, CompileError> {
         // `add_rule` leaves runs unsorted, and merging those would lose rules.
         self.runs.iter_mut().flatten().for_each(Run::settle);
         let mut combos = Combos::default();
@@ -181,25 +180,18 @@ impl Compiler {
 
     /// Builds the set in memory; meant for short custom rule sets.
     pub fn build(self) -> Result<DomainSet, CompileError> {
-        DomainSet::from_bytes(self.finish()?.into_bytes()?.into()).map_err(CompileError::Format)
+        DomainSet::from_bytes(self.plan()?.into_bytes()?.into()).map_err(CompileError::Format)
     }
 
-    /// Writes the set next to `path`, then renames it into place. Readers of
-    /// the previous file keep working.
+    /// See [`Plan::write`].
     pub fn write(self, path: &Path) -> Result<DomainSet, CompileError> {
-        let plan = self.finish()?;
-        let temporary = path.with_extension("tmp");
-        if let Err(error) = plan.replace_file(&temporary, path) {
-            // On a full disk, a partial file would take what little is left.
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-        DomainSet::open(path).map_err(CompileError::Format)
+        self.plan()?.write(path)
     }
 }
 
-/// What the header needs, and the runs to write after it.
-struct Plan {
+/// A set that is ready to be written: what the header needs, and the runs to
+/// write after it. The lists are not needed any more.
+pub struct Plan {
     seed: u64,
     lists: usize,
     names: String,
@@ -237,6 +229,23 @@ impl SectionPlan {
 }
 
 impl Plan {
+    /// Whether [`Compiler::keep`] will accept the set.
+    pub fn can_be_kept(&self) -> bool {
+        self.combos.masks.len() < MAX_COMBOS
+    }
+
+    /// Writes the set next to `path`, then renames it into place. Readers of
+    /// the previous file keep working.
+    pub fn write(self, path: &Path) -> Result<DomainSet, CompileError> {
+        let temporary = path.with_extension("tmp");
+        if let Err(error) = self.replace_file(&temporary, path) {
+            // On a full disk, a partial file would take what little is left.
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        DomainSet::open(path).map_err(CompileError::Format)
+    }
+
     fn into_bytes(self) -> io::Result<Vec<u8>> {
         let mut out = io::Cursor::new(Vec::new());
         self.write_to(&mut out)?;
@@ -398,7 +407,7 @@ impl Iterator for Merge<'_> {
 }
 
 /// Combo indexes have 16 bits.
-const MAX_COMBOS: usize = 1 << 16;
+pub(crate) const MAX_COMBOS: usize = 1 << 16;
 
 /// Distinct groups of lists, numbered in the order in which they first appear.
 #[derive(Default)]
@@ -861,7 +870,7 @@ mod tests {
             for (n, list) in old.iter().enumerate() {
                 first.add_list(n as u8, n == 3, list.as_bytes()).unwrap();
             }
-            let first = first.finish().unwrap().into_bytes().unwrap();
+            let first = first.plan().unwrap().into_bytes().unwrap();
             let first = || DomainSet::from_bytes(first.clone().into()).unwrap();
             // List 0 leaves, 1 and 3 get other places, 2 changes, and one is new.
             let (changed, new) =
@@ -875,7 +884,7 @@ mod tests {
             }
             full.add_list(0, true, old[3].as_bytes()).unwrap();
             full.add_list(3, false, old[1].as_bytes()).unwrap();
-            let bytes = |compiler: Compiler| compiler.finish().unwrap().into_bytes().unwrap();
+            let bytes = |compiler: Compiler| compiler.plan().unwrap().into_bytes().unwrap();
             assert!(bytes(quick) == bytes(full), "{hosts} hosts: the files differ");
 
             let mut nothing = Compiler::new(6, Vec::new());
@@ -947,7 +956,7 @@ mod tests {
     fn damaged_files_are_rejected_without_panicking() {
         let mut compiler = Compiler::new(3, vec!["a".into(), "b".into()]);
         compiler.add_rule(0, Rule { domain: "x.com", scope: Scope::Suffix, allow: false, important: false });
-        let bytes = compiler.finish().unwrap().into_bytes().unwrap();
+        let bytes = compiler.plan().unwrap().into_bytes().unwrap();
         assert!(DomainSet::from_bytes(bytes.clone().into()).is_ok());
         for at in 0..bytes.len() {
             let mut damaged = bytes.clone();
@@ -979,7 +988,7 @@ mod tests {
             let rule = Rule { domain: &domain, scope: Scope::Suffix, allow: false, important: false };
             (0..2).filter(|list| (n % 3 + 1) >> list & 1 == 1).for_each(|list| compiler.add_rule(list, rule));
         }
-        compiler.finish().unwrap().into_bytes().unwrap()
+        compiler.plan().unwrap().into_bytes().unwrap()
     }
 
     #[test]

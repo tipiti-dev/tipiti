@@ -20,7 +20,10 @@
 //! A combo is a distinct group of lists. Real lists overlap in few ways, so one
 //! byte is usually enough for full attribution, and a single list needs none.
 
-use crate::parse::{Rule, Scope};
+use crate::{
+    compile::MAX_COMBOS,
+    parse::{Rule, Scope},
+};
 use memmap2::Mmap;
 use std::{fmt, fs::File, io, path::Path};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
@@ -291,6 +294,12 @@ impl DomainSet {
     pub(crate) fn combos(&self) -> impl ExactSizeIterator<Item = u64> {
         let masks = &self.bytes[self.combo_masks_at..][..self.combo_count * 8];
         masks.as_chunks().0.iter().map(|mask| u64::from_le_bytes(*mask))
+    }
+
+    /// Whether the set knows every list of each rule, so that a later one can
+    /// take rules from it. Out of combos, `Combos::index` dropped lists.
+    pub fn can_be_kept(&self) -> bool {
+        self.combo_count < MAX_COMBOS
     }
 
     /// Every key of a section in order. `masks` has the wanted lists for each
