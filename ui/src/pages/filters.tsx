@@ -4,7 +4,7 @@ import { post } from '../api.ts';
 import { Lines, Num, Select, Text, Toggle } from '../fields.tsx';
 import { ago, bytes, number } from '../format.ts';
 import { usePolling, useStore } from '../store.ts';
-import { Action, Badge, Card, Empty } from '../ui.tsx';
+import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 
 const ADGUARD = 'https://adguardteam.github.io/HostlistsRegistry/assets';
 const HAGEZI = 'https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock';
@@ -293,24 +293,17 @@ function Policies({ lists }: { lists: ListConfig[] }) {
                   <fieldset class="field wide" data-path="policy.*.lists">
                     <legend>Lists</legend>
                     <div class="chips">
-                      <button
-                        type="button"
-                        class="chip"
-                        aria-pressed={policy.lists.length === 0}
-                        onClick={() => store.set(`${path}.lists`, [])}
-                      >
+                      <Chip on={policy.lists.length === 0} onClick={() => store.set(`${path}.lists`, [])}>
                         All
-                      </button>
+                      </Chip>
                       {lists.map((list) => (
-                        <button
+                        <Chip
                           key={list.id}
-                          type="button"
-                          class="chip"
-                          aria-pressed={policy.lists.includes(list.id)}
+                          on={policy.lists.includes(list.id)}
                           onClick={() => toggle(list.id)}
                         >
                           {list.name || list.id}
-                        </button>
+                        </Chip>
                       ))}
                     </div>
                   </fieldset>

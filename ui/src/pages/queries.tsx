@@ -3,7 +3,7 @@ import type { CheckResult, Outcome, QueryEntry, QueryPage } from '../api.gen.ts'
 import { call, get, listen, post, whileVisible } from '../api.ts';
 import { clock, milliseconds } from '../format.ts';
 import { store } from '../store.ts';
-import { Action, Badge, Card, Empty } from '../ui.tsx';
+import { Action, Badge, Card, Chip, Empty } from '../ui.tsx';
 
 export const OUTCOMES: Record<Outcome, [label: string, kind: 'good' | 'warning' | 'bad' | 'plain']> = {
   forwarded: ['Allowed', 'plain'],
@@ -131,9 +131,9 @@ export function Queries() {
         title="Log"
         actions={
           <>
-            <button type="button" aria-pressed={live} class="chip" onClick={() => setLive(!live)}>
+            <Chip on={live} onClick={() => setLive(!live)}>
               Live
-            </button>
+            </Chip>
             <Action
               kind="danger"
               confirm="Delete the whole query log?"
