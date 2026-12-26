@@ -357,6 +357,10 @@ impl App {
             loop {
                 tokio::time::sleep(PROBE_INTERVAL).await;
                 app.resolver.probe_idle().await;
+                if memory::KEEPS_FREED && app.resolver.take_burst() {
+                    // It takes milliseconds, which would delay DNS here.
+                    let _ = tokio::task::spawn_blocking(memory::trim).await;
+                }
             }
         });
 
