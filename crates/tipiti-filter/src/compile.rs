@@ -1,8 +1,8 @@
 use crate::{
     parse::{Rule, is_domain_rule, parse_line},
     set::{
-        CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, Keys, MAGIC, PRECEDENCE, SECTIONS, VERSION, bucket,
-        combo_size, directory_size, name_hash, rest_size, scope_key,
+        CHECKSUM_AT, DomainSet, FormatError, HEADER_LEN, KEY_BITS, Keys, LAST_KEY, MAGIC, PRECEDENCE,
+        SECTIONS, VERSION, bucket, combo_size, directory_size, name_hash, rest_size, scope_key,
     },
 };
 use std::{
@@ -129,7 +129,7 @@ impl Compiler {
     /// if `lists` more lists with `rules` rules in all have nothing in common
     /// with the others.
     pub fn surely_fits(&self, lists: u32, rules: u64) -> bool {
-        const MAX_ENTRY: u64 = 8 + 2;
+        const MAX_ENTRY: u64 = 7 + 2;
         const TABLES: u64 = 64 << 10;
         let known = self.runs.iter().flatten().map(|run| run.keys.len()).sum::<usize>()
             + self.kept.as_ref().map_or(0, |kept| kept.set.len());
@@ -242,7 +242,7 @@ impl SectionPlan {
             Self { count, bits, size }
         };
         let bits = (count / 16).max(1).ilog2();
-        let (few, many) = (with_bits(bits), with_bits(bits.next_multiple_of(8)));
+        let (few, many) = (with_bits(bits), with_bits(bits + (KEY_BITS - bits) % 8));
         if many.size <= few.size { many } else { few }
     }
 }
@@ -419,7 +419,7 @@ impl<'a, K: Descending> Merge<'a, K> {
         let kept_count = kept.map_or(0, |kept| kept.set.section_len(section));
         let total = kept_count + rest.iter().map(|(_, keys)| keys.as_ref().len()).sum::<usize>();
         let kept = kept.map(|kept| kept.set.keys(section, &kept.masks).peekable());
-        let step = u64::MAX / (total / Self::WINDOW).max(1) as u64;
+        let step = LAST_KEY / (total / Self::WINDOW).max(1) as u64;
         Self { rest, kept, window: Vec::new(), done: 0, last: 0, step }
     }
 
@@ -729,8 +729,8 @@ mod tests {
             assert!(set.lookup(format!("host{n}.example").as_bytes(), ALL).is_some(), "host{n}.example");
             assert!(set.lookup(format!("miss{n}.example").as_bytes(), ALL).is_none(), "miss{n}.example");
         }
-        // 7 bytes for each domain and up to a quarter for the directory.
-        assert!(set.size_bytes() < 50_000 * 29 / 4 + 1024, "{}", set.size_bytes());
+        // 6 bytes for each domain and up to a quarter for the directory.
+        assert!(set.size_bytes() < 50_000 * 25 / 4 + 1024, "{}", set.size_bytes());
     }
 
     #[test]
@@ -814,23 +814,24 @@ mod tests {
         assert!(whole_lists.rules() == expected, "add_list changed the {} rules", whole_lists.len());
     }
 
-    /// Nothing is lost: every size of entry gives back all 64 bits of a key.
+    /// Nothing is lost: every size of entry gives back the whole key.
     #[test]
     fn keys_survive_every_number_of_buckets_and_combos() {
         for (count, combos, stride) in [
-            (1, 1, 8),
-            (100, 2, 9),
-            (400, 300, 10),
-            (3_000, 1, 7),
-            (3_000, 256, 8),
-            (3_000, 257, 9),
-            (250_000, 1, 6),
-            (250_000, 3, 7),
-            (250_000, 300, 8),
+            (1, 1, 7),
+            (100, 2, 8),
+            (400, 300, 8),
+            (3_000, 1, 6),
+            (3_000, 256, 7),
+            (3_000, 257, 8),
+            (250_000, 1, 5),
+            (250_000, 3, 6),
+            (250_000, 300, 7),
         ] {
-            let mut keys: Vec<u64> = std::iter::repeat_with(random_numbers()).take(count).collect();
+            let mut keys: Vec<u64> =
+                std::iter::repeat_with(random_numbers()).map(|key| key & LAST_KEY).take(count).collect();
             // Both ends of the range, and two keys that differ only in the last bit.
-            keys.extend([0, 1, u64::MAX]);
+            keys.extend([0, 1, LAST_KEY]);
             keys.sort_unstable();
             let expected: Vec<(u64, u64)> =
                 keys.iter().enumerate().map(|(n, key)| (*key, (n % combos) as u64 + 1)).collect();
@@ -859,18 +860,18 @@ mod tests {
             (0, 0),
             (1, 0),
             (100, 2),
-            (1_000, 8),
+            (1_000, 6),
             (5_000, 8),
             (50_000, 11),
-            (200_000, 13),
-            (250_000, 16),
+            (200_000, 14),
+            (400_000, 14),
             (2_000_000, 16),
             (5_000_000, 18),
         ] {
             let plan = SectionPlan::new(count, 0);
             assert_eq!(plan.bits, bits, "bits for {count} keys");
             // A whole key and a quarter of a byte, even for the smallest sets.
-            let most = count as u64 * 33 / 4 + 8;
+            let most = count as u64 * 29 / 4 + 8;
             assert!(plan.size <= most, "{} bytes for {count} keys | expected: at most {most}", plan.size);
         }
     }
@@ -894,21 +895,36 @@ mod tests {
             run.settle();
             run
         };
-        let runs = [run(5, &[1, 3, 9]), run(0, &[]), run(63, &[3]), run(2, &[0, 3, u64::MAX])];
+        let runs = [run(5, &[1, 3, 9]), run(0, &[]), run(63, &[3]), run(2, &[0, 3, LAST_KEY])];
         let merged: Vec<_> = Merge::new(borrowed(&runs), None, 0).collect();
         let all_three = 1 << 5 | 1 << 63 | 1 << 2;
-        assert_eq!(merged, [(0, 1 << 2), (1, 1 << 5), (3, all_three), (9, 1 << 5), (u64::MAX, 1 << 2)]);
+        assert_eq!(merged, [(0, 1 << 2), (1, 1 << 5), (3, all_three), (9, 1 << 5), (LAST_KEY, 1 << 2)]);
         assert_eq!(Merge::new(borrowed(&[]), None, 0).next(), None);
 
         // Several windows, with keys at both ends and a long gap between them.
         let count = Merge::<&[u64]>::WINDOW as u64 * 3;
-        let keys: Vec<u64> = (0..count).chain(u64::MAX - count..=u64::MAX).collect();
+        let keys: Vec<u64> = (0..count).chain(LAST_KEY - count..=LAST_KEY).collect();
         let runs = [run(0, &keys), run(1, &keys)];
         let expected: Vec<_> = keys.iter().map(|key| (*key, 0b11)).collect();
         assert!(
             Merge::new(borrowed(&runs), None, 0).eq(expected),
             "merging a run with itself changed its keys"
         );
+    }
+
+    /// The window is memory on top of the keys, so it must not grow with them.
+    #[test]
+    fn a_merge_holds_few_keys_at_once() {
+        let text: String = (0..100_000).map(|n| format!("||host{n}.example^\n")).collect();
+        let mut compiler = Compiler::new(1, vec!["a".into()]);
+        compiler.add_list(0, false, text.as_bytes()).unwrap();
+        let plan = compiler.plan().unwrap();
+        let mut merge = Merge::new(borrowed(&plan.runs[3]), None, 3);
+        let (mut largest, limit) = (0, 2 * Merge::<&[u64]>::WINDOW);
+        while merge.next().is_some() {
+            largest = largest.max(merge.window.len());
+        }
+        assert!((1..=limit).contains(&largest), "{largest} keys in a window | expected: at most {limit}");
     }
 
     #[test]
@@ -920,7 +936,7 @@ mod tests {
             compiler.add_list(1, false, text.as_bytes()).unwrap();
             compiler
         };
-        // Eight bytes of a key become seven or so in the file.
+        // Eight bytes of a key become six or so in the file.
         assert_eq!(compiler(None, &text).plan().unwrap().extra_bytes(), 0);
         let set = compiler(None, "").build().unwrap();
         assert_eq!(compiler(None, "").plan().unwrap().extra_bytes(), set.size_bytes() as u64);
@@ -1119,7 +1135,7 @@ mod tests {
     fn hostile_files_are_rejected_for_the_right_reason() {
         const SECTION: usize = 32 + 3 * 24;
         const TAIL: usize = SECTION + 24;
-        const DIRECTORY: usize = HEADER_LEN + 100 * 9;
+        const DIRECTORY: usize = HEADER_LEN + 100 * 8;
         let bytes = intact_file();
         assert_eq!(forge(&bytes, &[]).unwrap().len(), 100);
         let max = &u64::MAX.to_le_bytes()[..];
@@ -1136,7 +1152,7 @@ mod tests {
             (TAIL + 8, max, "out of range"),
             (TAIL + 16, max, "out of range"),
             (TAIL + 24, max, "out of range"),
-            (HEADER_LEN + 8, &[3], "combo out of range"),
+            (HEADER_LEN + 7, &[3], "combo out of range"),
             (DIRECTORY, &[1], "directory out of order"),
             (DIRECTORY + 4, &[101], "directory out of order"),
             (DIRECTORY + 8, &[0; 4], "directory out of order"),
