@@ -20,6 +20,35 @@ pub struct Stored {
     pub found: Inspection,
 }
 
+/// The largest list to accept.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Bytes from the server and bytes of the text.
+    pub text: u64,
+    /// Bytes of the file, which is in memory on a RAM disk.
+    pub file: u64,
+}
+
+/// Refuses to write more than the limit.
+struct Capped<W> {
+    to: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for Capped<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let left = self.remaining.checked_sub(buffer.len() as u64);
+        left.ok_or_else(|| io::Error::other("the list needs more memory than is free"))?;
+        let length = self.to.write(buffer)?;
+        self.remaining -= length as u64;
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.to.flush()
+    }
+}
+
 /// Refuses to read more than the limit.
 struct Limited<R> {
     from: R,
@@ -53,10 +82,11 @@ impl<R: Read, W: Write> Read for Tee<R, W> {
 
 /// Reads a list to its end while it goes to `path`: as the server sent it when
 /// that is gzip, compressed here otherwise. Fails if it is damaged, not a list
-/// or larger than the limit, which counts before and after decompression.
-pub fn store(source: impl Read, is_gzip: bool, limit: u64, path: &Path) -> Result<Stored, String> {
+/// or larger than the limits.
+pub fn store(source: impl Read, is_gzip: bool, limits: Limits, path: &Path) -> Result<Stored, String> {
     let file = File::create(path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let mut file = BufWriter::new(file);
+    let mut file = BufWriter::new(Capped { to: file, remaining: limits.file });
+    let limit = limits.text;
     let source = Limited { from: source, remaining: limit };
     let checked = if is_gzip {
         let copied = BufReader::new(Tee { from: source, to: &mut file });
@@ -77,7 +107,7 @@ pub fn store(source: impl Read, is_gzip: bool, limit: u64, path: &Path) -> Resul
         return Err("the download has no usable rules; the previous version stays active".into());
     }
     let file = file.into_inner().map_err(|e| e.to_string())?;
-    let file_bytes = file.metadata().map_err(|e| e.to_string())?.len();
+    let file_bytes = file.to.metadata().map_err(|e| e.to_string())?.len();
     Ok(Stored { bytes, file_bytes, found })
 }
 
@@ -140,7 +170,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    const LIMIT: u64 = 1 << 20;
+    const LIMIT: Limits = Limits { text: 1 << 20, file: 1 << 20 };
 
     /// A file that is deleted when the test ends.
     struct TestFile(PathBuf);
@@ -170,6 +200,18 @@ mod tests {
 
     fn sample() -> String {
         (0..20_000).map(|n| format!("||host{n}.example^\n! note {n}\n")).collect()
+    }
+
+    #[test]
+    fn a_file_never_gets_larger_than_its_limit() {
+        let (file, text) = (TestFile::new("capped.gz"), sample());
+        for (sent, is_gzip) in [(gzip(&text), true), (text.clone().into_bytes(), false)] {
+            let size = store(&sent[..], is_gzip, LIMIT, &file.0).unwrap().file_bytes;
+            assert!(store(&sent[..], is_gzip, Limits { file: size, ..LIMIT }, &file.0).is_ok());
+            let error = store(&sent[..], is_gzip, Limits { file: size - 1, ..LIMIT }, &file.0).unwrap_err();
+            assert!(error.contains("more memory than is free"), "gzip {is_gzip}: {error}");
+            assert!(fs::metadata(&file.0).unwrap().len() < size, "gzip {is_gzip}: too much was written");
+        }
     }
 
     #[test]
@@ -244,13 +286,16 @@ mod tests {
         let packed = gzip(&text);
         for (sent, is_gzip) in [(&packed[..], true), (text.as_bytes(), false)] {
             let size = text.len() as u64;
-            assert!(store(sent, is_gzip, size, &file.0).is_ok(), "a list as large as the limit");
-            let error = store(sent, is_gzip, size - 1, &file.0).unwrap_err();
+            assert!(
+                store(sent, is_gzip, Limits { text: size, ..LIMIT }, &file.0).is_ok(),
+                "a list as large as the limit"
+            );
+            let error = store(sent, is_gzip, Limits { text: size - 1, ..LIMIT }, &file.0).unwrap_err();
             assert!(error.contains("limits.list_download"), "one byte less, gzip {is_gzip}: {error}");
         }
         // Empty parts take space on the disk but have no text.
         let empty: Vec<u8> = gzip("").repeat(2_000);
-        let error = store(&empty[..], true, 30_000, &file.0).unwrap_err();
+        let error = store(&empty[..], true, Limits { text: 30_000, ..LIMIT }, &file.0).unwrap_err();
         assert!(error.contains("limits.list_download"), "{} bytes without text: {error}", empty.len());
         assert!(fs::metadata(&file.0).unwrap().len() <= 30_000);
     }

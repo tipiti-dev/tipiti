@@ -253,6 +253,15 @@ impl Plan {
         self.combos.masks.len() < MAX_COMBOS
     }
 
+    /// Bytes that the file takes beyond the memory that its keys give back while
+    /// it is written.
+    pub fn extra_bytes(&self) -> u64 {
+        let entries: u64 = self.sections.iter().map(|section| section.size).sum();
+        let tables = HEADER_LEN + self.combos.masks.len() * 8 + self.names.len();
+        let keys: usize = self.runs.iter().flatten().map(|run| run.keys.len() * size_of::<u64>()).sum();
+        (entries + tables as u64).saturating_sub(keys as u64)
+    }
+
     /// Writes the set next to `path`, then renames it into place. Readers of
     /// the previous file keep working.
     pub fn write(self, path: &Path) -> Result<DomainSet, CompileError> {
@@ -900,6 +909,27 @@ mod tests {
             Merge::new(borrowed(&runs), None, 0).eq(expected),
             "merging a run with itself changed its keys"
         );
+    }
+
+    #[test]
+    fn a_plan_knows_what_it_needs_beyond_its_keys() {
+        let text: String = (0..50_000).map(|n| format!("||host{n}.example^\n")).collect();
+        let compiler = |kept: Option<DomainSet>, text: &str| {
+            let mut compiler = Compiler::new(1, vec!["a".into(), "b".into()]);
+            assert!(kept.is_none_or(|set| compiler.keep(set, &[Some(0), None])));
+            compiler.add_list(1, false, text.as_bytes()).unwrap();
+            compiler
+        };
+        // Eight bytes of a key become seven or so in the file.
+        assert_eq!(compiler(None, &text).plan().unwrap().extra_bytes(), 0);
+        let set = compiler(None, "").build().unwrap();
+        assert_eq!(compiler(None, "").plan().unwrap().extra_bytes(), set.size_bytes() as u64);
+        let mut first = Compiler::new(1, vec!["a".into(), "b".into()]);
+        first.add_list(0, false, text.as_bytes()).unwrap();
+        let first = first.build().unwrap();
+        let plan = compiler(Some(first), "||new.example^\n").plan().unwrap();
+        let (extra, size) = (plan.extra_bytes(), plan.into_bytes().unwrap().len() as u64);
+        assert_eq!(extra, size - 8, "the file takes all but one key more");
     }
 
     #[test]

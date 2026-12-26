@@ -61,6 +61,8 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
   takes all other lists from the one in use. The price is a download when a
   list is enabled again, changes between block and allow, or after an update of Tipiti that reads lists differently; until
   then the previous set stays, or the list is missing.
+- **An update on a RAM disk leaves 4 MiB of memory free**, or it is refused and the previous lists stay. Otherwise the
+  kernel would end Tipiti, which would start again and run out of memory again, without DNS in between.
 - **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a
   block of its own, so a crash costs the last one at most. An entry takes 13 to 40 bytes instead of about 214 as JSON, and
   half of what `gzip` for each write would take. Files with JSON lines from older versions stay readable until the limit
