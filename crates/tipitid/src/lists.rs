@@ -503,15 +503,18 @@ impl Lists {
                 let file_bytes = same.as_ref().map_or(Some(file_bytes), |m| m.file_bytes);
                 let (new, current) = (temporary.clone(), self.compressed_file(&list.id));
                 let plain = self.plain_file(&list.id);
-                let replaced = off_thread(move || {
-                    if same.is_some() {
-                        return Ok(());
-                    }
-                    replace(&new, &current).map_err(|e| format!("cannot save the list: {e}"))?;
-                    let _ = fs::remove_file(plain);
+                let replaced = if same.is_some() {
+                    // Waiting here could miss a report about the file that stays.
                     Ok(())
-                });
-                replaced.await.map(|()| {
+                } else {
+                    off_thread(move || {
+                        replace(&new, &current).map_err(|e| format!("cannot save the list: {e}"))?;
+                        let _ = fs::remove_file(plain);
+                        Ok(())
+                    })
+                    .await
+                };
+                replaced.map(|()| {
                     let now = unix_seconds();
                     Some(Meta {
                         url: list.url.clone(),
@@ -887,30 +890,49 @@ mod tests {
         assert!(blocks(&set, "a.com") && blocks(&set, "b.com"));
     }
 
+    /// The report comes before, between and after the steps of the update.
     #[tokio::test]
     async fn a_file_found_damaged_during_its_download_is_replaced() {
-        let fixture = Fixture::new("report", &["||a.com^\n"]);
-        drop(fixture.update(1).await.unwrap());
-        let file = fixture.lists.file("list0");
-        let whole = fs::read(&file).unwrap();
-        let mut damaged = whole.clone();
-        damaged[whole.len() - 8] ^= 1;
-        fs::write(&file, &damaged).unwrap();
+        for steps in 1..=3 {
+            let fixture = Fixture::new(&format!("report-{steps}"), &["||a.com^\n"]);
+            drop(fixture.update(1).await.unwrap());
+            let file = fixture.lists.file("list0");
+            let whole = fs::read(&file).unwrap();
+            let mut damaged = whole.clone();
+            damaged[whole.len() - 8] ^= 1;
+            fs::write(&file, &damaged).unwrap();
 
-        fixture.rewrite(0, "! same rules\n||a.com^\n");
-        fixture.lists.request_update(None);
-        let lists = &fixture.lists;
-        // The update runs first, until it waits for the disk.
-        tokio::join!(biased; lists.update_due(&fixture.config, &NoLookup, &fixture.tls), async {
-            lists.report_unreadable("list0");
-        });
-        let is_damaged = || {
-            let meta = lists.state().index.lists["list0"].clone();
-            lists.is_damaged("list0", &meta)
-        };
-        assert!(is_damaged(), "the report was forgotten, but the file is still damaged");
-        lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
-        assert!(!is_damaged() && fs::read(&file).unwrap() != damaged, "the file was not replaced");
+            fixture.rewrite(0, "! same rules\n||a.com^\n");
+            fixture.lists.request_update(None);
+            let lists = &fixture.lists;
+            {
+                let mut update = std::pin::pin!(lists.update_due(&fixture.config, &NoLookup, &fixture.tls));
+                let mut is_done = false;
+                for _ in 0..steps {
+                    is_done = is_done || poll_once(update.as_mut()).await;
+                    // Long enough for the work on the other thread.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                lists.report_unreadable("list0");
+                if !is_done {
+                    update.await;
+                }
+            }
+            let is_damaged = || {
+                let meta = lists.state().index.lists["list0"].clone();
+                lists.is_damaged("list0", &meta)
+            };
+            assert!(is_damaged(), "step {steps}: the report was forgotten, but the file is still damaged");
+            lists.request_update(None);
+            lists.update_due(&fixture.config, &NoLookup, &fixture.tls).await;
+            let is_replaced = fs::read(&file).unwrap() != damaged;
+            assert!(!is_damaged() && is_replaced, "step {steps}: the file was not replaced");
+        }
+    }
+
+    /// Polls once. Returns whether the future is done.
+    async fn poll_once(mut future: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
+        std::future::poll_fn(|context| std::task::Poll::Ready(future.as_mut().poll(context).is_ready())).await
     }
 
     #[tokio::test]
