@@ -1,7 +1,7 @@
 //! A small HTTPS client for list downloads. It resolves names through the
 //! daemon itself, so updates work even when this machine uses Tipiti for DNS.
 
-use crate::store::{Stored, store};
+use crate::store::{Limits, Stored, store};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::{Request, Response, StatusCode, Uri, body::Incoming, client::conn::http1};
@@ -84,7 +84,7 @@ pub async fn fetch(
     tls: &TlsConnector,
     url: &str,
     validators: &Validators,
-    limit: u64,
+    limits: Limits,
     path: &Path,
 ) -> Result<Fetched, String> {
     let mut uri: Uri = url.parse().map_err(|_| format!("invalid URL: {url:?}"))?;
@@ -93,7 +93,7 @@ pub async fn fetch(
             .await
             .map_err(|_| format!("{} did not answer in time", uri.host().unwrap_or_default()))??;
         match response.status() {
-            StatusCode::OK => return save(response, limit, path).await,
+            StatusCode::OK => return save(response, limits, path).await,
             StatusCode::NOT_MODIFIED => return Ok(Fetched::NotModified),
             status if status.is_redirection() => {
                 let location = header(&response, "location").ok_or("redirect without a location")?;
@@ -171,14 +171,15 @@ async fn send(
     sender.send_request(request).await.map_err(|e| format!("HTTP: {e}"))
 }
 
-async fn save(response: Response<Incoming>, limit: u64, path: &Path) -> Result<Fetched, String> {
+async fn save(response: Response<Incoming>, limits: Limits, path: &Path) -> Result<Fetched, String> {
     let validators =
         Validators { etag: header(&response, "etag"), modified: header(&response, "last-modified") };
     let declared = header(&response, "content-length").and_then(|l| l.parse::<u64>().ok());
-    if declared.is_some_and(|length| length > limit) {
+    if declared.is_some_and(|length| length > limits.text) {
         return Err(format!(
-            "the list has {} bytes | expected: at most {limit} (limits.list_download)",
-            declared.unwrap_or(0)
+            "the list has {} bytes | expected: at most {} (limits.list_download)",
+            declared.unwrap_or(0),
+            limits.text
         ));
     }
     let gzip = header(&response, "content-encoding").is_some_and(|e| e.eq_ignore_ascii_case("gzip"));
@@ -186,7 +187,7 @@ async fn save(response: Response<Incoming>, limit: u64, path: &Path) -> Result<F
     let (parts, queue) = mpsc::channel(1);
     let path = path.to_owned();
     let storing =
-        tokio::task::spawn_blocking(move || store(Parts { queue, part: Bytes::new() }, gzip, limit, &path));
+        tokio::task::spawn_blocking(move || store(Parts { queue, part: Bytes::new() }, gzip, limits, &path));
     let mut body = response.into_body();
     loop {
         // An interrupted transfer is an error here, never a short list.
@@ -255,11 +256,12 @@ mod tests {
         port: u16,
         path: &str,
         validators: Validators,
-        limit: u64,
+        text: u64,
     ) -> (Result<Fetched, String>, String) {
         let file = std::env::temp_dir().join(format!("tipiti-fetch-{port}{}.gz", path.replace('/', "-")));
         let url = format!("http://list.example:{port}{path}");
-        let result = fetch(&LoopbackLookup, &tls_connector(), &url, &validators, limit, &file).await;
+        let limits = Limits { text, file: u64::MAX };
+        let result = fetch(&LoopbackLookup, &tls_connector(), &url, &validators, limits, &file).await;
         let mut content = String::new();
         let _ = crate::store::open(&file).and_then(|mut list| list.read_to_string(&mut content));
         let _ = std::fs::remove_file(file);

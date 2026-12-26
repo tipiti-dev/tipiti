@@ -4,7 +4,7 @@
 use crate::{
     fetch::{self, Fetched, Lookup, Validators},
     journal::unix_seconds,
-    store::{self, Stored},
+    store::{self, Limits, Stored},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,6 +25,8 @@ use tokio_rustls::TlsConnector;
 
 const FIRST_RETRY: u64 = 60;
 const MAX_RETRY: u64 = 6 * 3600;
+/// Free memory that lists on a RAM disk leave to everything else.
+const RESERVE: u64 = 4 << 20;
 
 /// What is known about a downloaded list.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -123,6 +125,8 @@ struct State {
 pub struct Lists {
     directory: PathBuf,
     has_disk: bool,
+    /// Bytes of memory that can still be used; 0 if the system does not say.
+    available: fn() -> u64,
     state: Mutex<State>,
     wake: Notify,
 }
@@ -139,6 +143,7 @@ impl Lists {
         Ok(Self {
             directory,
             has_disk,
+            available: tipiti_platform::memory::available,
             state: Mutex::new(State { index, ..State::default() }),
             wake: Notify::new(),
         })
@@ -155,6 +160,31 @@ impl Lists {
     /// proxy reads rules of its own from it.
     fn keeps_files(&self, config: &Config) -> bool {
         self.has_disk || config.proxy.enabled
+    }
+
+    /// Memory for lists on a RAM disk, where running out of it would stop the
+    /// whole router. The kernel would end this process first, which then starts
+    /// again and does the same.
+    fn room(&self) -> u64 {
+        match (self.available)() {
+            0 => u64::MAX,
+            _ if self.has_disk => u64::MAX,
+            available => available.saturating_sub(RESERVE),
+        }
+    }
+
+    fn check_room(&self, needed: u64) -> Result<(), String> {
+        let room = self.room();
+        let kib = |bytes: u64| bytes.div_ceil(1024);
+        if needed <= room {
+            return Ok(());
+        }
+        Err(format!(
+            "not enough memory: the lists need {} KiB more | expected: at most {} KiB, which leaves {} KiB free",
+            kib(needed),
+            room / 1024,
+            kib(RESERVE)
+        ))
     }
 
     fn compressed_file(&self, id: &str) -> PathBuf {
@@ -434,12 +464,25 @@ impl Lists {
         let new: Vec<_> = new.map(|(index, input)| (index as u8, input)).collect();
         // A set that is too large needs the text again as soon as the limit
         // changes, so usually the text goes while it is read, else later.
-        let rules = {
+        let (rules, text_bytes) = {
             let state = self.state();
-            new.iter().filter_map(|(_, input)| state.index.lists.get(&input.0)).map(|meta| meta.domains).sum()
+            let lists = new.iter().filter_map(|(_, input)| state.index.lists.get(&input.0));
+            lists.fold((0, 0), |(rules, bytes), m| {
+                (rules + m.domains, bytes + m.file_bytes.unwrap_or(m.bytes))
+            })
         };
         let takes = deletes && compiler.surely_fits(new.len() as u32, rules);
+        let has_room = |needed| {
+            self.check_room(needed).inspect_err(|_| {
+                // The text would only take the memory that is missing.
+                if deletes {
+                    self.delete_files(inputs);
+                }
+            })
+        };
         let write = || {
+            // Hashes take the place of the text that goes.
+            has_room((rules * size_of::<u64>() as u64).saturating_sub(if takes { text_bytes } else { 0 }))?;
             for (index, (id, allow, _)) in new {
                 let list = if takes { self.take_file(id) } else { store::open(&self.file(id)) };
                 list.and_then(|list| compiler.add_list(index, *allow, list)).map_err(|error| {
@@ -451,6 +494,7 @@ impl Lists {
             if deletes && plan.can_be_kept() {
                 self.delete_files(inputs);
             }
+            has_room(plan.extra_bytes())?;
             plan.write(path).map_err(|e| e.to_string())
         };
         write().inspect_err(|_| self.retry_later(inputs))
@@ -592,7 +636,7 @@ impl Lists {
         lookup: &impl Lookup,
         tls: &TlsConnector,
     ) -> Result<Option<Meta>, String> {
-        let limit = config.limits.list_download.bytes();
+        let limits = Limits { text: config.limits.list_download.bytes(), file: self.room() };
         let previous = {
             let Index { lists, compiled } = &self.state().index;
             let known = lists.get(&list.id).filter(|m| m.url == list.url && m.updated > 0);
@@ -603,7 +647,7 @@ impl Lists {
             .map(|m| Validators { etag: m.etag.clone(), modified: m.modified.clone() })
             .unwrap_or_default();
         let temporary = self.directory.join(format!("{}.tmp", list.id));
-        let result = self.download(list, limit, lookup, tls, &validators, &temporary).await;
+        let result = self.download(list, limits, lookup, tls, &validators, &temporary).await;
         let outcome = match result {
             Ok(Some((validators, Stored { bytes, file_bytes, found }))) => {
                 let has_same_rules =
@@ -663,24 +707,25 @@ impl Lists {
     async fn download(
         &self,
         list: &ListConfig,
-        limit: u64,
+        limits: Limits,
         lookup: &impl Lookup,
         tls: &TlsConnector,
         validators: &Validators,
         temporary: &Path,
     ) -> Result<Option<(Validators, Stored)>, String> {
         if list.url.starts_with("http://") || list.url.starts_with("https://") {
-            return Ok(match fetch::fetch(lookup, tls, &list.url, validators, limit, temporary).await? {
+            return Ok(match fetch::fetch(lookup, tls, &list.url, validators, limits, temporary).await? {
                 Fetched::NotModified => None,
                 Fetched::Saved(validators, stored) => Some((validators, stored)),
             });
         }
         let read = |error| format!("cannot read {}: {error}", list.url);
         let metadata = fs::metadata(&list.url).map_err(read)?;
-        if metadata.len() > limit {
+        if metadata.len() > limits.text {
             return Err(format!(
-                "the list has {} bytes | expected: at most {limit} (limits.list_download)",
-                metadata.len()
+                "the list has {} bytes | expected: at most {} (limits.list_download)",
+                metadata.len(),
+                limits.text
             ));
         }
         // The modification time works like an ETag.
@@ -691,7 +736,7 @@ impl Lists {
         let (source, copy) = (list.url.clone(), temporary.to_owned());
         let stored = off_thread(move || {
             let file = File::open(&source).map_err(|error| format!("cannot read {source}: {error}"))?;
-            store::store(file, false, limit, &copy)
+            store::store(file, false, limits, &copy)
         });
         Ok(Some((Validators { etag: None, modified: stamp }, stored.await?)))
     }
@@ -1340,6 +1385,43 @@ mod tests {
         assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
     }
 
+    /// Memory runs out at each step of an update in turn.
+    #[tokio::test]
+    async fn an_update_without_enough_memory_leaves_the_previous_set() {
+        const KIB: u64 = 1024;
+        let text = |last: &str| -> String {
+            let hosts = (0..200_000).map(|n| format!("||host{}.example^\n", n % 100_000));
+            hosts.chain([format!("||{last}^\n")]).collect()
+        };
+        let mut fixture = Fixture::new("memory-short", &[&text("a.com"), "||b.com^\n"]);
+        fixture.turn_in_memory(10).await;
+        type Available = fn() -> u64;
+        let steps: [(&str, usize, &str, Available); 3] = [
+            ("the download", 0, "more memory than is free", || RESERVE + 100 * KIB),
+            // Before duplicates go, 200,001 hashes need 1,563 KiB.
+            ("the hashes", 0, "at most 600 KiB", || RESERVE + 600 * KIB),
+            // The other list comes from the previous set, so nearly all is new.
+            ("the set", 1, "at most 300 KiB", || RESERVE + 300 * KIB),
+        ];
+        for (seed, (step, list, expected, available)) in (20..).step_by(10).zip(steps) {
+            fixture.rewrite(list, &if list == 0 { text("c.com") } else { "||c.com^\n".into() });
+            fixture.lists.available = available;
+            fixture.lists.request_update(Some(format!("list{list}")));
+            fixture.turn_in_memory(seed).await;
+            let warnings = fixture.lists.warnings(&fixture.config).concat();
+            assert!(warnings.contains(expected), "{step}: {warnings}");
+            assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com", "b.com"]), "{step}");
+            let now = unix_seconds();
+            assert!(fixture.lists.due(&fixture.config, now).is_empty(), "{step}: downloaded again at once");
+            fixture.rewrite(list, &if list == 0 { text("a.com") } else { "||b.com^\n".into() });
+            fixture.lists.available = || 0;
+            fixture.lists.request_update(None);
+            fixture.turn_in_memory(seed + 5).await;
+            assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0], "{step}: with enough memory again");
+            assert_eq!(fixture.blocked(), ["a.com", "b.com"], "{step}");
+        }
+    }
+
     /// Otherwise a higher limit would need another download.
     #[tokio::test]
     async fn on_a_ram_disk_the_text_of_an_oversized_set_stays() {
@@ -1427,7 +1509,7 @@ mod tests {
         // Stands for rules that only this version finds in the unchanged file.
         let file = fixture.lists.file("list0");
         let text = &b"||a.com^\n||found.com^\n"[..];
-        let stored = store::store(text, false, 1 << 20, &file).unwrap();
+        let stored = store::store(text, false, Limits { text: 1 << 20, file: 1 << 20 }, &file).unwrap();
         {
             let mut state = fixture.lists.state();
             state.index.lists.get_mut("list0").unwrap().file_bytes = Some(stored.file_bytes);
