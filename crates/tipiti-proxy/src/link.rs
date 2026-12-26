@@ -62,7 +62,7 @@ impl Link {
         filter: bool,
         secure: bool,
     ) -> Decision {
-        let nothing = Decision { action: Action::Pass, addresses: Vec::new() };
+        let nothing = Decision { action: Action::Pass, addresses: Vec::new(), lists: None };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner).insert(id, sender);

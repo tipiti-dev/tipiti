@@ -55,17 +55,29 @@ pub struct Settings {
     pub full_urls: bool,
 }
 
+/// Ids of the lists that a policy chose, or `None` for all of them.
+pub type Selection = Option<Vec<String>>;
+
+/// Rules that share an engine.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RuleSet {
+    /// How many follow after the proxy asked.
+    pub lists: usize,
+    /// Differs whenever the lists or the user's own rules differ.
+    pub inputs: String,
+    pub used_by: Vec<Selection>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToProxy {
     Configure(Box<Settings>),
-    /// Starts a new set of rules. If the proxy asks with `SendRules`, `lists`
-    /// lists of the same generation follow, one after the other. Messages of
-    /// an earlier set may still arrive in between.
+    /// Starts new rules. If the proxy asks for a set with `SendRules`, its lists
+    /// follow, one after the other. Messages of an earlier generation may still
+    /// arrive in between.
     BeginRules {
         generation: u64,
-        lists: usize,
-        /// Differs whenever the lists or the user's own rules differ.
-        inputs: String,
+        /// The first one also serves selections that are not known (yet).
+        sets: Vec<RuleSet>,
         resources: Option<String>,
     },
     /// The next part of a long list; more of it follows.
@@ -106,10 +118,11 @@ pub enum ToCore {
         filter: bool,
         secure: bool,
     },
-    /// Asks for the lists of a new set of rules. The proxy does not ask when
-    /// it still has the same rules from an earlier build.
+    /// Asks for the lists of one of the new sets, by its position. The proxy
+    /// does not ask when it still has the same rules from an earlier build.
     SendRules {
         generation: u64,
+        set: usize,
     },
     /// The client did not accept our certificate.
     HandshakeFailed {
@@ -142,6 +155,9 @@ pub struct Decision {
     pub action: Action,
     /// Addresses the proxy may connect to. Empty when there are none.
     pub addresses: Vec<IpAddr>,
+    /// Whose URL rules apply to an inspected connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists: Selection,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -236,13 +252,13 @@ mod tests {
         let mut writer = CountingCalls { stream: near, calls: 0 };
         let mut reader = buffered(CountingCalls { stream: far, calls: 0 });
         for generation in 0..5 {
-            write(&mut writer, &ToCore::SendRules { generation }).await.unwrap();
+            write(&mut writer, &ToCore::SendRules { generation, set: 0 }).await.unwrap();
         }
         assert_eq!(writer.calls, 5, "writes for 5 messages");
         for expected in 0..5 {
             let message = read(&mut reader, 100).await.unwrap();
             assert!(
-                matches!(message, ToCore::SendRules { generation } if generation == expected),
+                matches!(message, ToCore::SendRules { generation, .. } if generation == expected),
                 "{message:?} | expected: generation {expected}"
             );
         }

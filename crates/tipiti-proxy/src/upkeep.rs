@@ -6,7 +6,7 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-use tipiti_filter::url::PATTERNS_KEPT;
+use tipiti_filter::url::{PATTERNS_KEPT, UrlEngine};
 use tipiti_platform::memory;
 use tokio::task::JoinHandle;
 
@@ -39,13 +39,12 @@ pub struct Upkeep {
 impl Upkeep {
     /// Call this about once a second. It does nothing in an idle process.
     pub fn step(&mut self, shared: &Shared) {
-        let engine = shared.engine.load();
-        let is_used = engine.as_ref().is_some_and(|engine| engine.take_used());
+        let engines = shared.engines.load();
+        // Asks every engine, because each remembers it on its own.
+        let is_used = engines.iter().filter(|engine| engine.take_used()).count() > 0;
         let work = self.plan(Instant::now(), shared.connections.load(Ordering::Relaxed), is_used);
-        if work.discard_patterns
-            && let Some(engine) = engine.as_ref()
-        {
-            engine.discard_unused_patterns();
+        if work.discard_patterns {
+            engines.iter().for_each(UrlEngine::discard_unused_patterns);
         }
         if work.trim && memory::KEEPS_FREED {
             // It takes milliseconds, which would delay every connection of

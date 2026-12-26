@@ -47,8 +47,9 @@ The compiled rules are in `url-rules` below the proxy's directory, a few megabyt
 read again. The next start uses them if nothing changed. You can delete the directory while Tipiti is stopped. When it
 cannot be written, for example because the disk is full, the rules stay in memory and every start compiles them again.
 
-A policy with `blocking = false` turns off inspection for its devices. The `lists` of a policy apply to domains; URL rules
-of all enabled lists apply to every inspected device.
+A policy with `blocking = false` turns off inspection for its devices. The `lists` of a policy choose URL rules as well as
+domains. Each choice with other URL rules needs an engine of its own, so choices that differ only in lists without URL rules
+cost nothing. Engines are built one after the other. Until a new choice has its engine, its devices use the first one.
 
 Tipiti includes a few scriptlets: `set-constant`, `abort-on-property-read`, `abort-on-property-write`,
 `abort-current-script`, `no-setTimeout-if`, `no-setInterval-if`, `no-fetch-if`, `no-window-open-if`,

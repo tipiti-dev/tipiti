@@ -21,7 +21,7 @@ use std::{
     time::Duration,
 };
 use tipiti_protocol::config::OverLimit;
-use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, Settings, ToCore, ToProxy};
+use tipiti_proxy::ipc::{self, Action, Bootstrap, Decision, Report, RuleSet, Settings, ToCore, ToProxy};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -173,8 +173,10 @@ struct FakeCore {
     report: Arc<Mutex<Report>>,
     /// Seconds in which the proxy had nothing new to report.
     alive: Arc<AtomicU32>,
-    /// Generations whose lists the proxy asked for.
-    asked: Arc<Mutex<Vec<u64>>>,
+    /// Generations and sets whose lists the proxy asked for.
+    asked: Arc<Mutex<Vec<(u64, usize)>>>,
+    /// The lists that apply to a host, if not all of them.
+    chosen: Arc<Mutex<HashMap<String, Vec<String>>>>,
     process: JoinHandle<Result<(), String>>,
     server: JoinHandle<()>,
     directory: PathBuf,
@@ -199,6 +201,12 @@ async fn free_address() -> SocketAddr {
             return address;
         }
     }
+}
+
+/// One set of rules for everyone.
+fn begin_rules(generation: u64, lists: usize, inputs: &str) -> ToProxy {
+    let set = RuleSet { lists, inputs: inputs.into(), used_by: vec![None] };
+    ToProxy::BeginRules { generation, sets: vec![set], resources: None }
 }
 
 impl FakeCore {
@@ -235,6 +243,8 @@ impl FakeCore {
         let (latest, answers) = (report.clone(), to_proxy.clone());
         let asked = Arc::new(Mutex::new(Vec::new()));
         let questions = asked.clone();
+        let chosen = Arc::new(Mutex::new(HashMap::new()));
+        let choices: Arc<Mutex<HashMap<String, Vec<String>>>> = chosen.clone();
         let alive = Arc::new(AtomicU32::new(0));
         let quiet_seconds = alive.clone();
         let server = tokio::spawn(async move {
@@ -255,6 +265,7 @@ impl FakeCore {
                             let decision = Decision {
                                 action: action.unwrap_or(Action::Pass),
                                 addresses: vec![LOCALHOST],
+                                lists: choices.lock().unwrap().get(&host).cloned(),
                             };
                             answers.send(ToProxy::Decision { id, decision }).unwrap();
                         }
@@ -262,7 +273,9 @@ impl FakeCore {
                         ToCore::Alive => {
                             quiet_seconds.fetch_add(1, Ordering::Relaxed);
                         }
-                        ToCore::SendRules { generation } => questions.lock().unwrap().push(generation),
+                        ToCore::SendRules { generation, set } => {
+                            questions.lock().unwrap().push((generation, set))
+                        }
                         other => drop(event.send(other)),
                     }
                 }
@@ -290,6 +303,7 @@ impl FakeCore {
             report,
             alive,
             asked,
+            chosen,
             process,
             server,
             directory,
@@ -310,9 +324,7 @@ impl FakeCore {
     }
 
     async fn load(&mut self, rules: &str) {
-        self.to_proxy
-            .send(ToProxy::BeginRules { generation: 1, lists: 1, inputs: rules.into(), resources: None })
-            .unwrap();
+        self.to_proxy.send(begin_rules(1, 1, rules)).unwrap();
         self.to_proxy.send(ToProxy::List { generation: 1, text: rules.into() }).unwrap();
         self.wait("the rules", |r| r.rules > 0).await;
     }
@@ -321,10 +333,9 @@ impl FakeCore {
     /// for it.
     async fn offer(&mut self, generation: u64, inputs: &str, rules: &str) -> bool {
         let expected = rules.lines().count() as u64;
-        let begin = ToProxy::BeginRules { generation, lists: 1, inputs: inputs.into(), resources: None };
-        self.to_proxy.send(begin).unwrap();
+        self.to_proxy.send(begin_rules(generation, 1, inputs)).unwrap();
         for _ in 0..200 {
-            if self.asked.lock().unwrap().contains(&generation) {
+            if self.asked.lock().unwrap().contains(&(generation, 0)) {
                 self.to_proxy.send(ToProxy::List { generation, text: rules.into() }).unwrap();
                 self.wait("the new rules", |r| r.rules == expected).await;
                 return true;
@@ -752,8 +763,7 @@ async fn enrollment_page_and_trust_test() {
 async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
     let authority = FakeAuthority::new();
     let mut core = FakeCore::start(&authority, &[], |_| {}).await;
-    let begin =
-        |generation| ToProxy::BeginRules { generation, lists: 2, inputs: String::new(), resources: None };
+    let begin = |generation| begin_rules(generation, 2, "");
     let list = |generation, name: &str, rules: usize| ToProxy::List {
         generation,
         text: (0..rules).map(|n| format!("/{name}{n}/*$script\n")).collect(),
@@ -764,6 +774,8 @@ async fn overlapping_rule_updates_keep_every_list_of_the_latest() {
         begin(2),
         list(2, "new-a", 3),
         list(1, "old-b", 1),
+        begin(1),
+        list(1, "old-c", 1),
         list(2, "new-b", 4),
         list(1, "late", 1),
     ] {
@@ -818,7 +830,7 @@ async fn builds_at_the_same_time_leave_only_the_file_of_the_latest() {
         let rules = if generation == 6 { 3 } else { 2_000 };
         let text = (0..rules).map(|n| format!("/set{generation}/{n}/*$script\n")).collect();
         let inputs = generation.to_string();
-        core.to_proxy.send(ToProxy::BeginRules { generation, lists: 1, inputs, resources: None }).unwrap();
+        core.to_proxy.send(begin_rules(generation, 1, &inputs)).unwrap();
         core.to_proxy.send(ToProxy::List { generation, text }).unwrap();
     }
     core.wait("the latest rules", |r| r.rules == 3).await;
@@ -833,10 +845,85 @@ async fn builds_at_the_same_time_leave_only_the_file_of_the_latest() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn each_choice_of_lists_has_its_own_rules() {
+    let authority = FakeAuthority::new();
+    let port = origin(None).await;
+    let hosts = [("all.example", Action::Inspect), ("few.example", Action::Inspect)];
+    let core = FakeCore::start(&authority, &hosts, |_| {}).await;
+    core.chosen.lock().unwrap().insert("few.example".into(), vec!["few".into()]);
+    // One connection for the whole test, so its rules change while it is open.
+    let sender = tokio::sync::Mutex::new(http1(TcpStream::connect(core.proxy).await.unwrap()).await);
+    let is_blocked = async |host: &str, path: &str| {
+        let mut sender = sender.lock().await;
+        sender.ready().await.unwrap();
+        let request = get(&format!("http://{host}:{port}/{path}/x.js"), "script");
+        let response = sender.send_request(request).await.unwrap();
+        let status = response.status();
+        drop(text(response).await);
+        status == StatusCode::FORBIDDEN
+    };
+    let until = async |what: &str, is_so: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if is_so() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for {what}");
+    };
+    let was_asked = |generation, set| core.asked.lock().unwrap().contains(&(generation, set));
+    let begin = |generation, sets: &[(&str, Option<&str>)]| {
+        let set = |(inputs, id): &(&str, Option<&str>)| RuleSet {
+            lists: 1,
+            inputs: (*inputs).into(),
+            used_by: vec![id.map(|id| vec![id.to_owned()])],
+        };
+        let sets = sets.iter().map(set).collect();
+        core.to_proxy.send(ToProxy::BeginRules { generation, sets, resources: None }).unwrap();
+    };
+    let list = |generation, text: &str| {
+        core.to_proxy.send(ToProxy::List { generation, text: text.into() }).unwrap();
+    };
+
+    begin(1, &[("all", None), ("few", Some("few"))]);
+    until("a question for the first set", &|| was_asked(1, 0)).await;
+    assert!(!was_asked(1, 1), "asked for the second set before the first one was built");
+    list(1, "/one/*$script\n/two/*$script\n");
+    until("a question for the second set", &|| was_asked(1, 1)).await;
+    assert!(is_blocked("few.example", "two").await, "the first set stands in until the second is there");
+    list(1, "/one/*$script\n");
+    until("two files", &|| core.saved().len() == 2).await;
+    for _ in 0..100 {
+        if !is_blocked("few.example", "two").await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let results = async || {
+        let mut results = Vec::new();
+        for (host, path) in [("all", "one"), ("all", "two"), ("few", "one"), ("few", "two")] {
+            results.push(is_blocked(&format!("{host}.example"), path).await);
+        }
+        results
+    };
+    assert_eq!(results().await, [true, true, true, false], "all: one, two | few: one, two");
+
+    // Both come from their files, and a set that is gone takes its file along.
+    begin(2, &[("few", Some("few")), ("all", None)]);
+    begin(3, &[("all", None), ("few", Some("few"))]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(results().await, [true, true, true, false], "after a repeated offer");
+    begin(4, &[("few", Some("few"))]);
+    until("one file", &|| core.saved().len() == 1).await;
+    let asked = core.asked.lock().unwrap().clone();
+    assert_eq!(asked, [(1, 0), (1, 1)], "questions for (generation, set)");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn incomplete_rules_are_not_kept_for_later() {
     let authority = FakeAuthority::new();
     let mut core = FakeCore::start(&authority, &[], |_| {}).await;
-    let begin = ToProxy::BeginRules { generation: 1, lists: 2, inputs: "a".into(), resources: None };
+    let begin = begin_rules(1, 2, "a");
     let list = ToProxy::List { generation: 1, text: "/one/*$script\n".into() };
     for message in [begin, list, ToProxy::DropList { generation: 1 }] {
         core.to_proxy.send(message).unwrap();
@@ -860,8 +947,7 @@ async fn rules_work_without_a_place_for_the_file() {
 async fn lists_in_parts_count_only_when_they_are_complete() {
     let authority = FakeAuthority::new();
     let mut core = FakeCore::start(&authority, &[], |_| {}).await;
-    let begin =
-        |generation| ToProxy::BeginRules { generation, lists: 3, inputs: String::new(), resources: None };
+    let begin = |generation| begin_rules(generation, 3, "");
     let part = |generation, text: &str| ToProxy::ListPart { generation, text: text.into() };
     let list = |generation, text: &str| ToProxy::List { generation, text: text.into() };
     for message in [

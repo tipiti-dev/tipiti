@@ -3,7 +3,7 @@
 use crate::{
     exchange::{self, Route, empty, message},
     hello::{self, ClientHello, Rewind},
-    ipc::{Action, Decision, ToCore},
+    ipc::{Action, Decision, Selection, ToCore},
     origin::{self, Body, Origin, Target},
     relay::{Direct, relay},
     state::{Held, Shared, Slot},
@@ -209,9 +209,12 @@ async fn tunnel(
     // The name inside TLS is what the client really wants. It may differ from
     // the tunnel's host, so it is checked as well.
     let name = hello.server_name.clone().unwrap_or_else(|| host.to_owned());
-    let action = match &decided {
-        Some(decision) if name == host => decision.action,
-        _ => context.ask(&name, false, true).await.action,
+    let (action, lists) = match decided {
+        Some(decision) if name == host => (decision.action, decision.lists),
+        _ => {
+            let decision = context.ask(&name, false, true).await;
+            (decision.action, decision.lists)
+        }
     };
     match action {
         Action::Block => {
@@ -222,7 +225,7 @@ async fn tunnel(
         Action::Pass => pass(context, stream, &addresses, port).await,
         // Boxed, because every tunnel would have room for its state otherwise,
         // which is many times what the others need.
-        Action::Inspect => Box::pin(inspect(context, stream, &hello, name, addresses, port)).await,
+        Action::Inspect => Box::pin(inspect(context, stream, &hello, name, (addresses, port), lists)).await,
     }
 }
 
@@ -284,8 +287,8 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
     stream: Rewind<S>,
     hello: &ClientHello,
     name: String,
-    addresses: Vec<IpAddr>,
-    port: u16,
+    (addresses, port): (Vec<IpAddr>, u16),
+    lists: Selection,
 ) -> io::Result<Prepared<S>> {
     let shared = &context.shared;
     // Offer the origin only what both the client and this proxy understand.
@@ -325,6 +328,7 @@ async fn prepare<S: AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>(
         page_path: shared.page_path(context.client, &name),
         host: name.clone(),
         inspect: true,
+        lists,
         held: context.held.clone(),
     });
     // A later connection must speak the protocol that the client already uses.
@@ -338,12 +342,12 @@ async fn inspect(
     stream: Rewind<impl AsyncRead + AsyncWrite + Direct + Send + Unpin + 'static>,
     hello: &ClientHello,
     name: String,
-    addresses: Vec<IpAddr>,
-    port: u16,
+    (addresses, port): (Vec<IpAddr>, u16),
+    lists: Selection,
 ) -> io::Result<()> {
     // Boxed on its own, because handshakes need most of the room, and the
     // connection may stay idle for long after them.
-    let prepared = Box::pin(prepare(context, stream, hello, name, addresses, port)).await?;
+    let prepared = Box::pin(prepare(context, stream, hello, name, (addresses, port), lists)).await?;
     let (client, http2, route, origin) = match prepared {
         Prepared::Requests { client, http2, route, origin } => (client, http2, route, origin),
         Prepared::Pass(stream, addresses) => return pass(context, stream, &addresses, port).await,
@@ -448,6 +452,7 @@ async fn plain_request(
                 held: context.held.clone(),
                 host: host.clone(),
                 inspect: decision.action == Action::Inspect,
+                lists: decision.lists,
             },
             origin: Origin::new(Target { addresses, port, name: host, alpn: None }),
         });
@@ -497,7 +502,7 @@ mod tests {
     fn idle_connections_keep_no_room_for_handshakes() {
         type Arguments = (&'static Context, Rewind<Watched<TcpStream>>, &'static ClientHello);
         let connection = future_size(|(context, stream, hello): Arguments| {
-            inspect(context, stream, hello, String::new(), vec![], 0)
+            inspect(context, stream, hello, String::new(), (vec![], 0), None)
         });
         let request = future_size(|(origin, shared, request): (&'static Origin, &'static Shared, _)| {
             origin.send(shared, request)

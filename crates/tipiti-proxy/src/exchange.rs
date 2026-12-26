@@ -1,7 +1,7 @@
 //! One HTTP request through the proxy: URL rules, forwarding and rewriting.
 
 use crate::{
-    ipc::ToCore,
+    ipc::{Selection, ToCore},
     origin::{Body, BoxError, Origin},
     relay::relay,
     state::{Held, Shared},
@@ -34,6 +34,8 @@ pub struct Route {
     pub host: String,
     /// Apply URL rules and rewriting.
     pub inspect: bool,
+    /// Whose URL rules apply.
+    pub lists: Selection,
     /// Where pages of this host reach the proxy itself.
     pub page_path: String,
     pub held: Held,
@@ -137,7 +139,7 @@ pub async fn handle(
 ) -> Response<Body> {
     let path = request.uri().path_and_query().map_or("/", |p| p.as_str()).to_owned();
     let url = format!("{}://{}{path}", route.scheme, route.authority);
-    let engine = shared.engine.load_full().filter(|_| route.inspect);
+    let engine = route.inspect.then(|| shared.engines.load().for_lists(&route.lists).cloned()).flatten();
     let kind = request_kind(request.headers());
 
     let mut target = path;
