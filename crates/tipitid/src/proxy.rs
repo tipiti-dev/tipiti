@@ -1099,7 +1099,7 @@ mod tests {
         };
         let module = ProxyModule::new(launcher, resolver, journal, &directory);
         module.configure(&config, &[]);
-        let lists = Arc::new(Lists::open(directory.join("lists")).unwrap());
+        let lists = Arc::new(Lists::open(directory.join("lists"), true).unwrap());
         let settings = Arc::new(config);
         let running = tokio::spawn(module.clone().run(lists, move || settings.clone()));
         let _stop = AbortOnDrop(running);

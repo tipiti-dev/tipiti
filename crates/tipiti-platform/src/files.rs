@@ -47,6 +47,27 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(path, bytes, true)
 }
 
+/// Whether files at a path take memory instead of space on a disk.
+pub fn is_in_memory(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const RAMFS_MAGIC: u32 = 0x8584_58f6;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+        // SAFETY: the structure consists of integers, for which zero is valid.
+        let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the path ends with a zero byte, and the kernel writes one structure.
+        let result = unsafe { libc::statfs(path.as_ptr(), &raw mut found) };
+        // The type of the field depends on the C library and the processor.
+        result == 0 && [libc::TMPFS_MAGIC as u32, RAMFS_MAGIC].contains(&(found.f_type as u32))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Creates a directory that, on Unix, only its owner may enter.
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
@@ -61,6 +82,14 @@ pub fn create_private_directory(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_ram_disk_is_recognized() {
+        assert!(is_in_memory(Path::new("/dev/shm")), "/dev/shm is a RAM disk");
+        assert!(!is_in_memory(Path::new("/proc")), "/proc is none");
+        assert!(!is_in_memory(Path::new("/does/not/exist")));
+    }
 
     #[test]
     fn replaces_content_and_leaves_nothing_behind() {
