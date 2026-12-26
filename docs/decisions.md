@@ -28,6 +28,10 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **Certificates for inspected hosts use P-256**, because the proxy signs every handshake with that key and P-384 needs
   several times the work. P-256 has a strength of 128 bits, like the X25519 key exchange, and is common on public sites.
   Root and intermediate stay on P-384. The key is new at each start and never written to disk.
+- **Randomness** for keys comes from the system. aws-lc also gathers some from the timing of the CPU, which takes nine
+  tenths of the CPU time at startup. The OpenWrt package is built without that: OpenWrt starts `urngd`, which feeds the
+  kernel from the same kind of source, before anything else, and the kernel gives out nothing until it has enough. CPUs with
+  `RDRAND` or `RNDR` still add theirs. Builds with the proxy keep the second source, because they create the key of a CA.
 - **The proxy never connects** to loopback, link-local or this server's own addresses, so it is no way to reach services
   that listen only locally.
 - **Invalid origin certificates**: Tipiti connects to the origin first. If the certificate is not valid, it passes the
