@@ -2,7 +2,7 @@
 
 use crate::{
     resolver::{Resolver, Step},
-    wire::HEADER,
+    wire::{HEADER, framed},
 };
 use std::{
     collections::HashMap,
@@ -143,13 +143,6 @@ pub fn serve_tcp(
     }))
 }
 
-fn frame(message: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(message.len() + 2);
-    frame.extend_from_slice(&(message.len() as u16).to_be_bytes());
-    frame.extend_from_slice(message);
-    frame
-}
-
 async fn serve_stream(resolver: Arc<Resolver>, stream: TcpStream, peer: SocketAddr) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.into_split();
@@ -186,14 +179,14 @@ async fn serve_halves(
             // Reserving first bounds both answers and tasks of this client.
             let Ok(permit) = replies.clone().reserve_owned().await else { return Ok(()) };
             match resolver.begin(&request, client, false, &mut out) {
-                Step::Reply => drop(permit.send(frame(&out))),
+                Step::Reply => drop(permit.send(framed(&out))),
                 Step::Silent => return Ok(()),
                 Step::Wait(pending) => {
                     let resolver = resolver.clone();
                     tokio::spawn(async move {
                         let mut out = Vec::new();
                         resolver.finish(pending, &mut out).await;
-                        permit.send(frame(&out));
+                        permit.send(framed(&out));
                     });
                 }
             }
@@ -254,7 +247,7 @@ mod tests {
     }
 
     fn framed_query(name: &str) -> Vec<u8> {
-        frame(&Query::new(name.parse().unwrap(), qtype::A).encode(7, false))
+        framed(&Query::new(name.parse().unwrap(), qtype::A).encode(7, false))
     }
 
     /// The writing half of a connection whose client is gone.

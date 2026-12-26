@@ -165,12 +165,7 @@ impl Settings {
     }
 
     fn allows(&self, ip: IpAddr, on_link: &[Cidr]) -> bool {
-        self.allow.iter().any(|network| match network {
-            Network::Private => is_private(ip),
-            Network::OnLink => ip.is_loopback() || on_link.iter().any(|net| net.contains(ip)),
-            Network::Any => true,
-            Network::Cidr(net) => net.contains(ip),
-        })
+        self.allow.iter().any(|network| network.contains(ip, on_link.iter().copied()))
     }
 
     fn record(&self, name: &str) -> Option<&LocalRecord> {

@@ -27,7 +27,7 @@ use tipiti_protocol::{
     API_PREFIX,
     api::*,
     config::TlsMode,
-    net::{Cidr, Network, canonical, is_private},
+    net::{Cidr, Network, canonical},
     routes::{self, Match, RouteId},
 };
 use tokio::{
@@ -110,12 +110,7 @@ impl Access {
     fn allows(&self, ip: IpAddr) -> bool {
         // This machine can always reach its own panel.
         ip.is_loopback()
-            || self.allow.iter().any(|network| match network {
-                Network::Private => is_private(ip),
-                Network::OnLink => self.on_link.iter().any(|net| net.contains(ip)),
-                Network::Any => true,
-                Network::Cidr(net) => net.contains(ip),
-            })
+            || self.allow.iter().any(|network| network.contains(ip, self.on_link.iter().copied()))
     }
 
     /// Rejects names an attacker controls. DNS rebinding needs such a name,

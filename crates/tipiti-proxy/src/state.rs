@@ -25,7 +25,7 @@ use tipiti_platform::activity::Activity;
 use tipiti_protocol::{
     api::CaStatus,
     config::OverLimit,
-    net::{Cidr, Network, canonical, is_private},
+    net::{Cidr, Network, canonical},
 };
 
 /// Connections above the limit still pass, unfiltered, up to this many times it.
@@ -157,19 +157,9 @@ impl Shared {
     pub fn allows(&self, client: IpAddr) -> bool {
         let settings = self.settings.load();
         let client = canonical(client);
-        settings.allow.iter().filter_map(|n| n.parse().ok()).any(|network| match network {
-            Network::Private => is_private(client),
-            Network::OnLink => {
-                client.is_loopback()
-                    || settings
-                        .on_link
-                        .iter()
-                        .filter_map(|n| n.parse::<Cidr>().ok())
-                        .any(|net| net.contains(client))
-            }
-            Network::Any => true,
-            Network::Cidr(net) => net.contains(client),
-        })
+        let on_link = || settings.on_link.iter().filter_map(|n| n.parse::<Cidr>().ok());
+        let mut allowed = settings.allow.iter().filter_map(|n| n.parse::<Network>().ok());
+        allowed.any(|network| network.contains(client, on_link()))
     }
 
     pub fn report(&self) -> Report {
