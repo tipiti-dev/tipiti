@@ -1745,6 +1745,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "time",
  "tipiti-api",
  "tipiti-dns",

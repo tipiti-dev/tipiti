@@ -26,6 +26,7 @@ rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 time.workspace = true
 tipiti-api.workspace = true
 tipiti-dns.workspace = true

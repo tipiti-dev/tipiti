@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    io::BufRead,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -429,28 +430,39 @@ impl Lists {
                 kept = places;
             }
         }
-        for (index, (id, allow, _)) in inputs.iter().enumerate() {
-            let index = index as u8;
-            if kept.contains(&Some(index)) {
-                continue;
+        let new = inputs.iter().enumerate().filter(|(index, _)| !kept.contains(&Some(*index as u8)));
+        let new: Vec<_> = new.map(|(index, input)| (index as u8, input)).collect();
+        // A set that is too large needs the text again as soon as the limit
+        // changes, so usually the text goes while it is read, else later.
+        let rules = {
+            let state = self.state();
+            new.iter().filter_map(|(_, input)| state.index.lists.get(&input.0)).map(|meta| meta.domains).sum()
+        };
+        let takes = deletes && compiler.surely_fits(new.len() as u32, rules);
+        let write = || {
+            for (index, (id, allow, _)) in new {
+                let list = if takes { self.take_file(id) } else { store::open(&self.file(id)) };
+                list.and_then(|list| compiler.add_list(index, *allow, list)).map_err(|error| {
+                    self.report_unreadable(id);
+                    format!("cannot read list {id:?}: {error}")
+                })?;
             }
-            let added = store::open(&self.file(id)).and_then(|list| compiler.add_list(index, *allow, list));
-            added.map_err(|error| {
-                self.report_unreadable(id);
-                format!("cannot read list {id:?}: {error}")
-            })?;
-        }
-        let plan = compiler.plan().map_err(|e| e.to_string())?;
-        let deletes = deletes && plan.can_be_kept();
-        if deletes {
-            self.delete_files(inputs);
-        }
-        plan.write(path).map_err(|error| {
-            if deletes {
-                self.retry_later(inputs);
+            let plan = compiler.plan().map_err(|e| e.to_string())?;
+            if deletes && plan.can_be_kept() {
+                self.delete_files(inputs);
             }
-            error.to_string()
-        })
+            plan.write(path).map_err(|e| e.to_string())
+        };
+        write().inspect_err(|_| self.retry_later(inputs))
+    }
+
+    /// Opens a list whose text goes while it is read.
+    fn take_file(&self, id: &str) -> std::io::Result<Box<dyn BufRead + Send>> {
+        let file = self.file(id);
+        if let Some(meta) = self.state().index.lists.get_mut(id) {
+            meta.has_no_file = true;
+        }
+        store::take(&file)
     }
 
     fn delete_files(&self, inputs: &[Input]) {
@@ -465,14 +477,17 @@ impl Lists {
         }
     }
 
-    /// After a set could not be written, its new lists are gone. They would be
-    /// downloaded at once, only to fail again on a full RAM disk.
+    /// After a set could not be made, the text of its new lists can be gone. It
+    /// would be downloaded at once, only to fail again on a full RAM disk.
     fn retry_later(&self, inputs: &[Input]) {
         let mut state = self.state();
+        if !inputs.iter().any(|(id, ..)| state.index.lists.get(id).is_some_and(|m| m.has_no_file)) {
+            return;
+        }
         state.failed_writes = state.failed_writes.saturating_add(1);
         let (failures, compiled) = (state.failed_writes, state.index.compiled.clone());
         for input in inputs.iter().filter(|input| !compiled.reusable().contains(input)) {
-            if let Some(meta) = state.index.lists.get_mut(&input.0) {
+            if let Some(meta) = state.index.lists.get_mut(&input.0).filter(|meta| meta.has_no_file) {
                 (meta.failures, meta.retry_at) = (failures, unix_seconds() + retry_delay(failures));
             }
         }
@@ -1323,6 +1338,46 @@ mod tests {
         fixture.turn_in_memory(40).await;
         assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["b.com"]));
         assert_eq!(fixture.lists.warnings(&fixture.config), [""; 0]);
+    }
+
+    /// Otherwise a higher limit would need another download.
+    #[tokio::test]
+    async fn on_a_ram_disk_the_text_of_an_oversized_set_stays() {
+        let text: String = (0..200_000).map(|n| format!("||host{n}.example^\n")).collect();
+        let mut fixture = Fixture::new("memory-large", &[&(text + "||a.com^\n")]);
+        fixture.config.limits.lists = ByteSize::mib(1);
+        fixture.turn_in_memory(10).await;
+        assert_eq!((fixture.texts(), fixture.blocked().len()), (1, 0));
+        let warnings = fixture.lists.warnings(&fixture.config);
+        assert!(warnings.iter().any(|w| w.contains("limits.lists")), "{warnings:?}");
+        assert!(fixture.turn_in_memory(20).await.is_empty(), "downloaded again without a reason");
+        fixture.config.limits.lists = ByteSize::mib(4);
+        assert!(fixture.turn_in_memory(30).await.is_empty(), "downloaded for a higher limit");
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["a.com"]));
+    }
+
+    #[tokio::test]
+    async fn on_a_ram_disk_a_damaged_download_is_repeated_later() {
+        let mut fixture = Fixture::new("memory-damaged", &["||a.com^\n", "||b.com^\n"]);
+        fixture.turn_in_memory(10).await;
+        fixture.rewrite(0, "||c.com^\n");
+        fixture.lists.request_update(Some("list0".into()));
+        let group = fixture.lists.due_groups(&fixture.config).concat();
+        fixture.lists.update(group, &fixture.config, &NoLookup, &fixture.tls).await;
+        let file = fixture.lists.file("list0");
+        let mut bytes = fs::read(&file).unwrap();
+        let end = bytes.len();
+        bytes[end - 8] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        assert!(fixture.lists.compile(&fixture.config, 20).is_none(), "a damaged list was used");
+        assert_eq!(fixture.blocked(), ["a.com", "b.com"], "the previous set");
+        let now = unix_seconds();
+        assert!(fixture.lists.due(&fixture.config, now).is_empty(), "downloaded again at once");
+        let later = fixture.lists.due(&fixture.config, now + FIRST_RETRY + 5);
+        assert_eq!(later.iter().map(|list| &list.id).collect::<Vec<_>>(), ["list0"]);
+        fixture.lists.request_update(Some("list0".into()));
+        assert_eq!(fixture.turn_in_memory(30).await, ["list0"]);
+        assert_eq!((fixture.texts(), fixture.blocked()), (0, vec!["b.com", "c.com"]));
     }
 
     #[tokio::test]

@@ -56,8 +56,9 @@ runtime switches, a minimal OpenWrt build, configurable limits, and an enrollmen
 - **Downloaded lists** stay on disk as gzip, with the bytes that the server sent.
   The checksum of gzip also finds damage. A list that comes uncompressed is compressed with the fastest level.
 - **On a RAM disk, no downloaded list stays**, unless the proxy is on, which reads rules of its own from it. There the text
-  would take more memory than everything else together. Lists are downloaded and compiled one by one, and the text goes
-  before the new set is written. The next set takes all other lists from the one in use. The price is a download when a
+  would take more memory than everything else together. Lists are downloaded and compiled one by one. The text
+  goes while it is read and the hashes go while they are written, unless the set could exceed `limits.lists`. The next set
+  takes all other lists from the one in use. The price is a download when a
   list is enabled again, changes between block and allow, or after an update of Tipiti that reads lists differently; until
   then the previous set stays, or the list is missing.
 - **The query log on disk** (`queries-*.blocks`) has the same blocks, each with its length and a checksum. Every write is a

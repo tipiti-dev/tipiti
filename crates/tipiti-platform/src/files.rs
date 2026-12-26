@@ -68,6 +68,21 @@ pub fn is_in_memory(path: &Path) -> bool {
     }
 }
 
+/// Gives back the space of the first bytes of a file, which then read as zeros.
+/// Does nothing where the system cannot do that.
+pub fn release_start(file: &File, bytes: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(length) = libc::off64_t::try_from(bytes) else { return };
+        let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        // SAFETY: the call has no preconditions, and a refusal changes nothing.
+        unsafe { libc::fallocate64(file.as_raw_fd(), mode, 0, length) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, bytes);
+}
+
 /// Creates a directory that, on Unix, only its owner may enter.
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
@@ -89,6 +104,19 @@ mod tests {
         assert!(is_in_memory(Path::new("/dev/shm")), "/dev/shm is a RAM disk");
         assert!(!is_in_memory(Path::new("/proc")), "/proc is none");
         assert!(!is_in_memory(Path::new("/does/not/exist")));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_start_of_a_file_can_be_released() {
+        use std::os::unix::fs::MetadataExt;
+        let path = Path::new("/dev/shm").join(format!("tipiti-release-{}", std::process::id()));
+        fs::write(&path, vec![7; 1 << 20]).unwrap();
+        let file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        release_start(&file, 3 << 18);
+        let left = file.metadata().unwrap();
+        assert_eq!((left.len(), left.blocks() * 512), (1 << 20, 1 << 18), "size and space in memory");
     }
 
     #[test]

@@ -179,7 +179,7 @@ value = "192.168.1.3"
 List URLs are `https://`, `http://` or a file path. `kind = "allow"` makes a list of exceptions. A download that fails, is
 damaged or exceeds `limits.list_download` leaves the previous version active and shows a warning. A saved list that lost its
 end, for example in a power loss, is downloaded again at the next start or change. Removing a list deletes its file; a
-disabled list keeps it.
+disabled list keeps it, except on a RAM disk.
 
 The most specific source decides: the policy's own domains, then `filter.rules`, then the lists.
 
