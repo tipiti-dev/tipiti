@@ -150,11 +150,12 @@ pub fn keep_alive(stream: &TcpStream) {
 
 /// Ends a connection whose peer confirms nothing for `timeout` although data is
 /// on the way. Other systems than Linux take minutes, as they decide.
-pub fn give_up_after(stream: &TcpStream, timeout: Duration) {
+pub fn give_up_after<'s>(stream: impl Into<socket2::SockRef<'s>>, timeout: Duration) {
+    let socket = stream.into();
     #[cfg(target_os = "linux")]
-    let _ = socket2::SockRef::from(stream).set_tcp_user_timeout(Some(timeout));
+    let _ = socket.set_tcp_user_timeout(Some(timeout));
     #[cfg(not(target_os = "linux"))]
-    let _ = (stream, timeout);
+    let _ = (socket, timeout);
 }
 
 /// Raises the number of files and connections this process may have open to
@@ -215,12 +216,12 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_peer_that_confirms_nothing_is_given_up() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        give_up_after(&stream, IDLE);
-        assert_eq!(socket2::SockRef::from(&stream).tcp_user_timeout().unwrap(), Some(IDLE));
+    #[test]
+    fn a_peer_that_confirms_nothing_is_given_up() {
+        // Without a port, which another test may have just found to be free.
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        give_up_after(&socket, IDLE);
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(IDLE));
     }
 
     #[tokio::test(start_paused = true)]
