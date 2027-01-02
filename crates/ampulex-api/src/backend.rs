@@ -65,6 +65,7 @@ pub trait Backend: Send + Sync + 'static {
     fn raw_config(&self) -> RawConfig;
     fn put_config(&self, document: ConfigDocument) -> impl Future<Output = ApiResult<Applied>> + Send;
     fn put_raw_config(&self, raw: RawConfig) -> impl Future<Output = ApiResult<Applied>> + Send;
+    fn check_config(&self, text: ConfigText) -> impl Future<Output = ApiResult<CheckedConfig>> + Send;
     fn reload_config(&self) -> impl Future<Output = ApiResult<Applied>> + Send;
 
     fn upstreams(&self) -> Vec<UpstreamStatus>;

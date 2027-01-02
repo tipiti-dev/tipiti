@@ -1,6 +1,7 @@
 //! The TOML file: loading, validation, and edits that keep comments.
 
-use ampulex_protocol::{Config, config::ConfigIssue};
+pub use ampulex_protocol::api::NamedFile;
+use ampulex_protocol::{Config, config::ConfigIssue, net::is_web_address};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -56,6 +57,33 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         issues if issues.is_empty() => Ok(config),
         issues => Err(ConfigError::Invalid(issues)),
     }
+}
+
+/// The files that the settings name, which belong to the user.
+pub fn named_files(config: &Config) -> Vec<NamedFile> {
+    let (panel, encrypted) = (&config.panel, &config.dns.encrypted);
+    let single = [
+        ("panel.cert", &panel.cert),
+        ("panel.key", &panel.key),
+        ("dns.encrypted.cert", &encrypted.cert),
+        ("dns.encrypted.key", &encrypted.key),
+    ];
+    let single = single.into_iter().filter(|(_, file)| !file.is_empty());
+    let single = single.map(|(path, file)| NamedFile { path: path.into(), file: file.clone() });
+    let authorities = config.server.extra_authorities.iter().enumerate();
+    let authorities = authorities
+        .map(|(n, file)| NamedFile { path: format!("server.extra_authorities.{n}"), file: file.clone() });
+    let lists = config.filter.list.iter().enumerate().filter(|(_, list)| !is_web_address(&list.url));
+    let lists =
+        lists.map(|(n, list)| NamedFile { path: format!("filter.list.{n}.url"), file: list.url.clone() });
+    single.chain(authorities).chain(lists).collect()
+}
+
+/// Those of them that are not here, or that this account cannot read.
+pub fn missing_files(config: &Config) -> Vec<NamedFile> {
+    // Not opened unless it is a file: a pipe would wait for its writer.
+    let is_here = |file: &str| Path::new(file).is_file() && std::fs::File::open(file).is_ok();
+    named_files(config).into_iter().filter(|named| !is_here(&named.file)).collect()
 }
 
 /// The current file content with its meaning.
@@ -479,6 +507,33 @@ dns_cache = "2MiB"
             matches!(document.with_config(config), Err(ConfigError::Invalid(issues)) if issues.len() == 1)
         );
         assert!(matches!(parse("[dns]\nport = \"x\""), Err(ConfigError::Parse(e)) if e.contains("port")));
+    }
+
+    #[test]
+    fn files_that_the_settings_name_are_found_and_missed() {
+        let here = std::env::temp_dir().join(format!("ampulexd-named-{}.txt", std::process::id()));
+        std::fs::write(&here, "x").unwrap();
+        let here = here.display().to_string();
+        let gone = format!("{here}.gone");
+        let mut config = Config::default();
+        assert_eq!(missing_files(&config), [], "the defaults need no files");
+        (config.panel.cert, config.panel.key) = (here.clone(), gone.clone());
+        (config.dns.encrypted.cert, config.dns.encrypted.key) = (gone.clone(), here.clone());
+        config.server.extra_authorities = vec![here.clone(), gone.clone()];
+        // The first list stays the one of the defaults, which is downloaded.
+        for url in [&gone, &here] {
+            config.filter.list.push(ListConfig { url: url.clone(), ..config.filter.list[0].clone() });
+        }
+        let count = config.filter.list.len();
+        let paths = |files: Vec<NamedFile>| files.into_iter().map(|named| named.path).collect::<Vec<_>>();
+        let (gone_list, here_list) =
+            (format!("filter.list.{}.url", count - 2), format!("filter.list.{}.url", count - 1));
+        let missing = ["panel.key", "dns.encrypted.cert", "server.extra_authorities.1", &gone_list];
+        assert_eq!(paths(missing_files(&config)), missing);
+        let mut named = paths(named_files(&config));
+        named.retain(|path| !missing.contains(&path.as_str()));
+        assert_eq!(named, ["panel.cert", "dns.encrypted.key", "server.extra_authorities.0", &here_list]);
+        std::fs::remove_file(here).unwrap();
     }
 
     #[test]

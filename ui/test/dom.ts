@@ -187,3 +187,15 @@ export function confirms(page: { window: Window }, agree: boolean) {
   });
   return questions;
 }
+
+/** Chooses a file, as the dialog of the browser does. */
+export async function upload(page: { root: HTMLElement }, file: File) {
+  const input = find<HTMLInputElement>(page.root, 'input[type="file"]');
+  Object.defineProperty(input, 'files', { value: [file], configurable: true });
+  await act(async () => void input.dispatchEvent(new Event('change', { bubbles: true })));
+  // Reading it takes longer than a microtask, and the clock of the page stands still.
+  await act(async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+  await settle();
+}

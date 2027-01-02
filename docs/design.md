@@ -18,7 +18,7 @@ The pictures are from 2027-01-01 and show a demo network. Replace those that a c
 2. **Nothing is lost or changed without a word.** Edits survive other pages, a new login and live updates. Removing a
    policy that devices use, or the first pool, asks first.
 3. **Plain words.** A page says what a setting does for a device, and names a list or policy instead of its id.
-4. **It fits a router.** The panel is 43 KB compressed and asks the daemon only for what is on the screen.
+4. **It fits a router.** The panel is 46 KB compressed and asks the daemon only for what is on the screen.
 5. **It works without the internet**, with nothing from another server: no fonts, scripts, icons or pictures.
 
 ## Pages
@@ -125,6 +125,8 @@ into effect is in the bar after the save.
 - Edits typed while a save is under way stay. When someone else changed the configuration, the bar offers to load it
   again instead of overwriting it.
 - Leaving the site or reading the file again asks first when edits would be lost.
+- An uploaded file opens in the editor of the file, with a list of what it changes above it. A file that is refused can be
+  corrected there.
 - The buttons of an entry in the query log, such as "Always allow", save their one change at once and leave unsaved
   edits alone.
 
@@ -215,6 +217,8 @@ into effect is in the bar after the save.
 
 - The link that the daemon prints contains the setup token, so the form does not ask for it. Without that link, or when
   the token is refused, it does and says where to find it on each system.
+- "Restore from a file" is a link below the button, so that it does not slow down a new user. The password comes first even
+  then. Afterwards, the settings page shows what the file changes, and nothing is used before it is saved.
 - Until the first query arrives, the overview has the steps for the router with the address to enter, and what to look at
   when nothing arrives. It then names the first device, and the steps go with "Done" or another visit.
 - The enrollment page is for the device that gets the certificate, often a phone. It begins with what the certificate
@@ -237,7 +241,7 @@ into effect is in the bar after the save.
   in `crates/ampulex-api/src/server.rs`). Vite therefore embeds no files. Other sites cannot show the panel in a frame.
 - The Vite server does not send that policy. Try a change with the daemon before a release. A daemon with a panel built
   in ignores `--panel`, so build it without `ui/dist` for that.
-- Before you add a dependency to the panel, compare its compressed size with 43 KB, and see rule 6 in
+- Before you add a dependency to the panel, compare its compressed size with 46 KB, and see rule 6 in
   [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## What is missing
@@ -255,6 +259,7 @@ into effect is in the bar after the save.
 | `tailscale.tsx` | The switch for devices on Tailscale |
 | `lead.ts` | Leads to a field or a new entry, and Ctrl+S |
 | `store.ts` | The draft, saving, polling |
+| `transfer.ts` | Settings as a file, and what one would change |
 | `chart.tsx`, `icons.tsx` | The chart and the icons, drawn as SVG |
 | `sources.tsx`, `format.ts`, `options.ts` | Words for rules, numbers and choices |
 

@@ -117,6 +117,21 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace(path, bytes, true)
 }
 
+/// Creates a file that only this account may read, wherever it is. On Windows,
+/// administrators and the system may too.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    return crate::access::create_private_file(path);
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(path)
+    }
+}
+
 /// Whether files at a path take memory instead of space on a disk.
 pub fn is_in_memory(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
@@ -390,6 +405,38 @@ mod tests {
             }
             assert!(path.is_dir() || fs::read(path).unwrap() == b"secret", "the owner can read {path:?}");
         }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Such as a backup that somebody writes to the root of a drive.
+    #[test]
+    fn a_private_file_is_one_in_a_directory_of_everybody_too() {
+        let directory = scratch("private-file");
+        #[cfg(windows)]
+        {
+            let icacls = std::process::Command::new("icacls")
+                .arg(&directory)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)(RX)"])
+                .output()
+                .unwrap();
+            assert!(icacls.status.success(), "{icacls:?}");
+        }
+        let path = directory.join("ampulex.backup");
+        create_private_file(&path).unwrap().write_all(b"secret").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"secret", "the owner can read it");
+        #[cfg(windows)]
+        {
+            let list = crate::access::sddl(&path).unwrap();
+            assert!(!list.contains(";;;WD)"), "{list} | expected: nothing for everyone");
+            assert_eq!(list.matches('(').count(), 3, "{list} | expected: system, administrators and owner");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let again = create_private_file(&path).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists, "a file that is there stays as it is");
         fs::remove_dir_all(directory).unwrap();
     }
 

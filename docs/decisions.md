@@ -7,7 +7,7 @@
 | `hickory` for DNS | Own message parser and transports on `rustls`, `h2` and `quinn` | The core forwards messages almost unchanged. A cached or blocked answer needs no allocation, and memory stays far below the budget. The parser is tested with mutated messages. |
 | `rama` for the proxy | `hyper` and `tokio-rustls` | Both are needed anyway for the API and upstreams. |
 | `axum`, `rust-embed` | `hyper` with a route table | The table also generates the OpenAPI description. |
-| React | Preact 11 | Same programming model at a fraction of the size: the whole panel is 43 KB compressed. |
+| React | Preact 11 | Same programming model at a fraction of the size: the whole panel is 46 KB compressed. |
 | SQLite for logs | Encoded blocks in segments | Appends and deletes whole files; reads only on request. No C library, no write amplification on flash. |
 | `ring` | `aws-lc-rs` | rustls prefers it, and it supports post-quantum key exchange. Costs about 1 MB. |
 | TPROXY | `redirect` in nftables | One table and no policy routing, so there is less to clean up. The original address comes from connection tracking. |
@@ -57,6 +57,12 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   The same holds with Ampulex's own encrypted DNS turned on. A client that follows such a designation checks that the
   certificate covers the address it asked, and public authorities issue none for private addresses, so devices are given
   the name by hand.
+- **A backup** is made by a command of its own and not by the panel, because the process that serves the panel must not read
+  the key of the CA. Started as root, the command takes the rights of the account that owns a directory while it reads or
+  writes there, so links that a compromised process left there lead nowhere new. It takes every file that it does not know to
+  be made again, so a new feature cannot be forgotten. Ampulex does not encrypt the file, because `age` and GPG do that
+  well, and makes none by itself. The archive is `tar` in gzip, written by 200 lines instead of a dependency.
+  Builds for routers leave the commands out: they take about 110 KB there, and `tar` copies the one directory that matters.
 - **Encrypted DNS** shares the connection limits of plain DNS over TCP, and a connection over HTTPS has at most 32 streams
   and 256 KiB of answers that its client has not taken. One that leaves an answer for 10 seconds is closed. A connection
   costs a token of the rate limit before the TLS handshake, which can need a signature.

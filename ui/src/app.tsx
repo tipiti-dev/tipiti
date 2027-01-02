@@ -20,7 +20,8 @@ import { ProxyPage } from './pages/proxy.tsx';
 import { Queries } from './pages/queries.tsx';
 import { Settings } from './pages/settings.tsx';
 import { store, useStore } from './store.ts';
-import { Action } from './ui.tsx';
+import { readSettings, type SettingsFile } from './transfer.ts';
+import { Action, ChooseFile } from './ui.tsx';
 
 export interface PageProps {
   capabilities: Capabilities;
@@ -271,6 +272,7 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
   const [password, setPassword] = useState('');
   const [repeated, setRepeated] = useState('');
   const [profile, setProfile] = useState<Profile | ''>('');
+  const [settings, setSettings] = useState<SettingsFile | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -283,12 +285,22 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
     setBusy(true);
     try {
       if (setup) {
-        const warning = await startSession('/setup', { token, password, ...(profile ? { profile } : {}) });
+        // A file has limits of its own.
+        const limits = profile && !settings ? { profile } : {};
+        const warning = await startSession('/setup', { token, password, ...limits });
         // The save bar shows it.
         if (warning) store.warnings = [`The password is set, but ${warning}`];
       } else await startSession('/login', { password });
-      if (location.hash.startsWith('#setup')) location.hash = '#overview';
+      if (settings) location.hash = '#settings/file';
+      else if (location.hash.startsWith('#setup')) location.hash = '#overview';
       await onDone();
+      // Opens it there. This form is gone by now, so the save bar has the error.
+      if (settings)
+        await store.reviewFile(settings).catch((failure) => {
+          store.warn(`${settings.name} was not opened: ${messageOf(failure)}`);
+        });
+      // The cards above it have grown since the page was opened.
+      if (settings) document.getElementById('settings/file')?.scrollIntoView();
     } catch (failure) {
       setError(messageOf(failure));
       setAsksToken(true);
@@ -345,15 +357,17 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
                 onInput={(e) => setRepeated(e.currentTarget.value)}
               />
             </label>
-            <label>
-              Memory use
-              <select value={profile} onChange={(e) => setProfile(e.currentTarget.value as Profile | '')}>
-                <option value="">Keep the current limits</option>
-                <option value="minimal">Minimal: routers with little memory</option>
-                <option value="standard">Standard: most homes</option>
-                <option value="full">Full: larger cache and a query log on disk</option>
-              </select>
-            </label>
+            {!settings && (
+              <label>
+                Memory use
+                <select value={profile} onChange={(e) => setProfile(e.currentTarget.value as Profile | '')}>
+                  <option value="">Keep the current limits</option>
+                  <option value="minimal">Minimal: routers with little memory</option>
+                  <option value="standard">Standard: most homes</option>
+                  <option value="full">Full: larger cache and a query log on disk</option>
+                </select>
+              </label>
+            )}
           </>
         )}
         {error && (
@@ -364,6 +378,23 @@ function Gate({ info, onDone }: { info: Info; onDone: () => Promise<void> }) {
         <button type="submit" class="primary" disabled={busy}>
           {setup ? 'Set password' : 'Log in'}
         </button>
+        {setup && settings && (
+          <p class="help" role="status">
+            Next, the panel shows what {settings.name} changes.{' '}
+            <button type="button" class="link" onClick={() => setSettings(null)}>
+              Do not use it
+            </button>
+          </p>
+        )}
+        {setup && !settings && (
+          <ChooseFile
+            accept=".toml"
+            kind="link"
+            run={async (chosen) => setSettings(await readSettings(chosen))}
+          >
+            Restore from a file
+          </ChooseFile>
+        )}
       </form>
     </main>
   );
