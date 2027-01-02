@@ -13,19 +13,15 @@ almost every measurement.
 The [releases](https://github.com/ampulex-dev/ampulex/releases) have programs for Linux on x86-64 and ARM64 and for Windows.
 Until the first one is published, [build Ampulex yourself](#build).
 
-**Linux with systemd**: extract the archive, then in its directory:
+**Linux with systemd**
 
 ```sh
-sudo ./install.sh
-sudo journalctl -u ampulexd | grep setup
+curl -fsSL https://raw.githubusercontent.com/ampulex-dev/ampulex/main/packaging/get.sh | sudo sh
 ```
 
-If the machine has a firewall, let the network reach DNS and the panel. With firewalld, as on Fedora:
-
-```sh
-sudo firewall-cmd --permanent --add-service=dns --add-port=8053/tcp
-sudo firewall-cmd --reload
-```
+[This script](packaging/get.sh) downloads the newest release, compares its checksum and runs the installer in it, which
+prints the address for the setup and, if a firewall is in the way, the commands that open it. Run it again to upgrade.
+To do the same by hand, extract the archive and run `sudo ./install.sh` in its directory.
 
 **Docker**
 
@@ -37,6 +33,8 @@ docker logs ampulex
 ```
 
 Until the first stable release, add the version of a candidate to the image, such as `:0.1.0-rc.1`.
+
+Or with [`compose.yaml`](packaging/compose.yaml) in the current directory: `docker compose up -d`.
 
 If port 53 is already in use, as on Ubuntu and Fedora, where systemd-resolved listens on 127.0.0.53, publish it on the
 address of the server only: `-p 192.168.1.2:53:53/udp -p 192.168.1.2:53:53/tcp`.
@@ -54,7 +52,7 @@ To only try it, run `ampulexd.exe` in a terminal. Configuration and data are in 
 
 To check a download, `gh attestation verify <file> --repo ampulex-dev/ampulex` shows that this repository built it.
 
-The daemon prints an address with a one-time token. Open it, choose a password, and point your router's DHCP settings or a
+The installer or the daemon prints an address with a one-time token. Open it, choose a password, and point your router's DHCP settings or a
 device at the server's address. The panel's certificate is self-signed, so browsers warn once.
 
 ## What it does
