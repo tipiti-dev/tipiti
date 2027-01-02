@@ -206,7 +206,8 @@ const COUNTED = new Set(['limits.tcp_connections', 'limits.inflight', 'proxy.max
 /**
  * The addresses of this server that devices can use for DNS, and the port.
  * A container only knows its wildcard address, so the address that reaches the
- * panel counts first.
+ * panel counts first. Otherwise the daemon names the best one first, and the
+ * others are often bridges for containers.
  */
 export function dnsServer(listeners: ListenerStatus[], hostname: string) {
   const dns = listeners.filter((l) => l.service === 'DNS (UDP)' && !l.error);
@@ -221,7 +222,10 @@ export function dnsServer(listeners: ListenerStatus[], hostname: string) {
   const addresses =
     isAddress && !isLoopback(own) && reaches
       ? [own]
-      : split.map(({ host }) => host).filter((h) => !isWildcard(h) && !isLoopback(h) && !/^fe80:/i.test(h));
+      : split
+          .map(({ host }) => host)
+          .filter((h) => !isWildcard(h) && !isLoopback(h) && !/^fe80:/i.test(h))
+          .slice(0, 1);
   return { addresses, port: split[0]?.port ?? 53 };
 }
 
