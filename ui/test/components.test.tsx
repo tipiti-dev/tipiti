@@ -13,12 +13,13 @@ import { listen, post, Reachability } from '../src/api.ts';
 import { App, SaveBar } from '../src/app.tsx';
 import { Bind } from '../src/bind.tsx';
 import { Lines, Num, Size } from '../src/fields.tsx';
+import { dnsServer } from '../src/first.tsx';
 import { clock, moment } from '../src/format.ts';
 import { showSetting } from '../src/lead.ts';
 import { Devices } from '../src/pages/devices.tsx';
 import { Dns } from '../src/pages/dns.tsx';
 import { Filters } from '../src/pages/filters.tsx';
-import { dnsServer, Overview } from '../src/pages/overview.tsx';
+import { Overview } from '../src/pages/overview.tsx';
 import { ProxyPage } from '../src/pages/proxy.tsx';
 import { Queries } from '../src/pages/queries.tsx';
 import { Settings } from '../src/pages/settings.tsx';
@@ -2471,9 +2472,36 @@ describe('work that is not needed', () => {
       await act(() => FakeEventSource.opened.at(-1)?.send('status', idle));
       await settle(1000);
       expect(page.root.textContent).toContain('Blocking is on');
-      expect(page.root.textContent?.includes('No queries yet')).toBe(queries === 0);
+      expect(page.root.textContent?.includes('Let your devices use Ampulex')).toBe(queries === 0);
       await show(page, <p />);
     }
+  });
+
+  test('the first steps say when a device uses this server', async () => {
+    const quiet = { ...status, counters: { ...status.counters, queries: 0 } };
+    const stats = {
+      bucket_seconds: 60,
+      buckets: [],
+      top_blocked: [],
+      top_domains: [],
+      top_clients: [],
+      top_lists: [],
+    };
+    const seen = [client('127.0.0.1', 'server')];
+    page.daemon.on('GET /stats', () => stats);
+    page.daemon.on('GET /devices', () => [...seen]);
+    await show(page, <Overview />);
+    await act(() => FakeEventSource.opened.at(-1)?.send('status', quiet));
+    await settle(3000);
+    expect(page.root.textContent).toContain('Waiting for the first query');
+    // Its queries end the quiet time, but not the card.
+    seen.push(client('10.0.0.2', 'desk'));
+    await act(() => FakeEventSource.opened.at(-1)?.send('status', status));
+    await settle(3000);
+    expect(page.root.textContent).toContain('desk (10.0.0.2) asked its first queries');
+    expect(page.root.textContent).not.toContain('Waiting for');
+    await click(button(page.root, 'Done'));
+    expect(page.root.textContent).not.toContain('asked its first');
   });
 
   test('the overview names what blocked and keeps the colors of the chart', async () => {

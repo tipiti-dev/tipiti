@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import type { Count, ListenerStatus, Stats, Status } from '../api.gen.ts';
+import type { Count, Stats, Status } from '../api.gen.ts';
 import { get, listen, post, whileVisible } from '../api.ts';
 import { QueryChart } from '../chart.tsx';
-import { bytes, compact, duration, isLoopback, milliseconds, number, percent, queries } from '../format.ts';
+import { FirstSteps } from '../first.tsx';
+import { bytes, compact, duration, milliseconds, number, percent, queries } from '../format.ts';
 import { sourceTitle } from '../sources.tsx';
 import { useClientNames, usePolling } from '../store.ts';
 import { Action, Badge, Card, Empty, Meter, PauseButtons } from '../ui.tsx';
@@ -62,6 +63,13 @@ export function Overview() {
       ),
     [stats, names],
   );
+  const [helps, setHelps] = useState(false);
+  // The counters start anew with the daemon, the restored chart does not. Once
+  // shown, the steps stay to say that they worked.
+  const isUnused = status?.counters.queries === 0 && !!stats?.buckets.every((bucket) => bucket.queries === 0);
+  useEffect(() => {
+    if (isUnused) setHelps(true);
+  }, [isUnused]);
   if (!status) return null;
   const { counters, memory } = status;
   const pause = (seconds: number) => async () => {
@@ -110,10 +118,7 @@ export function Overview() {
         </section>
       )}
 
-      {/* The counters start anew with the daemon, the restored chart does not. */}
-      {counters.queries === 0 && stats?.buckets.every((bucket) => bucket.queries === 0) && (
-        <FirstSteps listeners={status.listeners} />
-      )}
+      {helps && <FirstSteps listeners={status.listeners} onDone={() => setHelps(false)} />}
 
       <dl class="tiles">
         <Tile label="Queries" value={compact(counters.queries)} detail="since the start" />
@@ -202,47 +207,6 @@ const LIMIT_NAMES: Record<string, string> = {
   'proxy.max_connections': 'Proxy connections',
 };
 const COUNTED = new Set(['limits.tcp_connections', 'limits.inflight', 'proxy.max_connections']);
-
-/**
- * The addresses of this server that devices can use for DNS, and the port.
- * A container only knows its wildcard address, so the address that reaches the
- * panel counts first. Otherwise the daemon names the best one first, and the
- * others are often bridges for containers.
- */
-export function dnsServer(listeners: ListenerStatus[], hostname: string) {
-  const dns = listeners.filter((l) => l.service === 'DNS (UDP)' && !l.error);
-  const split = dns.map(({ address }) => {
-    const colon = address.lastIndexOf(':');
-    return { host: address.slice(0, colon).replace(/^\[|\]$/g, ''), port: Number(address.slice(colon + 1)) };
-  });
-  const own = hostname.replace(/^\[|\]$/g, '');
-  const isAddress = own.includes(':') || /^\d+(\.\d+){3}$/.test(own);
-  const isWildcard = (host: string) => host === '0.0.0.0' || host === '::';
-  const reaches = split.some(({ host }) => host === own || isWildcard(host));
-  const addresses =
-    isAddress && !isLoopback(own) && reaches
-      ? [own]
-      : split
-          .map(({ host }) => host)
-          .filter((h) => !isWildcard(h) && !isLoopback(h) && !/^fe80:/i.test(h))
-          .slice(0, 1);
-  return { addresses, port: split[0]?.port ?? 53 };
-}
-
-/** What to do while no device asks yet. */
-function FirstSteps({ listeners }: { listeners: ListenerStatus[] }) {
-  const { addresses, port } = dnsServer(listeners, location.hostname);
-  return (
-    <Card title="No queries yet">
-      <p>
-        Devices are filtered once they use this server for DNS. Set it as the DNS server in the DHCP settings
-        of your router, or on a single device. Its address is{' '}
-        {addresses.length === 0 ? 'the IP address of this machine' : <code>{addresses.join(' or ')}</code>}
-        {port === 53 ? '.' : `, port ${port}. Most devices can only use port 53.`}
-      </p>
-    </Card>
-  );
-}
 
 function Tile(props: { label: string; value: string; detail: string }) {
   return (
