@@ -1,0 +1,28 @@
+# Starts Ampulex with "docker compose up -d". The setup address is then in
+# "docker compose logs". Update with "docker compose pull" and "up -d" again.
+name: ampulex
+services:
+  ampulex:
+    # Until the first stable release, this needs the version of a candidate,
+    # such as :0.1.0-rc.1
+    image: ghcr.io/ampulex-dev/ampulex
+    container_name: ampulex
+    restart: unless-stopped
+    ports:
+      # If port 53 is in use on this server, as on Ubuntu and Fedora, put the
+      # address of the server before these two: "192.168.1.2:53:53/udp"
+      - "53:53/udp"
+      - "53:53/tcp"
+      - "8053:8053" # Panel
+      # Only for the proxy, which is off by default.
+      - "8080-8082:8080-8082"
+      # Only for encrypted DNS, which is off by default.
+      # - "853:853"
+      # - "443:443"
+    volumes:
+      - config:/etc/ampulex
+      - data:/var/lib
+volumes:
+  # The same names as in the command of the README.
+  config: { name: ampulex-config }
+  data: { name: ampulex-data }

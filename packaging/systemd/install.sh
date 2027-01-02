@@ -23,7 +23,7 @@ fi
 
 programs=${1:-$here}
 for program in ampulexd ampulex; do
-    [ -x "$programs/$program" ] || { echo "install.sh: $programs/$program is missing | usage: install.sh [directory with ampulexd and ampulex | --uninstall]" >&2; exit 1; }
+    [ -f "$programs/$program" ] || { echo "install.sh: $programs/$program is missing | usage: install.sh [directory with ampulexd and ampulex | --uninstall]" >&2; exit 1; }
 done
 install -Dm644 "$here/ampulex.sysusers" /etc/sysusers.d/ampulex.conf
 systemd-sysusers ampulex.conf
@@ -45,4 +45,31 @@ until systemctl is-active --quiet ampulexd.service && /usr/bin/ampulexd health 2
     fi
     sleep 1
 done
-echo "Ampulex is running. Open the setup address from: journalctl -u ampulexd | grep setup"
+# Without a password, the daemon says where to finish the setup each time it starts.
+link=$(journalctl -u ampulexd -o cat --no-pager \
+    "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value ampulexd.service)" |
+    sed -n 's/^ampulexd: finish the setup at //p' | tail -n 1)
+if [ -n "$link" ]; then
+    echo "Ampulex is running. Finish the setup in a browser:"
+    echo
+    echo "    $link"
+    echo
+    echo "The browser warns about the certificate once, because this server made it itself."
+else
+    echo "Ampulex is running."
+fi
+
+# Only said and not done, because only you know which networks may come in.
+if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    if ! firewall-cmd --query-service=dns >/dev/null 2>&1 || ! firewall-cmd --query-port=8053/tcp >/dev/null 2>&1; then
+        echo "The firewall of this machine keeps other devices out. To let them reach DNS and the panel:"
+        echo "    sudo firewall-cmd --permanent --add-service=dns"
+        echo "    sudo firewall-cmd --permanent --add-port=8053/tcp"
+        echo "    sudo firewall-cmd --reload"
+    fi
+elif command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if ! ufw status | grep -q '^53[ /]' || ! ufw status | grep -q '^8053[ /]'; then
+        echo "The firewall of this machine keeps other devices out. To let them reach DNS and the panel:"
+        echo "    sudo ufw allow 53 && sudo ufw allow 8053/tcp"
+    fi
+fi
