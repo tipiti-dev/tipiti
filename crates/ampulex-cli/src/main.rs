@@ -205,6 +205,7 @@ fn empty_optional(path: &str) -> Option<Value> {
         }
         ["policy", _, "block_mode" | "log_queries" | "youtube" | "pool"] => Some(json!("")),
         ["policy", _, "block_ipv6" | "block_private_relay"] => Some(json!(false)),
+        ["log", "export"] => Some(json!({ "url": "" })),
         ["dns", "pool", _, "upstreams", _, "addresses"] | ["policy", _, "lists"] => Some(json!([])),
         _ => None,
     }
@@ -224,8 +225,11 @@ fn unset(config: &mut Value, path: &str) -> Result<(), String> {
 }
 
 /// The daemon leaves out an optional setting while it is unset. This puts it
-/// there, empty, so that it can be set.
+/// there, empty, so that it can be set. So can what is in an optional table.
 fn add_unset(config: &mut Value, path: &str) {
+    if let Some((table, _)) = path.rsplit_once('.') {
+        add_unset(config, table);
+    }
     let Some(empty) = empty_optional(path) else { return };
     let Some((table, name)) = path.rsplit_once('.') else { return };
     if let Ok(Value::Object(table)) = setting(config, table) {
@@ -424,6 +428,7 @@ mod tests {
             ("policy.0.youtube", "moderate", json!("moderate")),
             ("policy.0.pool", "family", json!("family")),
             ("dns.pool.0.upstreams.0.addresses", "[\"10.0.0.1\"]", json!(["10.0.0.1"])),
+            ("log.export", "{\"url\":\"tcp://10.0.0.1\"}", json!({ "url": "tcp://10.0.0.1" })),
         ] {
             let mut config = serde_json::to_value(&unset_config).unwrap();
             assert!(setting(&mut config, path).is_err(), "{path} is left out while unset");
@@ -435,7 +440,16 @@ mod tests {
             assert_eq!(config, serde_json::to_value(&unset_config).unwrap(), "{path} is unset again");
         }
         let mut config = serde_json::to_value(&unset_config).unwrap();
-        for typo in ["device.0.levle", "device.1.level", "dns.pool.0.fallbak", "devices.0.level"] {
+        assign(&mut config, "log.export.url", "tcp://10.0.0.1").unwrap();
+        assert_eq!(
+            config["log"]["export"],
+            json!({ "url": "tcp://10.0.0.1" }),
+            "a setting in an unset table"
+        );
+        let mut config = serde_json::to_value(&unset_config).unwrap();
+        for typo in
+            ["device.0.levle", "device.1.level", "dns.pool.0.fallbak", "devices.0.level", "log.exprt.url"]
+        {
             let error = assign(&mut config, typo, "inspect").unwrap_err();
             assert_eq!(error, format!("no such setting: {typo:?}"));
             assert_eq!(unset(&mut config, typo).unwrap_err(), format!("no such setting: {typo:?}"));

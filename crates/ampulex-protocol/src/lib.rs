@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod config;
+pub mod log_server;
 pub mod net;
 pub mod paths;
 pub mod routes;

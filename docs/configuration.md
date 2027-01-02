@@ -715,6 +715,64 @@ schedule, at `blocked` or `off`, the counts for the time before would be too low
 
 `log.anonymize` stores the network of a client instead of its address and device.
 
+### Sending it to a log server
+
+Ampulex can send each new entry to a syslog server as well, for example rsyslog, syslog-ng, Vector or Grafana Alloy, which
+pass it on to Loki, Elastic and others:
+
+```toml
+[log.export]
+url = "tls://logs.example.com:6514"
+```
+
+| Address | Protocol | Usual port |
+|---|---|---|
+| `tls://` | RFC 5425. The certificate has to be valid for the name in the address. One of your own authority needs its file in `server.extra_authorities` | 6514 |
+| `tcp://` | RFC 6587 with the length before each message ("octet counting"). Not encrypted | 514 |
+| `udp://` | RFC 5426. Not encrypted, and entries can get lost without a word | 514 |
+
+Everyone on the way can read entries over `tcp://` and `udp://`. Ampulex has no client certificate to show.
+
+The log server gets what the log gets and nothing else: `log.queries`, `log_queries` of policies, `log.exclude`,
+`log.anonymize` and `log.full_urls` count for both. **It has its own rules for how long it keeps entries.** `log.keep_days`
+and clearing the log do not reach it.
+
+A message follows RFC 5424, with facility `daemon`, severity `informational`, the host name of the machine and the program
+`ampulex`. The message ID is `query` for entries of the log, and `test` for the made-up one that **Send a test entry** on the
+Settings page sends. Ignore IDs that you do not know: later versions may send other things. The text is one JSON object:
+
+```
+<30>1 2027-01-02T15:04:05.123456Z router ampulex 812 query - {"id":1798902245123456,"time":1798902245123,"client":"192.168.1.20","device":"TV","domain":"ads.example.com","kind":"A","outcome":"blocked","code":"NOERROR","duration_us":85,"reason":{"lists":["adguard-dns"],"rule":"||ads.example.com^"}}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Different for each entry of an instance, and larger for later ones |
+| `time` | Unix time in milliseconds |
+| `client` | Address, or network with `log.anonymize` |
+| `device` | Name of the configured device. Missing if there is none, or with `log.anonymize` |
+| `domain` | The name, or the address of a connection without one |
+| `kind` | Record type such as `AAAA`, or `TLS` and `HTTP` for connections and requests of the proxy |
+| `outcome` | `forwarded`, `cached`, `stale`, `local`, `blocked`, `failed` or `refused`; for the proxy also `passed` and `inspected` |
+| `code` | Response code of DNS, such as `NXDOMAIN`. Empty for the proxy |
+| `duration_us` | Microseconds until the answer |
+| `upstream` | The server that answered, if one was asked |
+| `reason` | Why it was blocked or allowed: `lists` with their ids, and the `rule`. Missing if nothing decided |
+| `url` | Only for requests that were inspected, with `log.full_urls` |
+
+DNS never waits for the log server. Entries wait in memory, up to 512 KiB or about 1,500 of them; while that is full, new
+ones are dropped and counted. They are not sent later, but the log of Ampulex has them. A lost connection is tried again
+after 1 second, and then after pauses that grow to a minute. The Settings page and the [metrics](#metrics) show the state and
+the number of dropped entries. Syslog has no confirmation, so entries sent just before a connection broke can be lost without
+being counted, or arrive twice with the same `id`. Those that wait are lost when Ampulex stops.
+
+Ampulex finds the server with its own upstream servers, records and routes, and no list can block it. A name below
+`dns.local_names`, such as `logs.lan`, needs a record or a route.
+
+A program can also fetch the log. Create a token on the Settings page that can only read the query log:
+`GET /api/v1/queries` has the entries, newest first, and `GET /api/v1/events?only=query` sends new ones as they come. A
+program that connects again has missed those in between. Such a token sees the names of devices and everything they asked for.
+
 ## Panel access
 
 `panel.tls` is `auto` (HTTPS, and plain HTTP from this machine only), `required`, or `off` behind a reverse proxy that
@@ -769,6 +827,8 @@ configuration file, so it also starts and works while the first is away. The fil
 - An upstream server on the first machine itself, such as `udp://127.0.0.1:54` for the dnsmasq of a router, is asked at the
   address of that machine by the second. It has to accept queries from there. An instance without DNS over QUIC asks the same
   server over TLS.
+- Each instance sends its own entries to the same log server, and the host name in each message tells them apart. An address
+  such as `127.0.0.1` is the machine of each instance itself.
 - Each instance downloads its own lists, and each panel counts only its own queries.
 - The two have to reach each other on a private address: the panel of the first needs `lan` or its address in `panel.bind`,
   and the address of the second in `panel.allow`. This also works with `panel.tls = "off"`, because the connection of a pair
@@ -872,6 +932,7 @@ out for a public one, and `server_name` to a name in the certificate.
 | `ampulex_list_domains`, `ampulex_list_updated_timestamp_seconds`, `ampulex_list_failed` | `list` | Lists that are on. The time is 0 before the first download |
 | `ampulex_limit_used`, `ampulex_limit` | `setting` | Bytes or a number, as in [Limits](#limits) |
 | `ampulex_proxy_connections`, `ampulex_proxy_inspected_total`, `ampulex_proxy_passed_total`, `ampulex_proxy_blocked_total` | | Only with the proxy on |
+| `ampulex_log_export_connected`, `ampulex_log_export_sent_total`, `ampulex_log_export_dropped_total` | | Only with a [log server](#sending-it-to-a-log-server) |
 | `ampulex_resident_memory_bytes`, `ampulex_blocking`, `ampulex_start_time_seconds` | | `ampulex_blocking` is 0 while blocking is off or paused |
 | `ampulex_build_info` | `version` | Always 1 |
 

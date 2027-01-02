@@ -79,9 +79,11 @@ routes! {
     Status Get "/status" private ("") -> ("Status") [] "Counters, listeners, limits and warnings";
     Metrics Get "/metrics" private [Metrics] ("") -> ("") [] "Counters and gauges in the text format of Prometheus";
     Stats Get "/stats" private ("") -> ("Stats") ["minutes"] "Time series and top names";
-    Events Get "/events" private ("") -> ("") ["only"] "Server-sent events: `query` and `status`, or one of them with `only`";
-    Queries Get "/queries" private ("") -> ("QueryPage") ["limit", "before", "search", "client", "outcome"] "Query log, newest first";
+    Events Get "/events" private [Log] ("") -> ("") ["only"] "Server-sent events: `query` and `status`, or one of them with `only`. A token with the scope `log` needs `only=query`";
+    Queries Get "/queries" private [Log] ("") -> ("QueryPage") ["limit", "before", "search", "client", "outcome"] "Query log, newest first";
     ClearQueries Delete "/queries" private ("") -> ("Empty") [] "Delete the query log";
+    LogExport Get "/log/export" private ("") -> ("LogExportStatus") [] "How sending the query log to a log server goes";
+    TestLogExport Post "/log/export/test" private ("LogExportTest") -> ("LogExportTestResult") [] "Send a made-up entry to a log server";
     GetConfig Get "/config" private ("") -> ("ConfigDocument") [] "Whole configuration";
     PutConfig Put "/config" private ("ConfigDocument") -> ("Applied") [] "Validate, apply and save the configuration";
     GetRawConfig Get "/config/raw" private ("") -> ("RawConfig") [] "Configuration file as text";
@@ -171,6 +173,7 @@ mod tests {
         let private = || ROUTES.iter().filter(|route| !route.public);
         let admitted = |scope| private().filter(|r| r.admits(scope)).map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(admitted(TokenScope::Metrics), [RouteId::Metrics]);
+        assert_eq!(admitted(TokenScope::Log), [RouteId::Events, RouteId::Queries]);
         assert_eq!(admitted(TokenScope::Pair), [RouteId::LeavePair, RouteId::SyncPair, RouteId::CertifyPair]);
         assert!(private().all(|route| route.admits(TokenScope::Full)), "a full token reaches every route");
     }

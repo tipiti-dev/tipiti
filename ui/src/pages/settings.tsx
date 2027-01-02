@@ -5,6 +5,7 @@ import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
 import { isSaveShortcut } from '../lead.ts';
+import { LogServer } from '../log-server.tsx';
 import { LOG_MODES, PREFERRED, TOKEN_SCOPES } from '../options.ts';
 import { Pairing } from '../pairing.tsx';
 import { store, usePolling, useStore } from '../store.ts';
@@ -14,6 +15,7 @@ const SECTIONS: [id: string, label: string][] = [
   ['settings/panel', 'Control panel'],
   ['settings/limits', 'Limits'],
   ['settings/privacy', 'Privacy'],
+  ['settings/log-server', 'Log server'],
   ['settings/rebinding', 'DNS rebinding'],
   ['settings/authorities', 'Authorities'],
   ['settings/password', 'Password'],
@@ -100,6 +102,16 @@ export function Settings() {
           help="URLs can contain private information. Normally only the domain is kept."
         />
       </Card>
+
+      <LogServer>
+        <Text
+          path="log.export.url"
+          table="log.export"
+          label="Address"
+          placeholder="tls://logs.example.com:6514"
+          help="Empty sends nothing. For a certificate of your own authority, add it under Authorities."
+        />
+      </LogServer>
 
       <Card
         title="DNS rebinding"

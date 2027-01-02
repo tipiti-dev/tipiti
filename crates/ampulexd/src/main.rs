@@ -7,6 +7,7 @@ mod config_file;
 mod fetch;
 mod journal;
 mod lists;
+mod log_export;
 mod metrics;
 mod names;
 mod pair;

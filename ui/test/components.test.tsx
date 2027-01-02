@@ -1340,6 +1340,59 @@ test('a token has the scope that was chosen for it, and the list shows it', asyn
   expect(scope.value).toBe('full');
 });
 
+describe('the log server', () => {
+  const card = () => find(page.root, '[id="settings/log-server"]');
+  const address = () => find<HTMLInputElement>(card(), 'input');
+
+  test('is asked about only while there is one, and goes with its address', async () => {
+    emptySettings();
+    await show(page, <Settings />);
+    expect(page.daemon.requests).not.toContain('GET /log/export');
+    expect(card().querySelector('button')).toBeNull();
+    await type(address(), 'tcp://logs.lan');
+    expect(store.draft?.log.export).toEqual({ url: 'tcp://logs.lan' });
+    expect(card().textContent).toContain('Not encrypted');
+    await type(address(), 'tls://logs.lan');
+    expect(card().textContent).not.toContain('Not encrypted');
+    await type(address(), '');
+    expect([store.draft?.log.export, store.dirty]).toEqual([undefined, false]);
+  });
+
+  test('shows its state and what was dropped', async () => {
+    emptySettings();
+    const draft = setPath(config(), 'log.export', { url: 'udp://logs.lan' });
+    Object.assign(store, { saved: draft, draft });
+    let status: object = { state: 'connected', sent: 1200, waiting: 0, dropped: 0 };
+    page.daemon.on('GET /log/export', () => status);
+    await show(page, <Settings />);
+    expect(card().textContent).toContain('Sending 1,200 sent, 0 waiting, 0 dropped');
+    status = { state: 'failed', error: 'connection refused', sent: 1200, waiting: 4, dropped: 3 };
+    await settle(5000);
+    expect(card().textContent).toContain('Not connected 1,200 sent, 4 waiting, 3 dropped');
+    expect(card().textContent).toContain('connection refused');
+  });
+
+  test('gets a test entry, also before the address is saved', async () => {
+    emptySettings();
+    const sent: unknown[] = [];
+    let answer: object = { ok: true, message: '<30>1 the entry' };
+    page.daemon.on('POST /log/export/test', (body) => {
+      sent.push(body);
+      return answer;
+    });
+    await show(page, <Settings />);
+    await type(address(), 'tls://logs.lan');
+    await click(button(card(), 'Send a test entry'));
+    expect(sent).toEqual([{ url: 'tls://logs.lan' }]);
+    expect(card().textContent).toContain('<30>1 the entry');
+    answer = { ok: false, message: '', error: 'cannot resolve logs.lan' };
+    await click(button(card(), 'Send a test entry'));
+    expect(card().textContent).toContain('Failed: cannot resolve logs.lan');
+    await type(address(), 'tls://logs2.lan');
+    expect(card().textContent).not.toContain('Failed');
+  });
+});
+
 test('password managers see the change of the password as a form', async () => {
   emptySettings();
   await show(page, <Settings />);

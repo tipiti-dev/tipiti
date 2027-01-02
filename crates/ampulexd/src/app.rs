@@ -7,6 +7,7 @@ use crate::{
     fetch::{self, Lookup},
     journal::{Journal, unix_micros, unix_seconds},
     lists::Lists,
+    log_export::{self, LogExport},
     metrics::{self, Snapshot},
     names::{self, Names},
     pair::Pairing,
@@ -305,6 +306,7 @@ impl App {
         let panel = Panel::new(app.clone(), app.auth.clone(), Assets::new(app.paths.panel.clone()), rules);
         let _ = app.panel.set(panel);
         app.slots.set_limit(config.limits.tcp_connections);
+        app.export_log(&config);
         let mut services = app.services.lock().await;
         let unbound = app.bind(&mut services, &config).await?;
         drop(services);
@@ -465,6 +467,16 @@ impl App {
         self.trust(trusted);
     }
 
+    /// Sends new entries of the log to the server that `config` names, if any.
+    fn export_log(self: &Arc<Self>, config: &Config) {
+        let server = config.log.export.as_ref().and_then(|export| export.url.parse().ok());
+        self.journal.export_to(server, |server| {
+            let app = self.clone();
+            let roots = move || read(&app.trusted).authorities.roots();
+            LogExport::start(server, ResolverLookup(self.resolver.clone()), roots)
+        });
+    }
+
     /// Binds listeners for `config` and returns the services left without any address.
     async fn bind(&self, services: &mut Services, config: &Config) -> Result<Vec<Unbound>, String> {
         let addresses =
@@ -622,6 +634,7 @@ impl App {
         self.trust(trusted);
         self.slots.set_limit(config.limits.tcp_connections);
         self.journal.configure(config);
+        self.export_log(config);
         let revision = new.revision();
         let restart = config.server.workers != old.config.server.workers;
         let panel = config.panel.clone();
@@ -915,6 +928,7 @@ impl App {
         warnings.extend(self.proxy.warnings(config));
         warnings.extend(read(&self.ignored_rules).iter().cloned());
         warnings.extend(self.journal.disk_problem());
+        warnings.extend(self.journal.export().and_then(|export| export.problem()));
         warnings.extend(self.pairing_warnings(self.started.elapsed()));
         let limits = &config.limits;
         let total = limits.dns_cache.bytes() + limits.lists.bytes() + limits.log_memory.bytes();
@@ -1048,6 +1062,7 @@ impl Backend for App {
             lists: self.lists.status(&config),
             limits: self.limit_uses(&config),
             proxy: (proxy::IS_BUILT && config.proxy.enabled).then(|| self.proxy.status()),
+            log_export: self.log_export(),
             blocking: config.filter.enabled && self.resolver.paused_seconds() == 0,
             resident: memory::resident(None),
             // Not kept from the start, when the clock of a router is often wrong.
@@ -1076,6 +1091,16 @@ impl Backend for App {
         let journal = self.journal.clone();
         let cleared = tokio::task::spawn_blocking(move || journal.clear()).await.map_err(io::Error::other);
         cleared.flatten().map_err(|e| ApiFailure::new(500, format!("cannot delete the log: {e}")))
+    }
+
+    fn log_export(&self) -> LogExportStatus {
+        self.journal.export().map(|export| export.status()).unwrap_or_default()
+    }
+
+    async fn test_log_export(&self, test: LogExportTest) -> ApiResult<LogExportTestResult> {
+        let server = test.url.parse().map_err(|error: String| ApiFailure::new(422, error))?;
+        let roots = &|| read(&self.trusted).authorities.roots();
+        Ok(log_export::test(&server, &ResolverLookup(self.resolver.clone()), roots).await)
     }
 
     fn config(&self) -> ConfigDocument {

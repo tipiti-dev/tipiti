@@ -73,6 +73,8 @@ export function Text(
     type?: 'time';
     /** The id of a `datalist`. */
     list?: string;
+    /** An optional table with nothing but this setting. Without a text, it is removed. */
+    table?: string;
     /** Called when an edit is done, with the text from before it and after it. */
     onCommit?: (before: string, after: string) => void;
   },
@@ -91,7 +93,11 @@ export function Text(
         placeholder={props.placeholder}
         spellcheck={false}
         autocomplete="off"
-        onInput={(e) => store.set(props.path, e.currentTarget.value)}
+        onInput={(e) => {
+          const text = e.currentTarget.value;
+          if (props.table && !text) store.set(props.table, undefined);
+          else store.set(props.path, text);
+        }}
         onFocus={() => {
           before.current = value;
         }}

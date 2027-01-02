@@ -31,7 +31,7 @@ The pictures are from 2027-01-01 and show a demo network. Replace those that a c
 | Devices | Who is on the network, and which policy applies? | |
 | DNS | Where does it listen, and whom does it ask? | Eight, from listening to names |
 | Proxy | Which connections are filtered or inspected? | Five. Hidden in builds without the proxy |
-| Settings | Who may open the panel, how much memory is used, what is kept? | Nine, from the panel to the file |
+| Settings | Who may open the panel, how much memory is used, what is kept? | Ten, from the panel to the file |
 
 - The order follows use: first what is looked at every day, last what is set once. Devices comes after Filters, because
   its policies are what devices use.

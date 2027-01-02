@@ -309,11 +309,45 @@ export interface LogConfig {
   anonymize: boolean;
   /** Domains, with their subdomains, and addresses that never get an entry. */
   exclude: string[];
+  export?: LogExportConfig | null;
   /** Record full URLs of inspected requests. Off unless chosen explicitly. */
   full_urls: boolean;
   /** Days after which entries leave; 0 keeps them until a limit is reached. */
   keep_days: number;
   queries: LogMode;
+}
+
+export interface LogExportConfig {
+  /** A syslog server: `tls://`, `tcp://` or `udp://` with a host and perhaps a port. */
+  url: string;
+}
+
+export type LogExportState = "off" | "connecting" | "connected" | "failed";
+
+/** How sending the query log to the server in `log.export` goes. */
+export interface LogExportStatus {
+  /** Entries given up since then, because too many waited or they could not be sent. */
+  dropped: number;
+  /** Why the last connection failed or ended. */
+  error?: string | null;
+  /** Entries handed to the connection since `log.export` was set or the daemon started. Syslog has no answer that says whether they arrived. */
+  sent: number;
+  state: LogExportState;
+  /** Entries that wait now. */
+  waiting: number;
+}
+
+export interface LogExportTest {
+  /** As in `log.export.url`. It does not have to be saved. */
+  url: string;
+}
+
+export interface LogExportTestResult {
+  error?: string | null;
+  /** The message as it was sent, with the made-up entry. */
+  message: string;
+  /** Whether the entry was sent. Over UDP, nothing tells if anyone listens. */
+  ok: boolean;
 }
 
 export type LogMode = "all" | "blocked" | "off";
@@ -728,7 +762,7 @@ export type Strategy = "hedged" | "strict" | "weighted" | "parallel" | "sticky";
 export type TlsMode = "auto" | "required" | "off";
 
 /** What an API token may do. */
-export type TokenScope = "full" | "metrics" | "pair";
+export type TokenScope = "full" | "metrics" | "log" | "pair";
 
 export interface TransparentConfig {
   enabled: boolean;

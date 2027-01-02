@@ -2,7 +2,9 @@
 //! labels: they would make many series and take the browsing history elsewhere.
 
 use crate::journal::{DURATION_STEPS, DnsTotals, Durations};
-use ampulex_protocol::api::{HealthState, LimitUse, ListStatus, ProxyStatus, UpstreamStatus};
+use ampulex_protocol::api::{
+    HealthState, LimitUse, ListStatus, LogExportState, LogExportStatus, ProxyStatus, UpstreamStatus,
+};
 use std::fmt::{Display, Write as _};
 
 /// What the daemon knows at the moment when somebody asks.
@@ -13,6 +15,8 @@ pub struct Snapshot {
     pub limits: Vec<LimitUse>,
     /// `None` while the proxy is off.
     pub proxy: Option<ProxyStatus>,
+    /// Its state is `Off` without a log server.
+    pub log_export: LogExportStatus,
     pub blocking: bool,
     /// Resident memory in bytes; 0 when unknown.
     pub resident: u64,
@@ -172,6 +176,16 @@ fn write_proxy(text: &mut Text, proxy: &ProxyStatus) {
     }
 }
 
+fn write_log_export(text: &mut Text, export: &LogExportStatus) {
+    let help = "Whether the log server can be reached. Over UDP, whether entries are sent.";
+    let is_connected = export.state == LogExportState::Connected;
+    text.single("ampulex_log_export_connected", "gauge", help, &u8::from(is_connected));
+    let help = "Entries sent to the log server.";
+    text.single("ampulex_log_export_sent_total", "counter", help, &export.sent);
+    let help = "Entries that the log server did not get, because too many waited or sending them failed.";
+    text.single("ampulex_log_export_dropped_total", "counter", help, &export.dropped);
+}
+
 pub fn render(snapshot: &Snapshot) -> String {
     let mut text = Text::default();
     write_dns(&mut text, &snapshot.dns);
@@ -180,6 +194,9 @@ pub fn render(snapshot: &Snapshot) -> String {
     write_limits(&mut text, &snapshot.limits);
     if let Some(proxy) = &snapshot.proxy {
         write_proxy(&mut text, proxy);
+    }
+    if snapshot.log_export.state != LogExportState::Off {
+        write_log_export(&mut text, &snapshot.log_export);
     }
     if snapshot.resident > 0 {
         let help = "Resident memory of the DNS process.";
@@ -242,6 +259,12 @@ mod tests {
             lists: vec![list("ads", true, None), list("old", true, Some("404")), list("off", false, None)],
             limits: vec![LimitUse { path: "limits.inflight".into(), used: 3, limit: 1024 }],
             proxy: Some(ProxyStatus { connections: 2, inspected: 5, ..ProxyStatus::default() }),
+            log_export: LogExportStatus {
+                state: LogExportState::Connected,
+                sent: 8,
+                dropped: 3,
+                ..LogExportStatus::default()
+            },
             blocking: true,
             resident: 1 << 20,
             started: 1_700_000_000,
@@ -294,6 +317,9 @@ mod tests {
             ("ampulex_limit_used{setting=\"limits.inflight\"}", 3.0),
             ("ampulex_limit{setting=\"limits.inflight\"}", 1024.0),
             ("ampulex_proxy_inspected_total", 5.0),
+            ("ampulex_log_export_connected", 1.0),
+            ("ampulex_log_export_sent_total", 8.0),
+            ("ampulex_log_export_dropped_total", 3.0),
             ("ampulex_resident_memory_bytes", 1_048_576.0),
             ("ampulex_blocking", 1.0),
             (concat!("ampulex_build_info{version=\"", env!("CARGO_PKG_VERSION"), "\"}"), 1.0),
@@ -356,7 +382,10 @@ mod tests {
 
     #[test]
     fn what_is_off_or_unknown_is_left_out() {
-        let text = render(&Snapshot { proxy: None, resident: 0, ..snapshot() });
-        assert!(!text.contains("ampulex_proxy_") && !text.contains("ampulex_resident"), "{text}");
+        let log_export = LogExportStatus::default();
+        let text = render(&Snapshot { proxy: None, resident: 0, log_export, ..snapshot() });
+        for name in ["ampulex_proxy_", "ampulex_resident", "ampulex_log_export"] {
+            assert!(!text.contains(name), "expected: nothing about {name} | received: {text}");
+        }
     }
 }

@@ -132,6 +132,11 @@ minimal OpenWrt build, configurable limits, and an enrollment page served by Amp
   half of what `gzip` for each write would take. After a start, the log in memory and the counts of the last day are
   filled from these files while DNS already answers. The counts stay empty if the log lacks queries of any
   device because of `log.queries` or a policy: too low for some devices would look like a quiet day.
+- **The query log goes to other systems over syslog**, because most log servers take it, also through a program in between.
+  Loki and Elastic each want their own format over HTTP. The content is JSON with the field names of the API and written in
+  ASCII, as RFC 5424 wants a byte order mark before other text, which JSON parsers refuse. Entries missed during an outage
+  are only counted: to send them later, Ampulex would have to remember what arrived, and syslog does not say. The minimal
+  build can do this too, as routers have the least room for a log of their own. It adds 57 KB there.
 - **Compiled URL rules** are a memory-mapped file too. `adblock` does not check the offsets in it, and a checksum finds
   damage but no forgery, so the file is only as trustworthy as its place: a directory that only the proxy's user can enter,
   next to the CA key. The key of the file covers the lists, the user's rules, the resources, the included scriptlets and the
