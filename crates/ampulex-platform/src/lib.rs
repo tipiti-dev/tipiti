@@ -23,6 +23,10 @@ pub mod shared_address;
 pub mod shares;
 pub mod udp;
 
+#[cfg(test)]
+#[path = "../../ampulex-proxy/tests/ports/mod.rs"]
+mod test_ports;
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Locks a mutex, also after a panic of someone who held it: one failed task

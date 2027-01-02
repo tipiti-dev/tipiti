@@ -202,14 +202,42 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::activity::{PROBE_AFTER, PROBE_INTERVAL};
+    use crate::test_ports::free_port;
+    use std::time::{Duration, Instant};
 
-    fn serve(address: SocketAddr) -> io::Result<JoinHandle<()>> {
-        let listener = tcp(address)?;
-        Ok(tokio::spawn(async move { while listener.accept().await.is_ok() {} }))
+    /// How long a program that another test starts may hold our sockets. Until
+    /// it runs, it has a copy of each, and their ports stay in use.
+    const COPIES_GONE: Duration = Duration::from_secs(2);
+
+    /// Asks again until it is so, or no copy can be the reason any more.
+    fn is_soon(mut is_so: impl FnMut() -> bool) -> bool {
+        let started = Instant::now();
+        while !is_so() {
+            if started.elapsed() > COPIES_GONE {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 
-    async fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    /// Opens a listener whose port may have been ours a moment ago.
+    fn reopened(address: SocketAddr) -> io::Result<TcpListener> {
+        let mut result = tcp(address);
+        let is_in_use =
+            |result: &io::Result<_>| result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::AddrInUse);
+        is_soon(|| {
+            if is_in_use(&result) {
+                result = tcp(address);
+            }
+            !is_in_use(&result)
+        });
+        result
+    }
+
+    fn serve(address: SocketAddr) -> io::Result<JoinHandle<()>> {
+        let listener = reopened(address)?;
+        Ok(tokio::spawn(async move { while listener.accept().await.is_ok() {} }))
     }
 
     #[test]
@@ -234,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn moves_between_specific_and_wildcard_addresses() {
-        let port = free_port().await;
+        let port = free_port();
         let specific = SocketAddr::from(([127, 0, 0, 1], port));
         let wildcard = SocketAddr::from(([0, 0, 0, 0], port));
         let mut listeners = Listeners::default();
@@ -244,12 +272,12 @@ mod tests {
             TcpStream::connect(specific).await.unwrap();
         }
         assert!(listeners.apply(&[], serve).await.is_empty());
-        assert!(TcpStream::connect(specific).await.is_err());
+        assert!(is_soon(|| std::net::TcpStream::connect(specific).is_err()), "{specific} still listens");
     }
 
     #[tokio::test]
     async fn gives_up_only_the_ports_that_others_take_over() {
-        let port = free_port().await;
+        let port = free_port();
         let old = SocketAddr::from(([127, 0, 0, 1], port));
         let wildcard = SocketAddr::from(([0, 0, 0, 0], port));
         let mut listeners = Listeners::default();
@@ -260,13 +288,13 @@ mod tests {
         assert_eq!(listeners.addresses().collect::<Vec<_>>(), [old]);
         listeners.release(&[], &[wildcard]).await;
         assert!(listeners.is_empty());
-        tcp(wildcard).unwrap();
+        reopened(wildcard).unwrap();
     }
 
     #[tokio::test]
     async fn groups_can_exchange_their_ports() {
-        let address = async || SocketAddr::from(([127, 0, 0, 1], free_port().await));
-        let (one, two) = (address().await, address().await);
+        let address = || SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let (one, two) = (address(), address());
         let (mut first, mut second) = (Listeners::default(), Listeners::default());
         assert!(first.apply(&[one], serve).await.is_empty());
         assert!(second.apply(&[two], serve).await.is_empty());
@@ -281,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn failed_move_keeps_the_old_listener() {
         let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let old = SocketAddr::from(([127, 0, 0, 1], free_port().await));
+        let old = SocketAddr::from(([127, 0, 0, 1], free_port()));
         let mut listeners = Listeners::default();
         listeners.apply(&[old], serve).await;
         let failures = listeners.apply(&[taken.local_addr().unwrap()], serve).await;
