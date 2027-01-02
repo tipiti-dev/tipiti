@@ -164,8 +164,17 @@ until a VPN is up, and the overview page shows what cannot listen.
 
 `private` is loopback, link-local, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and unique-local IPv6. The IPv4
 addresses that Tailscale gives its devices, `100.64.0.0/10`, are not part of it, and `onlink` does not cover them either.
-To answer them, add the network: `allow = ["private", "100.64.0.0/10"]` under `dns`, and under `panel` if they may open
-the panel.
+For the same reason, `lan` does not listen on the IPv4 address that this machine has in Tailscale. To answer these devices,
+set both under `dns`, or turn on **Answer devices on Tailscale** on the DNS page, which does the same:
+
+```toml
+[dns]
+bind = ["loopback", "lan", "if:tailscale0"]
+allow = ["private", "100.64.0.0/10"]
+```
+
+The IPv6 addresses of Tailscale are private, so the defaults already include them, for the panel too. [vpn.md](vpn.md) is
+the guide for Tailscale and WireGuard.
 
 `dns.rate_limit` is the number of queries per second for each client; an IPv6 network of the size `/64` counts as one. A
 router or server that forwards for many devices is a single client to Ampulex. `dns.rate_limit_exempt` takes its address or

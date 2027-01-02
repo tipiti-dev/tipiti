@@ -250,9 +250,17 @@ export function Switch({ path, label }: Common) {
   );
 }
 
-export function Toggle(props: Common & { disabled?: boolean }) {
-  const value = useStore((s) => s.value<boolean>(props.path));
-  const { id, issue, below } = useControl(props);
+/** A switch with a text beside it. What it changes is up to its owner. */
+export function LabeledSwitch(props: {
+  label: string;
+  value: boolean;
+  onChange: (value: boolean) => void;
+  help?: ComponentChildren;
+  issue?: string;
+  path?: string;
+  disabled?: boolean;
+}) {
+  const id = useId();
   return (
     <div class="field toggle" data-path={props.path}>
       <input
@@ -260,18 +268,29 @@ export function Toggle(props: Common & { disabled?: boolean }) {
         class="switch"
         type="checkbox"
         role="switch"
-        aria-checked={value}
-        checked={value}
+        aria-checked={props.value}
+        checked={props.value}
         disabled={props.disabled}
-        aria-describedby={below}
-        onChange={(e) => store.set(props.path, e.currentTarget.checked)}
+        aria-describedby={describedBy(
+          props.issue !== undefined && `${id}-issue`,
+          !!props.help && `${id}-help`,
+        )}
+        onChange={(e) => props.onChange(e.currentTarget.checked)}
       />
       <div>
         <label for={id}>{props.label}</label>
         {noteBelow('help', `${id}-help`, props.help)}
-        {noteBelow('issue', `${id}-issue`, issue)}
+        {noteBelow('issue', `${id}-issue`, props.issue)}
       </div>
     </div>
+  );
+}
+
+export function Toggle(props: Common & { disabled?: boolean }) {
+  const value = useStore((s) => s.value<boolean>(props.path));
+  const issue = useStore((s) => s.issue(props.path));
+  return (
+    <LabeledSwitch {...props} value={value} issue={issue} onChange={(next) => store.set(props.path, next)} />
   );
 }
 

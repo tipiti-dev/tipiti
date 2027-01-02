@@ -155,6 +155,8 @@ into effect is in the bar after the save.
 - A policy says "As the network: …" with the present value for what it does not set itself.
 - "Use default" appears only when a value differs from a default that is not empty. On a list of own rules it would
   delete them.
+- The switch for devices on Tailscale is there only when this machine has an interface of Tailscale. It edits the same
+  two settings as the fields around it, and is on whenever these include the devices.
 - An empty log or overview says why it is empty and what to do. Until the first answer arrives, the log says nothing.
 
 ### Explaining what happened
@@ -249,6 +251,7 @@ into effect is in the bar after the save.
 | `style.css` | Colors, layout and all components |
 | `ui.tsx` | Card, sections, badge, button with its own errors, meter |
 | `fields.tsx`, `bind.tsx` | Controls bound to a setting by its path |
+| `tailscale.tsx` | The switch for devices on Tailscale |
 | `lead.ts` | Leads to a field or a new entry, and Ctrl+S |
 | `store.ts` | The draft, saving, polling |
 | `chart.tsx`, `icons.tsx` | The chart and the icons, drawn as SVG |

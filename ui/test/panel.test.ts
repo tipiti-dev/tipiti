@@ -32,6 +32,7 @@ import {
 } from '../src/pages/queries.tsx';
 import { sourceName, sourceNames, sourceTitle } from '../src/sources.tsx';
 import { getPath, setPath } from '../src/store.ts';
+import { answered, tailscaleInterface, turnOff, turnOn } from '../src/tailscale.tsx';
 
 const root = join(import.meta.dir, '../..');
 
@@ -222,6 +223,75 @@ test('bind preview follows the daemon', () => {
   expect(resolveBind(['localhost', 'loopback'], interfaces)).toEqual(['127.0.0.1', '::1']);
   expect(resolveBind(['if:eth0', '192.168.1.10'], interfaces)).toHaveLength(3);
   expect(resolveBind(['if:eth1'], interfaces)).toEqual([]);
+});
+
+describe('the switch for Tailscale', () => {
+  const on = (name: string, ...addresses: string[]): Interface => ({
+    name,
+    addresses,
+    loopback: false,
+    up: true,
+  });
+  const lan = on('eth0', '192.168.1.2/24', 'fe80::1/64');
+  const tailnet = on('tailscale0', '100.101.102.103/32', 'fd7a:115c:a1e0::1234/128', 'fe80::2/64');
+  const defaults = { bind: ['loopback', 'lan'], allow: ['private'] };
+
+  test('finds the interface by its addresses, and by its name only without IPv6', () => {
+    for (const [interfaces, expected] of [
+      [[lan, on('utun4', '100.101.102.103/32', 'fd7a:115c:a1e0::1/128')], 'utun4'],
+      [[on('wan', '100.70.1.2/10'), tailnet], 'tailscale0'],
+      [[on('Tailscale', '100.101.102.103/32')], 'Tailscale'],
+      [[on('ppp0', '100.70.1.2/32')], undefined],
+      [[on('tailscale0', 'fe80::2/64')], undefined],
+      [[on('wg0', '10.8.0.1/24', 'fd7a:115c:a1e1::1/64')], undefined],
+      [[{ ...tailnet, up: false }], undefined],
+    ] as [Interface[], string | undefined][])
+      expect(tailscaleInterface(interfaces)?.name).toBe(expected as string);
+  });
+
+  test('adds only what is missing, and takes out only that', () => {
+    const all = [lan, tailnet];
+    for (const [before, bind, allow] of [
+      [defaults, ['loopback', 'lan', 'if:tailscale0'], ['private', '100.64.0.0/10']],
+      [
+        { ...defaults, allow: ['private', '100.64.0.0/10'] },
+        ['loopback', 'lan', 'if:tailscale0'],
+        ['private', '100.64.0.0/10'],
+      ],
+      [{ ...defaults, bind: ['all'] }, ['all'], ['private', '100.64.0.0/10']],
+      [{ ...defaults, allow: ['any'] }, ['loopback', 'lan', 'if:tailscale0'], ['any']],
+      [
+        { bind: ['192.168.1.2'], allow: ['192.168.1.0/24', '100.64.0.0/16'] },
+        ['192.168.1.2', 'if:tailscale0'],
+        ['192.168.1.0/24', '100.64.0.0/16', '100.64.0.0/10', 'fd7a:115c:a1e0::/48'],
+      ],
+    ] as [typeof defaults, string[], string[]][]) {
+      const after = turnOn(before, tailnet, all);
+      expect(after).toEqual({ bind, allow });
+      expect(answered(after, tailnet, all)).toEqual(['IPv4', 'IPv6']);
+      expect(turnOff(after, before, tailnet, all)).toEqual(before);
+    }
+    const saved = turnOn(defaults, tailnet, all);
+    expect(turnOff(saved, saved, tailnet, all)).toEqual(defaults);
+  });
+
+  test('knows which devices get answers', () => {
+    for (const [bind, allow, expected] of [
+      [['lan'], ['private'], ['IPv6']],
+      [['all'], ['private'], ['IPv6']],
+      [['all'], ['0.0.0.0/0'], ['IPv4']],
+      [['all'], ['::/0'], ['IPv6']],
+      [['all'], ['fd00::/8', '100.0.0.0/8'], ['IPv4', 'IPv6']],
+      [['100.101.102.103'], ['any'], ['IPv4']],
+      [['if:tailscale0'], ['onlink', '100.64.0.0/11', '100.101.102.103', 'fd7a:115c:a1e0:1::/64'], []],
+      [['192.168.1.2'], ['any'], []],
+    ] as [string[], string[], string[]][])
+      expect([bind, allow, answered({ bind, allow }, tailnet, [lan, tailnet])]).toEqual([
+        bind,
+        allow,
+        expected,
+      ]);
+  });
 });
 
 test('upstreams stay plain URLs when possible', () => {

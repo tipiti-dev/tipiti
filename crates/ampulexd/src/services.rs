@@ -274,6 +274,27 @@ mod tests {
     }
 
     #[test]
+    fn a_vpn_that_starts_later_is_followed() {
+        let mut config = Config::default();
+        config.dns.bind = vec!["lan".into(), "if:tailscale0".into()];
+        assert!(follows_interfaces(&config), "expected: true for a bind to an interface");
+        let lan = address("eth0", "192.168.1.5", 24);
+        let listening = |addresses: &[InterfaceAddress]| {
+            let planned = plan(&config, addresses);
+            let texts =
+                |target: &Target| target.addresses.iter().map(ToString::to_string).collect::<Vec<_>>();
+            (texts(&planned.dns), texts(&planned.panel))
+        };
+        assert_eq!(listening(std::slice::from_ref(&lan)).0, ["192.168.1.5:53"]);
+        let v4 = address("tailscale0", "100.101.102.103", 32);
+        let v6 = address("tailscale0", "fd7a:115c:a1e0::1", 128);
+        let (dns, panel) = listening(&[lan, v4, v6]);
+        assert_eq!(dns, ["100.101.102.103:53", "192.168.1.5:53", "[fd7a:115c:a1e0::1]:53"]);
+        // `lan` of the panel has the IPv6 address, which is a private one.
+        assert_eq!(panel, ["192.168.1.5:8053", "[fd7a:115c:a1e0::1]:8053"]);
+    }
+
+    #[test]
     fn plan_uses_each_service_port() {
         let mut config = Config::default();
         config.dns.bind = vec!["localhost".into()];

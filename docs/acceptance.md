@@ -76,6 +76,15 @@ idle with 10 ms of CPU in a minute, and the program takes 4.7 MB of storage.
   16.9 MiB at the end. The rate fell from 8,200 to about 7,000 queries per second after the first hour; a fresh daemon
   started after the run was no faster, so the machine had slowed down, not the daemon.
 
+## Tailscale and WireGuard
+
+- [x] The [guide](vpn.md) was followed on 2027-01-02, with Ampulex as root on Linux. The tailnet was Headscale 0.29.9 with
+  clients of Tailscale 1.104.7, and the switch in the panel was used: IPv4 and IPv6, a policy by address, Ampulex started before
+  the VPN, both ways with an exit node, the names of devices, and the loop that the guide warns about. WireGuard had a server
+  and one client, over both families.
+- [ ] The service of Tailscale itself and a phone. Headscale does not have "Use with exit node", so the test used a build that
+  sends this option to the clients.
+
 ## Filtering, API and panel
 
 - [x] Every block shows list and rule: `resolves_blocks_explains_and_pauses`.

@@ -214,6 +214,74 @@ describe('number fields', () => {
   });
 });
 
+describe('the switch for Tailscale', () => {
+  const TAILSCALE = {
+    name: 'tailscale0',
+    addresses: ['100.101.102.103/32', 'fd7a:115c:a1e0::1/128'],
+    loopback: false,
+    up: true,
+  };
+  const LABEL = 'Answer devices on Tailscale';
+  /** The DNS page on a machine with these interfaces. */
+  async function opened(...interfaces: (typeof TAILSCALE)[]) {
+    page.daemon.empty('/upstreams');
+    page.daemon.on('GET /interfaces', () => interfaces);
+    await show(page, <Dns />);
+  }
+  const help = () => control(LABEL).closest('.field')?.textContent;
+  const dns = () => [store.value('dns.bind'), store.value('dns.allow')];
+
+  test('is there only with Tailscale, and changes nothing by itself', async () => {
+    await opened({ ...TAILSCALE, name: 'wg0', addresses: ['10.8.0.1/24'] });
+    expect(page.root.textContent).not.toContain('Tailscale');
+    await show(page, null);
+    await opened(TAILSCALE);
+    expect(control(LABEL).checked).toBe(false);
+    expect(help()).toContain('over IPv6 only');
+    expect(store.dirty).toBe(false);
+  });
+
+  test('edits the two settings, and both ways leave the rest alone', async () => {
+    await opened(TAILSCALE);
+    await click(control(LABEL));
+    expect(dns()).toEqual([
+      ['lan', 'if:tailscale0'],
+      ['private', '100.64.0.0/10'],
+    ]);
+    expect(control(LABEL).checked).toBe(true);
+    await click(control(LABEL));
+    expect(dns()).toEqual([['lan'], ['private']]);
+    expect(store.dirty).toBe(false);
+  });
+
+  test('cannot take out what `all` and `any` include', async () => {
+    store.set('dns.bind', ['all']);
+    store.set('dns.allow', ['any']);
+    await opened(TAILSCALE);
+    expect([control(LABEL).checked, control(LABEL).disabled]).toEqual([true, true]);
+    expect(help()).toContain('already include them');
+  });
+
+  test('says whether the panel is open to the tailnet', async () => {
+    await opened(TAILSCALE);
+    expect(help()).toContain('The panel stays closed to them.');
+    await act(() => store.set('panel.allow', ['private']));
+    expect(help()).toContain('which let these devices reach it, over IPv6 only.');
+    await act(() => store.set('panel.bind', ['all']));
+    await act(() => store.set('panel.allow', ['any']));
+    expect(help()).toContain('which let these devices reach it.');
+    await act(() => store.set('panel.enabled', false));
+    expect(help()).toContain('The panel stays closed to them.');
+  });
+
+  test('warns of a provider that uses the same addresses', async () => {
+    await opened(TAILSCALE, { ...TAILSCALE, name: 'wan', addresses: ['100.70.1.2/24'] });
+    expect(page.root.textContent).toContain('would also answer that network if it listened there');
+    await act(() => store.set('dns.bind', ['all']));
+    expect(page.root.textContent).toContain('with this switch it also answers that network');
+  });
+});
+
 describe('a field that cannot be read', () => {
   /** Types 853 over the port, erases it, and changes another setting. */
   async function halfErase() {
