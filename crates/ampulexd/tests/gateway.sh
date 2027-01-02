@@ -297,6 +297,77 @@ on router ip -6 addr del 2001:db8:2::1/64 dev lan-origin
 on origin ip -6 addr del 2001:db8:2::2/64 dev eth0
 check "the rules follow a removed address" yes "$(wait_until 20 not_transparent_to 2001:db8:2::/64 && echo yes)"
 
+echo "# queries to other DNS servers"
+# Answers every name with 198.18.0.1, also on the port of DNS over TLS.
+cat > "$work/names.py" <<'PYTHON'
+import socket, socketserver, sys, threading
+def answer(query): return query[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + query[12:] + b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4\xc6\x12\0\1"
+class Udp(socketserver.BaseRequestHandler):
+    def handle(self): self.request[1].sendto(answer(self.request[0]), self.client_address)
+class Tcp(socketserver.BaseRequestHandler):
+    def handle(self):
+        query = self.request.recv(600)
+        if query: reply = answer(query[2:]); self.request.sendall(len(reply).to_bytes(2, "big") + reply)
+for kind, handler in ((socketserver.ThreadingUDPServer, Udp), (socketserver.ThreadingTCPServer, Tcp)):
+    for family, address in ((socket.AF_INET, sys.argv[1]), (socket.AF_INET6, sys.argv[2])):
+        for port in (53, 853):
+            server = type("Server", (kind,), {"address_family": family, "allow_reuse_address": True})((address, port), handler)
+            threading.Thread(target=server.serve_forever).start()
+PYTHON
+cat > "$work/ask.py" <<'PYTHON'
+import socket, sys
+server, protocol, port, source = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+query = b"\1\2\1\0\0\1\0\0\0\0\0\0\4name\7example\0\0\1\0\1"
+s = socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM if protocol == "udp" else socket.SOCK_STREAM)
+s.settimeout(3)
+if source: s.bind((source[0], 0))
+try:
+    s.connect((server, port))
+    if protocol == "udp": s.send(query); reply = s.recv(600)
+    else: s.sendall(len(query).to_bytes(2, "big") + query); reply = s.recv(600)
+    # A server of a network that is not allowed answers without an address.
+    print(".".join(map(str, reply[-4:])) if reply[-6:-4] == b"\0\4" else "refused")
+except ConnectionRefusedError: print("rejected")
+except OSError as error: print(error)
+PYTHON
+on origin python3 "$work/names.py" 203.0.113.2 2001:db8:1::2 &
+ask() { on client python3 "$work/ask.py" "$@"; }
+is_other() { [ "$(ask 203.0.113.2 udp 53)" = 198.18.0.1 ] && [ "$(ask 2001:db8:1::2 tcp 853)" = 198.18.0.1 ]; }
+check "without the setting, devices reach other servers" yes "$(wait_until 10 is_other && echo yes)"
+# A device whose only address of IPv6 is public, as many have.
+on router ip -6 addr add 2001:db8:9::1/64 dev lan-client nodad
+on client ip -6 addr add 2001:db8:9::2/64 dev eth0 nodad
+on origin ip -6 route add 2001:db8:9::/64 via 2001:db8::1
+settle() { # <dns.bind>
+    sed -i -e "s/^bind = .*# dns\$/bind = [$1] # dns/" "$work/ampulex/ampulex.toml"
+    kill -HUP "$supervisor"
+}
+sed -i -e '0,/^bind = .*/s//bind = ["127.0.0.1"] # dns/' \
+    -e 's/^interfaces = \["lan-client"\]/&\nredirect_dns = true\ndns_exempt = ["10.9.0.3"]/' "$work/ampulex/ampulex.toml"
+cat >> "$work/ampulex/ampulex.toml" <<'TOML'
+[[dns.record]]
+name = "name.example"
+value = "192.0.2.53"
+TOML
+settle '"127.0.0.1"'
+says() { [ "$(ask "$2" udp 53)" = "$1" ]; }
+check "IPv4: refused while DNS does not listen there" yes "$(wait_until 20 says rejected 203.0.113.2 && echo yes)"
+check "IPv6: refused while DNS does not listen there" rejected "$(ask 2001:db8:1::2 udp 53)"
+settle '"lan"'
+check "IPv4: answered here over UDP" yes "$(wait_until 20 says 192.0.2.53 203.0.113.2 && echo yes)"
+check "IPv4: answered here over TCP" 192.0.2.53 "$(ask 203.0.113.2 tcp 53)"
+check "IPv6: answered here over UDP" 192.0.2.53 "$(ask 2001:db8:1::2 udp 53)"
+check "IPv6: answered here over TCP" 192.0.2.53 "$(ask 2001:db8:1::2 tcp 53)"
+check "IPv6: answered for a device with a public address" 192.0.2.53 "$(ask 2001:db8:1::2 udp 53 2001:db8:9::2)"
+for protocol in udp tcp; do
+    check "IPv4: encrypted DNS over $protocol is refused" rejected "$(ask 203.0.113.2 $protocol 853)"
+    check "IPv6: encrypted DNS over $protocol is refused" rejected "$(ask 2001:db8:1::2 $protocol 853)"
+done
+check "an exempt device reaches other servers" "198.18.0.1 198.18.0.1" \
+    "$(ask 203.0.113.2 udp 53 10.9.0.3) $(ask 203.0.113.2 tcp 853 10.9.0.3)"
+check "the router itself reaches other servers" 198.18.0.1 "$(on router python3 "$work/ask.py" 203.0.113.2 udp 53)"
+check "sites still work" "origin 200" "$(fetch 203.0.113.2 3 good.example)"
+
 echo "# privileges"
 core=$(pgrep -f -- --supervised | head -1)
 proxy=$(proxy_pid)
@@ -350,6 +421,7 @@ wait_until 40 redirects || true
 kill -KILL "$supervisor"
 measure "killed supervisor"
 sleep 1
+check "queries reach other servers again" 198.18.0.1 "$(ask 203.0.113.2 udp 53)"
 check "children end with the supervisor" "" "$(ip netns pids router)"
 
 echo "# leftovers"

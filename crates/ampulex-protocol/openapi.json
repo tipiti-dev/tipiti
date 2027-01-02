@@ -519,9 +519,11 @@
           "transparent": {
             "$ref": "#/components/schemas/TransparentConfig",
             "default": {
+              "dns_exempt": [],
               "enabled": false,
               "interfaces": [],
-              "port": 8443
+              "port": 8443,
+              "redirect_dns": false
             }
           }
         },
@@ -2755,6 +2757,14 @@
       "TransparentConfig": {
         "additionalProperties": false,
         "properties": {
+          "dns_exempt": {
+            "default": [],
+            "description": "Addresses, networks or MAC addresses that may ask other servers, such\nas a resolver of your own.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "enabled": {
             "default": false,
             "type": "boolean"
@@ -2772,6 +2782,11 @@
             "format": "int32",
             "minimum": 0,
             "type": "integer"
+          },
+          "redirect_dns": {
+            "default": false,
+            "description": "Answer what their devices ask other DNS servers, and refuse DNS over\nTLS and QUIC to those.",
+            "type": "boolean"
           }
         },
         "type": "object"

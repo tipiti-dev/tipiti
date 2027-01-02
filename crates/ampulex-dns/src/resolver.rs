@@ -105,6 +105,8 @@ struct LocalRecord {
 /// Settings derived from one configuration.
 struct Settings {
     allow: Vec<Network>,
+    /// Devices whose queries are redirected here get answers, whatever `allow` says.
+    answers_redirected: bool,
     rate_limit: u32,
     rate_limit_exempt: Vec<Cidr>,
     inflight_limit: u32,
@@ -200,6 +202,7 @@ impl Settings {
         let dns = &config.dns;
         let mut settings = Self {
             allow: dns.allow.iter().filter_map(|n| n.parse().ok()).collect(),
+            answers_redirected: config.transparent.enabled && config.transparent.redirect_dns,
             rate_limit: dns.rate_limit,
             rate_limit_exempt: dns.rate_limit_exempt.iter().filter_map(|n| n.parse().ok()).collect(),
             inflight_limit: config.limits.inflight,
@@ -757,7 +760,13 @@ impl Resolver {
 
     /// Whether a client gets answers at all.
     pub fn allows(&self, client: IpAddr) -> bool {
-        self.settings.load().allows(client, &self.on_link.load())
+        self.is_allowed(&self.settings.load(), client)
+    }
+
+    fn is_allowed(&self, settings: &Settings, client: IpAddr) -> bool {
+        // Their own addresses of IPv6 can be public, which `private` leaves out.
+        settings.allows(client, &self.on_link.load())
+            || (settings.answers_redirected && self.is_redirected(client))
     }
 
     /// Pauses blocking for some seconds; 0 resumes it.
@@ -957,7 +966,7 @@ impl Resolver {
         let started = Instant::now();
         let client = canonical(client);
         let settings = self.settings.load();
-        let allowed = settings.allows(client, &self.on_link.load());
+        let allowed = self.is_allowed(&settings, client);
         let now_ms = started.saturating_duration_since(self.started).as_millis() as u64;
         if allowed && !self.within_rate(&settings, client, now_ms) {
             return Step::Silent;
@@ -2110,6 +2119,24 @@ mod tests {
         bench.resolver.set_on_link(vec!["2001:db8::/64".parse().unwrap()]);
         assert_eq!(code("2001:db8::5").await, rcode::NOERROR);
         assert_eq!(code("192.168.1.5").await, rcode::REFUSED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn devices_whose_queries_are_redirected_get_answers() {
+        for (redirects, expected) in [(false, rcode::REFUSED), (true, rcode::NOERROR)] {
+            let bench = bench(|c| {
+                c.transparent.enabled = true;
+                c.transparent.redirect_dns = redirects;
+            });
+            let code = |client: &'static str| async {
+                bench.ask_from(client, "example.com", qtype::A).await.unwrap().code
+            };
+            assert_eq!(code("2001:db8::5").await, rcode::REFUSED, "before the redirection works");
+            bench.resolver.set_redirected(&["2001:db8::/64".parse().unwrap()]);
+            assert_eq!(code("2001:db8::5").await, expected, "redirect_dns: {redirects}");
+            assert_eq!(bench.resolver.allows("2001:db8::5".parse().unwrap()), redirects);
+            assert_eq!(code("2001:db8:1::5").await, rcode::REFUSED, "another network");
+        }
     }
 
     #[tokio::test(start_paused = true)]

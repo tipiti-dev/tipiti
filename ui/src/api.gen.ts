@@ -731,10 +731,14 @@ export type TlsMode = "auto" | "required" | "off";
 export type TokenScope = "full" | "metrics" | "pair";
 
 export interface TransparentConfig {
+  /** Addresses, networks or MAC addresses that may ask other servers, such as a resolver of your own. */
+  dns_exempt: string[];
   enabled: boolean;
   /** LAN interfaces whose forwarded traffic is redirected. */
   interfaces: string[];
   port: number;
+  /** Answer what their devices ask other DNS servers, and refuse DNS over TLS and QUIC to those. */
+  redirect_dns: boolean;
 }
 
 export interface UpdateLists {

@@ -136,6 +136,8 @@ test_port = 8082
 enabled = false
 interfaces = []
 port = 8443
+redirect_dns = false
+dns_exempt = []
 
 [pair]
 prefer = "auto"
@@ -386,6 +388,31 @@ If your network is in `172.16.0.0/12`, also add its reverse zone to `domains`, s
 Then `/etc/init.d/ampulexd restart`. dnsmasq refuses public names that lead to private addresses, and this ends when Ampulex
 takes the port. For the same in Ampulex, set `rebind_protection = true` below `[dns]` and copy the domains of dnsmasq's
 `rebind_domain` to `rebind_exceptions`. Unlike dnsmasq there, Ampulex also refuses `127.0.0.0/8`.
+
+Some devices and apps ask a DNS server of their own, such as 8.8.8.8. These commands let the firewall of OpenWrt send such
+queries to the router, and refuse DNS over TLS and QUIC to other servers. A phone with a provider as its private DNS then
+has no internet until that is off:
+
+```sh
+uci set firewall.ampulex_dns=redirect
+uci set firewall.ampulex_dns.name='DNS-to-Ampulex'
+uci set firewall.ampulex_dns.family='any'
+uci set firewall.ampulex_dns.proto='tcp udp'
+uci set firewall.ampulex_dns.src='lan'
+uci set firewall.ampulex_dns.src_dport='53'
+uci set firewall.ampulex_dns.target='DNAT'
+uci set firewall.ampulex_dot=rule
+uci set firewall.ampulex_dot.name='No-DNS-over-TLS'
+uci set firewall.ampulex_dot.proto='tcp udp'
+uci set firewall.ampulex_dot.src='lan'
+uci set firewall.ampulex_dot.dest='wan'
+uci set firewall.ampulex_dot.dest_port='853'
+uci set firewall.ampulex_dot.target='REJECT'
+uci commit firewall
+/etc/init.d/firewall restart
+```
+
+`uci delete firewall.ampulex_dns` and `uci delete firewall.ampulex_dot`, with the last two commands again, undo it.
 
 A firmware upgrade with `sysupgrade` that keeps settings also keeps `/etc/ampulex`, with the password, API tokens and
 certificate. Lists and logs are not kept.

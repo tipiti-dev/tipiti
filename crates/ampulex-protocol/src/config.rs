@@ -308,6 +308,12 @@ config_types! {
         /// LAN interfaces whose forwarded traffic is redirected.
         pub interfaces: Vec<String>,
         pub port: u16,
+        /// Answer what their devices ask other DNS servers, and refuse DNS over
+        /// TLS and QUIC to those.
+        pub redirect_dns: bool,
+        /// Addresses, networks or MAC addresses that may ask other servers, such
+        /// as a resolver of your own.
+        pub dns_exempt: Vec<String>,
     }
 
     #[serde(default)]
@@ -715,7 +721,13 @@ impl Default for EnrollConfig {
 
 impl Default for TransparentConfig {
     fn default() -> Self {
-        Self { enabled: false, interfaces: Vec::new(), port: 8443 }
+        Self {
+            enabled: false,
+            interfaces: Vec::new(),
+            port: 8443,
+            redirect_dns: false,
+            dns_exempt: Vec::new(),
+        }
     }
 }
 
@@ -1108,6 +1120,14 @@ impl Config {
                 i.add(
                     "transparent.interfaces",
                     "invalid value: empty | expected: at least one LAN interface",
+                );
+            }
+        }
+        for (n, text) in self.transparent.dns_exempt.iter().enumerate() {
+            if text.parse::<Cidr>().is_err() && parse_mac(text).is_none() {
+                i.add(
+                    format!("transparent.dns_exempt.{n}"),
+                    format!("invalid device: {text:?} | expected: an IP address, CIDR or MAC address"),
                 );
             }
         }

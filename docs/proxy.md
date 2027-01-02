@@ -131,6 +131,29 @@ and QUIC to them is not rejected: your firewall rules between networks keep work
 change. An explicit proxy, too, connects to such addresses only in the client's own network. That is judged by addresses:
 a device that reaches the proxy by IPv4 cannot reach a public IPv6 address of the local network through it.
 
+**Devices with a DNS server of their own.** Some devices and apps ask 8.8.8.8 or another server, whatever DHCP says. With
+`redirect_dns`, Ampulex answers these queries:
+
+```toml
+[transparent]
+enabled = true
+interfaces = ["br-lan"]
+redirect_dns = true
+dns_exempt = ["192.168.1.5"]   # addresses, networks or MAC addresses that may ask others
+```
+
+- This counts for all devices behind the interfaces, also at level `dns`, and for devices with public IPv6 addresses whatever
+  `dns.allow` says. Put a DNS server of your own in this network, such as Unbound, into `dns_exempt`, or it asks Ampulex.
+- DNS over TLS and DNS over QUIC to other servers (port 853) are refused. A phone that has a provider as its private DNS has
+  no internet until that is off or automatic.
+- Ampulex has to listen on an address of the interface, as it does by default. Otherwise the queries are refused, and the
+  overview says so.
+- Servers in private networks stay reachable, such as that of a company over a VPN.
+- DNS over HTTPS looks like any other website. Lists with the names of such servers block most of it.
+- If Ampulex stops or dies, devices reach their own servers again, as they reach sites.
+
+On a router with the minimal build, [the firewall of OpenWrt](configuration.md#openwrt) does the same.
+
 The machine of a [paired instance](configuration.md#two-instances) is not redirected either while its proxy runs, whatever the
 level of its device: what it sends has been filtered already.
 
