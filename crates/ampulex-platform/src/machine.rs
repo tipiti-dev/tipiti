@@ -35,10 +35,17 @@ mod tests {
 
     #[test]
     fn the_name_is_the_one_that_the_system_shows() {
-        let output = std::process::Command::new("hostname").output();
-        let Ok(output) = output else { return assert!(host_name().is_some(), "expected: a name") };
-        let expected = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        // Not from a program: until it runs, it holds the ports that other
+        // tests just gave back.
+        let known = if cfg!(windows) {
+            std::env::var("COMPUTERNAME").ok()
+        } else {
+            std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+        };
         let name = host_name().unwrap_or_default();
-        assert!(name.eq_ignore_ascii_case(&expected), "received: {name:?} | expected: {expected:?}");
+        let Some(known) = known else { return assert!(!name.is_empty(), "expected: a name") };
+        // Windows cuts that one off after 15 characters.
+        let (name, known) = (name.to_lowercase(), known.trim().to_lowercase());
+        assert!(!known.is_empty() && name.starts_with(&known), "received: {name:?} | expected: {known:?}");
     }
 }
