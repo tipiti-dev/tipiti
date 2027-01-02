@@ -284,17 +284,32 @@ fn reachable(listening: &[SocketAddr], own: &[InterfaceAddress]) -> Vec<SocketAd
     found
 }
 
+/// Addresses of the other instance, those in the networks of this one first. One
+/// that is also an address here, as of a bridge for containers, leads nowhere.
+fn nearest_first(addresses: &[String], own: &[InterfaceAddress]) -> Vec<SocketAddr> {
+    let networks = crate::services::on_link(own);
+    let mut found: Vec<SocketAddr> = addresses.iter().filter_map(|address| address.parse().ok()).collect();
+    found.sort_by_key(|address| {
+        let ip = address.ip();
+        if own.iter().any(|own| own.address == ip) {
+            2
+        } else {
+            u8::from(!networks.iter().any(|network| network.contains(ip)))
+        }
+    });
+    found
+}
+
 /// The address at which devices can use the DNS server of the other instance.
 /// DHCP has no place for a port, and this option only for IPv4. `None` while it
 /// does not say one, as when it starts. A public one would get the queries of
 /// this network.
-fn dns_for_devices(listening: &[String]) -> Option<String> {
-    let all = listening.iter().filter_map(|address| address.parse::<SocketAddr>().ok());
-    let usable = |address: &SocketAddr| {
+fn dns_for_devices(listening: &[SocketAddr]) -> Option<String> {
+    let usable = |address: &&SocketAddr| {
         let ip = address.ip();
         address.port() == 53 && ip.is_ipv4() && is_private(ip) && !ip.is_loopback()
     };
-    all.into_iter().find(usable).map(|address| address.ip().to_string())
+    listening.iter().find(usable).map(|address| address.ip().to_string())
 }
 
 /// Whether devices should use the proxy of the other instance while both work.
@@ -775,12 +790,13 @@ impl App {
 
     /// Names the proxy and the DNS server of the other instance beside those here.
     fn divide(&self, other: &PairHello, is_first: bool) {
+        let own = interfaces::addresses().unwrap_or_default();
         if !self.settings().pair.dhcp {
             self.pairing.name_dns("");
-        } else if let Some(address) = dns_for_devices(&other.dns) {
+        } else if let Some(address) = dns_for_devices(&nearest_first(&other.dns, &own)) {
             self.pairing.name_dns(&address);
         }
-        let address = other.proxy.first().and_then(|address| address.parse().ok());
+        let address = nearest_first(&other.proxy, &own).first().copied();
         let pair = &self.settings().pair;
         let own_memory = ampulex_platform::memory::total();
         let other_proxy = address.map(|address| OtherProxy {
@@ -973,6 +989,29 @@ mod tests {
     }
 
     #[test]
+    fn the_address_in_the_same_network_counts_before_a_bridge_for_containers() {
+        let on = |address: &str, prefix| InterfaceAddress {
+            interface: "any".into(),
+            address: address.parse().unwrap(),
+            prefix,
+            index: 1,
+            up: true,
+        };
+        let theirs = ["172.17.0.1:53", "nonsense", "192.168.0.9:53", "192.168.1.2:53"].map(String::from);
+        for (own, expected) in [
+            (vec![on("192.168.1.1", 24)], ["192.168.1.2:53", "172.17.0.1:53", "192.168.0.9:53"]),
+            (
+                vec![on("172.17.0.1", 16), on("192.168.1.1", 24)],
+                ["192.168.1.2:53", "192.168.0.9:53", "172.17.0.1:53"],
+            ),
+            (vec![], ["172.17.0.1:53", "192.168.0.9:53", "192.168.1.2:53"]),
+        ] {
+            let found: Vec<_> = nearest_first(&theirs, &own).iter().map(ToString::to_string).collect();
+            assert_eq!(found, expected, "own: {own:?}");
+        }
+    }
+
+    #[test]
     fn dhcp_gets_an_address_that_devices_can_use() {
         for (listening, expected) in [
             (&["10.0.0.2:53", "[fd00::2]:53"][..], Some("10.0.0.2")),
@@ -980,10 +1019,9 @@ mod tests {
             (&["127.0.0.1:53"], None),
             (&["8.8.8.8:53"], None),
             (&["10.0.0.2:5354"], None),
-            (&["nonsense"], None),
             (&[], None),
         ] {
-            let listening: Vec<_> = listening.iter().map(ToString::to_string).collect();
+            let listening: Vec<SocketAddr> = listening.iter().map(|a| a.parse().unwrap()).collect();
             assert_eq!(dns_for_devices(&listening).as_deref(), expected, "{listening:?}");
         }
     }

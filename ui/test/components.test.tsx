@@ -2289,6 +2289,8 @@ test('the address for devices is one that they can reach', () => {
     addresses: ['10.0.0.1'],
     port: 53,
   });
+  const two = listeners('192.168.1.2:53', '172.17.0.1:53');
+  expect(dnsServer(two, 'localhost').addresses).toEqual(['192.168.1.2']);
   expect(dnsServer(listeners('[fd00::1]:53'), '[fd00::1]').addresses).toEqual(['fd00::1']);
 });
 

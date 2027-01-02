@@ -1,7 +1,7 @@
 use ampulex_protocol::net::{Endpoint, InterfaceAddress};
 use std::{
     io,
-    net::{IpAddr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket},
 };
 
 /// Addresses of all interfaces, as the system reports them now.
@@ -20,6 +20,20 @@ pub fn addresses() -> io::Result<Vec<InterfaceAddress>> {
             interface: interface.name,
         })
         .collect())
+}
+
+/// The addresses from which this machine reaches other networks, IPv4 first.
+/// They belong to its real network card and not to a bridge for containers.
+pub fn outgoing() -> Vec<IpAddr> {
+    // Connecting a UDP socket sends nothing, it only chooses the route. These
+    // addresses are for documentation, so nobody has a route of their own there.
+    let ways = [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")];
+    let from = |(own, other): (&str, &str)| {
+        let socket = UdpSocket::bind(own).ok()?;
+        socket.connect(other).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    };
+    ways.into_iter().filter_map(from).collect()
 }
 
 /// Tells when links or addresses of this machine change. Where the system
@@ -80,6 +94,13 @@ mod tests {
         assert!(ip(&["address", "add", "192.0.2.9/32", "dev", "lo"]), "cannot add an address");
         let noticed = tokio::time::timeout(std::time::Duration::from_secs(5), changes.changed()).await;
         assert!(noticed.is_ok(), "expected: a change after an address was added");
+    }
+
+    #[test]
+    fn outgoing_addresses_belong_to_this_machine() {
+        let own: Vec<_> = super::addresses().unwrap().into_iter().map(|a| a.address).collect();
+        let outgoing = super::outgoing();
+        assert!(outgoing.len() <= 2 && outgoing.iter().all(|ip| own.contains(ip)), "{outgoing:?} | {own:?}");
     }
 
     #[test]

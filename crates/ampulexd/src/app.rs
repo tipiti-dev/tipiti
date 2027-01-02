@@ -1033,7 +1033,7 @@ impl Backend for App {
             blocking: config.filter.enabled && paused_seconds == 0,
             paused_seconds,
             counters: self.journal.counters(),
-            listeners: read(&self.listeners),
+            listeners: outgoing_first(read(&self.listeners), &interfaces::outgoing()),
             warnings: self.warnings(&config, &memory),
             blocked_domains: self.resolver.filter().rules.compiled().len() as u64,
             memory,
@@ -1337,6 +1337,19 @@ async fn to_the_end<T: Send + 'static>(
     tokio::spawn(work).await.unwrap_or_else(failed)
 }
 
+/// For each service, the addresses in `outgoing` first. People and the panel take
+/// the first that fits, and a bridge for containers is often the lowest one.
+fn outgoing_first(mut listeners: Vec<ListenerStatus>, outgoing: &[IpAddr]) -> Vec<ListenerStatus> {
+    let is_other = |listener: &ListenerStatus| {
+        let address = listener.address.parse::<SocketAddr>();
+        !address.is_ok_and(|address| outgoing.contains(&address.ip()))
+    };
+    for service in listeners.chunk_by_mut(|a, b| a.service == b.service) {
+        service.sort_by_key(is_other);
+    }
+    listeners
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,6 +1443,26 @@ mod tests {
             warnings.len() == 1 && warnings[0].contains("\"gone\" of policy \"kids\""),
             "warnings: {warnings:?} | expected: one for \"gone\""
         );
+    }
+
+    #[test]
+    fn a_bridge_for_containers_comes_after_the_network_card() {
+        let listener = |(service, address): (&str, &str)| ListenerStatus {
+            service: service.into(),
+            address: address.into(),
+            error: None,
+        };
+        let listeners = [
+            ("DNS (UDP)", "127.0.0.1:53"),
+            ("DNS (UDP)", "172.17.0.1:53"),
+            ("DNS (UDP)", "192.168.1.2:53"),
+            ("Panel", "172.17.0.1:8053"),
+            ("Panel", "192.168.1.2:8053"),
+        ];
+        let sorted = outgoing_first(listeners.map(listener).into(), &["192.168.1.2".parse().unwrap()]);
+        let sorted: Vec<_> = sorted.iter().map(|l| (l.service.as_str(), l.address.as_str())).collect();
+        let expected = [listeners[2], listeners[0], listeners[1], listeners[4], listeners[3]];
+        assert_eq!(sorted, expected);
     }
 
     #[test]
