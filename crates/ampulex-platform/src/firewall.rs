@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
     io::{self, Write as _},
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     process::{Command, Stdio},
 };
 
@@ -53,6 +53,18 @@ pub struct Plan {
     /// Networks of this machine's interfaces that have public addresses, such
     /// as those of an IPv6 guest network.
     pub attached: Vec<String>,
+    /// Without it, DNS is left alone.
+    pub names: Option<NamePlan>,
+}
+
+/// Queries to other DNS servers, which are answered here instead. DNS over TLS
+/// and QUIC to them is rejected, as is what has no target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamePlan {
+    /// The address for each interface, at most one of each family.
+    pub targets: Vec<(String, SocketAddr)>,
+    /// Devices that may ask others, as in [`DeviceRule::matches`].
+    pub exempt: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +112,47 @@ fn renew(plan: &Plan) -> io::Result<()> {
     nft(&renewal(plan))
 }
 
+/// The chains that answer queries to other servers: one behind the rule for the
+/// port, and one for what is forwarded nevertheless.
+fn name_chains(plan: &Plan, names: &NamePlan, attached: &str) -> Result<[String; 2], String> {
+    let mut exempt = String::new();
+    for device in names.exempt.iter().chain(&plan.other_proxy) {
+        let _ = writeln!(exempt, "    {} return", condition(device)?);
+    }
+    let mut targets = String::new();
+    for (interface, address) in &names.targets {
+        if !plan.interfaces.contains(interface) {
+            return Err(format!(
+                "invalid interface for DNS: {interface:?} | expected: {:?}",
+                plan.interfaces
+            ));
+        }
+        let (family, to) = if address.is_ipv4() { ("ipv4", "ip") } else { ("ipv6", "ip6") };
+        // With the protocol in the rule, `nft` accepts a port in the target.
+        for protocol in ["udp", "tcp"] {
+            let _ = writeln!(
+                targets,
+                "    iifname \"{interface}\" meta nfproto {family} meta l4proto {protocol} dnat {to} to {address}"
+            );
+        }
+    }
+    let local_v6 = local_v6();
+    let answered = format!("  chain names {{\n{exempt}{targets}  }}\n");
+    let forwarded = format!(
+        "  chain other_names {{
+    type filter hook forward priority filter; policy accept;
+    iifname != @active return
+    meta l4proto != {{ tcp, udp }} return
+    th dport != {{ 53, 853 }} return
+    ip daddr {{ {LOCAL_V4} }} return
+    ip6 daddr {{ {local_v6} }} return
+{attached}{exempt}    goto rejected
+  }}
+"
+    );
+    Ok([answered, forwarded])
+}
+
 /// The complete rules for a plan.
 pub fn script(plan: &Plan) -> Result<String, String> {
     if plan.interfaces.is_empty() {
@@ -126,23 +179,28 @@ pub fn script(plan: &Plan) -> Result<String, String> {
     }
     let others = if plan.others { "goto redirected" } else { "return" };
     let (port, local_v6) = (plan.port, local_v6());
+    let (mut to_names, mut names, mut other_names) = Default::default();
+    if let Some(plan_of_names) = &plan.names {
+        to_names = "    meta l4proto { tcp, udp } th dport 53 goto names\n";
+        [names, other_names] = name_chains(plan, plan_of_names, &attached)?;
+    }
     let mut script = format!(
         "add table {TABLE}\ndelete table {TABLE}\n\
 table {TABLE} {{
   set {ACTIVE} {{ type ifname; flags timeout; timeout {EXPIRY_SECONDS}s; }}
   chain redirected {{ meta l4proto tcp redirect to :{port}; }}
-  chain connections {{
+{names}  chain connections {{
     type nat hook prerouting priority dstnat; policy accept;
     iifname != @active return
     fib daddr type local return
     ip daddr {{ {LOCAL_V4} }} return
     ip6 daddr {{ {local_v6} }} return
-{attached}    tcp dport != {{ 80, 443 }} return
+{attached}{to_names}    tcp dport != {{ 80, 443 }} return
     meta l4proto != tcp return
 {devices}    {others}
   }}
   chain rejected {{ reject; }}
-  chain quic {{
+{other_names}  chain quic {{
     type filter hook forward priority filter; policy accept;
     iifname != @active return
     ip daddr {{ {LOCAL_V4} }} return
@@ -290,6 +348,7 @@ mod tests {
             rules: vec![rule("192.168.1.5", true), rule("AA:BB:CC:00:11:22", false), rule("fd00::/64", true)],
             others: false,
             attached: vec!["203.0.113.0/24".into(), "2001:db8:0:1::/64".into()],
+            names: None,
         }
     }
 
@@ -320,6 +379,50 @@ mod tests {
                 format!("ether saddr aa:bb:cc:00:11:33 return\n    ip saddr 0.0.0.0/0 goto {action}\n");
             assert!(rules.contains(&expected), "{chain} | expected: {expected} | received:\n{rules}");
         }
+    }
+
+    fn names() -> NamePlan {
+        let target = |address: &str| ("br-lan".to_owned(), address.parse().unwrap());
+        NamePlan {
+            targets: vec![target("192.168.1.1:53"), target("[fd00::1]:53")],
+            exempt: vec!["192.168.1.9".into()],
+        }
+    }
+
+    #[test]
+    fn queries_to_other_servers_are_answered_here_only_when_asked_for() {
+        let without = script(&plan()).unwrap();
+        assert!(!without.contains("dport 53") && !without.contains("names"), "{without}");
+
+        let with = script(&Plan { names: Some(names()), ..plan() }).unwrap();
+        let chain = |name: &str| with.split(name).nth(1).unwrap().split("  }\n").next().unwrap();
+        let answered = chain("chain names {");
+        for expected in [
+            "iifname \"br-lan\" meta nfproto ipv4 meta l4proto udp dnat ip to 192.168.1.1:53",
+            "iifname \"br-lan\" meta nfproto ipv6 meta l4proto tcp dnat ip6 to [fd00::1]:53",
+        ] {
+            assert!(answered.contains(expected), "expected: {expected} | received:\n{answered}");
+        }
+        for (name, decides) in [("chain names {", "dnat"), ("chain other_names {", "goto rejected")] {
+            let rules = chain(name);
+            for exempt in ["ip saddr 192.168.1.9/32 return", "ether saddr aa:bb:cc:00:11:33 return"] {
+                assert!(rules.find(exempt) < rules.find(decides), "{name} {exempt} | received:\n{rules}");
+                assert!(rules.contains(exempt), "{name} | expected: {exempt} | received:\n{rules}");
+            }
+        }
+        // A device of level `dns` leaves the chain for its connections before that.
+        let connections = chain("chain connections {");
+        assert!(connections.find("goto names") < connections.find("ip saddr"), "{connections}");
+    }
+
+    #[test]
+    fn a_target_for_queries_needs_an_interface_of_the_plan() {
+        let targets = vec![("eth0\" accept".to_owned(), "192.168.1.1:53".parse().unwrap())];
+        let error = script(&Plan { names: Some(NamePlan { targets, ..names() }), ..plan() }).unwrap_err();
+        assert!(error.starts_with("invalid interface for DNS"), "{error}");
+        let exempt = vec!["1.2.3.4; flush ruleset".to_owned()];
+        let error = script(&Plan { names: Some(NamePlan { exempt, ..names() }), ..plan() }).unwrap_err();
+        assert!(error.starts_with("invalid device"), "{error}");
     }
 
     /// TCP to local networks is left alone, so their QUIC is too.

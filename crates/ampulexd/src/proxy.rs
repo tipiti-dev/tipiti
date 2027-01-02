@@ -8,7 +8,7 @@ use crate::{
     supervisor::{Abilities, Request},
 };
 use ampulex_dns::Resolver;
-use ampulex_platform::firewall::{DeviceRule, EXPIRY_SECONDS, Plan};
+use ampulex_platform::firewall::{DeviceRule, EXPIRY_SECONDS, NamePlan, Plan};
 use ampulex_platform::{lock, neighbors};
 use ampulex_policy::{Action as PolicyAction, Verdict};
 use ampulex_protocol::{
@@ -538,8 +538,39 @@ fn machine(addresses: &[IpAddr], neighbors: &neighbors::Table, known: Option<Str
     mac.map(|mac| format_mac(*mac)).or(known).or_else(first)
 }
 
+/// Where DNS listens on each interface: one address of each family, a private one
+/// if there is one. The kernel would take any address of the interface.
+fn name_targets(
+    config: &Config,
+    interfaces: &[String],
+    addresses: &[InterfaceAddress],
+) -> Vec<(String, SocketAddr)> {
+    let listening = resolve(&config.dns.bind, config.dns.port, addresses);
+    let is_served = |own: &&InterfaceAddress| {
+        let is_link_local = match own.address {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        };
+        let listens = |at: &SocketAddr| {
+            at.ip() == own.address || (at.ip().is_unspecified() && at.is_ipv4() == own.address.is_ipv4())
+        };
+        own.up && !is_link_local && listening.iter().any(listens)
+    };
+    let mut targets = Vec::new();
+    for interface in interfaces {
+        let served: Vec<_> =
+            addresses.iter().filter(|own| own.interface == *interface).filter(is_served).collect();
+        for is_v4 in [true, false] {
+            let of_family = || served.iter().filter(|own| own.address.is_ipv4() == is_v4);
+            let own = of_family().find(|own| is_private(own.address)).or_else(|| of_family().next());
+            targets.extend(own.map(|own| (interface.clone(), SocketAddr::new(own.address, config.dns.port))));
+        }
+    }
+    targets
+}
+
 /// The devices to redirect, in the order in which devices are identified.
-fn redirect_plan(config: &Config, on_link: &[Cidr]) -> Option<Plan> {
+fn redirect_plan(config: &Config, addresses: &[InterfaceAddress], on_link: &[Cidr]) -> Option<Plan> {
     if !config.transparent.enabled {
         return None;
     }
@@ -564,7 +595,12 @@ fn redirect_plan(config: &Config, on_link: &[Cidr]) -> Option<Plan> {
     let mut interfaces = config.transparent.interfaces.clone();
     interfaces.sort_unstable();
     interfaces.dedup();
+    let names = config.transparent.redirect_dns.then(|| NamePlan {
+        targets: name_targets(config, &interfaces, addresses),
+        exempt: config.transparent.dns_exempt.clone(),
+    });
     Some(Plan {
+        names,
         interfaces,
         port: config.transparent.port,
         other_proxy: None,
@@ -588,7 +624,7 @@ fn wanted(
     let enroll =
         |port| if config.enroll.enabled { resolve(&config.enroll.bind, port, addresses) } else { Vec::new() };
     let on_link = on_link(addresses);
-    let redirect = redirect_plan(config, &on_link).filter(|_| can_redirect);
+    let redirect = redirect_plan(config, addresses, &on_link).filter(|_| can_redirect);
     // The kernel redirects to whatever address the interface has.
     let any = |port| vec![SocketAddr::from(([0, 0, 0, 0], port)), SocketAddr::from(([0u16; 8], port))];
     let settings = Settings {
@@ -827,6 +863,13 @@ impl ProxyModule {
                         .push(format!("{service} cannot listen on {bind}: {}", crate::services::NO_ADDRESS));
                 }
             }
+        }
+        let names = self.wanted.borrow().as_ref().and_then(|wanted| wanted.redirect.as_ref()?.names.clone());
+        if names.is_some_and(|names| names.targets.is_empty()) {
+            let interfaces = config.transparent.interfaces.join(", ");
+            warnings.push(format!(
+                "Queries to other DNS servers are refused, not answered: DNS listens on no address of {interfaces}"
+            ));
         }
         if config.transparent.enabled && !self.abilities().firewall {
             warnings.push(
@@ -1860,7 +1903,7 @@ mod tests {
     #[test]
     fn redirection_follows_device_identification() {
         let mut config = Config::default();
-        assert_eq!(redirect_plan(&config, &[]), None);
+        assert_eq!(redirect_plan(&config, &[], &[]), None);
         config.transparent.enabled = true;
         config.transparent.interfaces = vec!["br-lan".into()];
         config.proxy.default_level = Level::Dns;
@@ -1869,7 +1912,7 @@ mod tests {
             device(&["aa:bb:cc:dd:ee:ff"], None),
             device(&["192.168.1.7"], Some(Level::Inspect)),
         ];
-        let plan = redirect_plan(&config, &[]).unwrap();
+        let plan = redirect_plan(&config, &[], &[]).unwrap();
         let rules: Vec<_> = plan.rules.iter().map(|r| (r.matches.as_str(), r.redirect)).collect();
         assert_eq!(
             rules,
@@ -1886,6 +1929,47 @@ mod tests {
         assert_eq!(wanted(&config, &[], true, None).unwrap().settings.transparent.len(), 2);
         config.proxy.enabled = false;
         assert_eq!(wanted(&config, &[], true, None), None);
+    }
+
+    #[test]
+    fn queries_are_redirected_to_where_dns_listens() {
+        let on = |interface: &str, address: &str| InterfaceAddress {
+            interface: interface.into(),
+            address: address.parse().unwrap(),
+            prefix: 24,
+            index: 3,
+            up: true,
+        };
+        let addresses = [
+            on("lo", "127.0.0.1"),
+            on("wan", "192.168.0.2"),
+            on("br-lan", "fe80::1"),
+            on("br-lan", "2001:db8::1"),
+            on("br-lan", "fd00::1"),
+            on("br-lan", "192.168.1.1"),
+            on("guest", "10.0.0.1"),
+        ];
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.transparent.enabled = true;
+        config.transparent.interfaces = vec!["br-lan".into(), "guest".into()];
+        let names = |config: &Config| wanted(config, &addresses, true, None).unwrap().redirect.unwrap().names;
+        assert_eq!(names(&config), None);
+        config.transparent.redirect_dns = true;
+        config.transparent.dns_exempt = vec!["192.168.1.9".into()];
+        for (bind, expected) in [
+            ("lan", &["br-lan 192.168.1.1:53", "br-lan [fd00::1]:53", "guest 10.0.0.1:53"][..]),
+            ("all", &["br-lan 192.168.1.1:53", "br-lan [fd00::1]:53", "guest 10.0.0.1:53"]),
+            ("192.168.1.1", &["br-lan 192.168.1.1:53"]),
+            ("2001:db8::1", &["br-lan [2001:db8::1]:53"]),
+            ("loopback", &[]),
+        ] {
+            config.dns.bind = vec![bind.into()];
+            let names = names(&config).unwrap();
+            let targets: Vec<_> = names.targets.iter().map(|(i, address)| format!("{i} {address}")).collect();
+            assert_eq!(targets, expected, "dns.bind: {bind}");
+            assert_eq!(names.exempt, ["192.168.1.9"]);
+        }
     }
 
     /// The firewall and the policy have to take the same device for a client.
@@ -1918,7 +2002,7 @@ mod tests {
                 Ok(net) => net.contains(ip),
                 Err(_) => ampulex_protocol::net::parse_mac(&rule.matches) == Some(mac),
             };
-            let plan = redirect_plan(&config, &[]).unwrap();
+            let plan = redirect_plan(&config, &[], &[]).unwrap();
             let found = plan.rules.iter().find(is_match).unwrap();
             assert_eq!(found.redirect, expected, "{address} with {matches:?} | the policy: {expected}");
         }
@@ -1929,7 +2013,7 @@ mod tests {
         let mut config = Config::default();
         config.transparent.enabled = true;
         config.transparent.interfaces = ["br-lan", "br-guest", "br-lan"].map(String::from).into();
-        assert_eq!(redirect_plan(&config, &[]).unwrap().interfaces, ["br-guest", "br-lan"]);
+        assert_eq!(redirect_plan(&config, &[], &[]).unwrap().interfaces, ["br-guest", "br-lan"]);
     }
 
     #[test]

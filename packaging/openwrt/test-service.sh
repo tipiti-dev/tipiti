@@ -124,13 +124,18 @@ pairs_with() { # <address, or nothing> <what dnsmasq is to be told>
     dnsmasq_was_told
 }
 follow() { docker exec -d -e PAIR_DHCP_TEST=1 "$container" "$helper" /tmp/pair-dns; }
+inside "$(commands 3)"
+firewall_has() { inside "fw4 print 2>/dev/null | grep -c -e '$1'"; }
+check "the firewall takes queries to other servers" "2 2" \
+    "$(firewall_has 'dport 53 .*DNS-to-Ampulex') $(firewall_has 'dport 853 .*No-DNS-over-TLS')"
+inside 'uci delete firewall.ampulex_dns; uci delete firewall.ampulex_dot; uci commit firewall; /etc/init.d/firewall restart'
 inside "$(commands 1)"
 check "dnsmasq sends its queries to Ampulex" "server=127.0.0.1#5354" \
     "$(dnsmasq_was_told | tr ' ' '\n' | grep '^server=')"
 follow
 check "dnsmasq also asks the paired instance" yes "$(pairs_with 192.168.1.20 server=192.168.1.20)"
 # As in the guide, which does not stop the helper.
-inside "$(commands 3)"
+inside "$(commands 4)"
 without_pair() { # Waits until the helper has taken back what it added.
     for _ in $(seq 1 30); do
         inside 'uci show dhcp | grep -q ampulex_pair' || return 0
@@ -173,7 +178,7 @@ inside 'uci del_list dhcp.@dnsmasq[0].server=192.168.1.20; uci del_list dhcp.@dn
     uci commit dhcp'
 check "DHCP names both before the end" yes "$(pairs_with 192.168.1.20 dhcp-option=lan,6,0.0.0.0,192.168.1.20)"
 inside 'killall pair-dhcp'
-inside "$(commands 4)"
+inside "$(commands 5)"
 check "going back from port 53 restores dnsmasq" "$settings | $told" "$(inside 'uci show dhcp') | $(dnsmasq_was_told)"
 if [ "$failures" -gt 0 ]; then
     inside 'logread | grep ampulexd | tail -20; ls -la /etc/ampulex /var/lib/ampulex' || true

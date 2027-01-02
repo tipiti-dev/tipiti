@@ -64,6 +64,7 @@ mod linux {
     use crate::app::Paths;
     use ampulex_platform::{
         firewall::Firewall,
+        interfaces,
         privileges::{
             User, become_user, die_with_parent, give_config, give_directory, is_root, own_program, user,
         },
@@ -72,6 +73,7 @@ mod linux {
     use ampulex_protocol::config::MAX_SHARED_ADDRESSES;
     use ampulex_proxy::ipc;
     use std::{
+        net::SocketAddr,
         os::{fd::OwnedFd, unix::net::UnixStream as StdStream},
         path::PathBuf,
         process::{ExitStatus, Stdio},
@@ -143,6 +145,21 @@ mod linux {
 
     fn describe(status: std::io::Result<ExitStatus>) -> String {
         status.map_or_else(|e| e.to_string(), |s| s.to_string())
+    }
+
+    /// The core may only have queries sent to this machine.
+    fn own_targets(plan: &Plan) -> Result<(), String> {
+        let Some(names) = plan.names.as_ref().filter(|names| !names.targets.is_empty()) else {
+            return Ok(());
+        };
+        let own = interfaces::addresses().map_err(|e| format!("cannot list network interfaces: {e}"))?;
+        let is_own = |target: &SocketAddr| own.iter().any(|own| own.address == target.ip());
+        match names.targets.iter().find(|(_, target)| !is_own(target)) {
+            Some((_, target)) => {
+                Err(format!("invalid target for DNS: {target} | expected: an address of this machine"))
+            }
+            None => Ok(()),
+        }
     }
 
     impl Supervisor {
@@ -242,7 +259,10 @@ mod linux {
                     let owner = self.proxy_user.or(self.core_user).map_or(0, |u| u.uid);
                     let result = match &self.proxy {
                         None => Err("the proxy is not running".into()),
-                        Some(_) => firewall.check_owner(plan.port, owner).and_then(|()| firewall.apply(plan)),
+                        Some(_) => firewall
+                            .check_owner(plan.port, owner)
+                            .and_then(|()| own_targets(&plan))
+                            .and_then(|()| firewall.apply(plan)),
                     };
                     Some(Event::Redirect(result.err()))
                 }
@@ -292,6 +312,23 @@ mod linux {
             if let Some(mut proxy) = self.proxy.take() {
                 let _ = proxy.kill().await;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ampulex_platform::firewall::NamePlan;
+
+        #[test]
+        fn queries_are_sent_only_to_addresses_of_this_machine() {
+            let to = |address: &str| {
+                let targets = vec![("lan".to_owned(), address.parse().unwrap())];
+                own_targets(&Plan { names: Some(NamePlan { targets, exempt: vec![] }), ..Plan::default() })
+            };
+            assert_eq!(to("127.0.0.1:53"), Ok(()));
+            assert!(to("192.0.2.1:53").unwrap_err().starts_with("invalid target for DNS: 192.0.2.1:53"));
+            assert_eq!(own_targets(&Plan::default()), Ok(()));
         }
     }
 }

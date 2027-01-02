@@ -42,6 +42,7 @@ const SECTIONS: [id: string, label: string][] = [
 export function ProxyPage({ capabilities }: PageProps) {
   const saved = useStore((s) => s.saved?.proxy.enabled ?? false);
   const redirects = useStore((s) => s.value<boolean>('transparent.enabled'));
+  const captures = useStore((s) => s.value<boolean>('transparent.redirect_dns'));
   const first = useStore((s) => s.first);
   const { data, reload } = usePolling<ProxyStatus>('/proxy', 3);
   const then = (request: Promise<unknown>) => request.then(reload);
@@ -245,6 +246,21 @@ export function ProxyPage({ capabilities }: PageProps) {
         <div class="halves">
           <Lines path="transparent.interfaces" label="LAN interfaces" placeholder="br-lan" />
         </div>
+        <Toggle
+          path="transparent.redirect_dns"
+          label="Answer queries to other DNS servers"
+          help="For devices and apps with a DNS server of their own, such as 8.8.8.8. DNS over TLS and QUIC to other servers is refused, so a phone with a provider as its private DNS has no internet until that is off."
+        />
+        {captures && (
+          <div class="halves">
+            <Lines
+              path="transparent.dns_exempt"
+              label="Devices that may ask others"
+              placeholder="192.168.1.5"
+              help="Such as a DNS server of your own in this network."
+            />
+          </div>
+        )}
         <div class="grid">
           <Num path="transparent.port" label="Internal port" min={1} max={65535} />
         </div>
