@@ -213,7 +213,8 @@ into effect is in the bar after the save.
 
 - The link that the daemon prints contains the setup token, so the form does not ask for it. Without that link, or when
   the token is refused, it does and says where to find it on each system.
-- Until the first query arrives, the overview says which address to enter in the router.
+- Until the first query arrives, the overview has the steps for the router with the address to enter, and what to look at
+  when nothing arrives. It then names the first device, and the steps go with "Done" or another visit.
 - The enrollment page is for the device that gets the certificate, often a phone. It begins with what the certificate
   lets this server read, and puts the steps for the visitor's own system first. It has no script.
 
