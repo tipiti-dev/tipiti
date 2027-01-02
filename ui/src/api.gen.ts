@@ -91,6 +91,13 @@ export interface CheckResult {
   safe_name?: string | null;
 }
 
+/** What a configuration file means before it is used. */
+export interface CheckedConfig {
+  config: Config;
+  /** Files that it names and that the daemon cannot read. */
+  missing: NamedFile[];
+}
+
 export interface Config {
   device: DeviceConfig[];
   dns: DnsConfig;
@@ -120,6 +127,10 @@ export interface ConfigIssue {
   message: string;
   /** Dotted path of the setting, such as `dns.pool.0.name`. */
   path: string;
+}
+
+export interface ConfigText {
+  toml: string;
 }
 
 export interface Count {
@@ -362,6 +373,13 @@ export interface MemoryUse {
   limits: LimitUse[];
   /** Resident memory of the core process; 0 when unknown. */
   resident: number;
+}
+
+/** A file that a setting names. */
+export interface NamedFile {
+  file: string;
+  /** The setting, such as `panel.cert`. */
+  path: string;
 }
 
 export interface NewToken {

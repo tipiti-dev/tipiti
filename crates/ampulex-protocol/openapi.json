@@ -298,6 +298,26 @@
         ],
         "type": "object"
       },
+      "CheckedConfig": {
+        "description": "What a configuration file means before it is used.",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/Config"
+          },
+          "missing": {
+            "description": "Files that it names and that the daemon cannot read.",
+            "items": {
+              "$ref": "#/components/schemas/NamedFile"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "config",
+          "missing"
+        ],
+        "type": "object"
+      },
       "Config": {
         "additionalProperties": false,
         "properties": {
@@ -577,6 +597,17 @@
         "required": [
           "path",
           "message"
+        ],
+        "type": "object"
+      },
+      "ConfigText": {
+        "properties": {
+          "toml": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "toml"
         ],
         "type": "object"
       },
@@ -1478,6 +1509,23 @@
           "resident",
           "available",
           "limits"
+        ],
+        "type": "object"
+      },
+      "NamedFile": {
+        "description": "A file that a setting names.",
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The setting, such as `panel.cert`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "file"
         ],
         "type": "object"
       },
@@ -3234,6 +3282,52 @@
           }
         ],
         "summary": "Validate, apply and save the configuration"
+      }
+    },
+    "/api/v1/config/check": {
+      "post": {
+        "operationId": "CheckConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigText"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckedConfig"
+                }
+              }
+            },
+            "description": "Validate a configuration file without using it"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Validate a configuration file without using it"
       }
     },
     "/api/v1/config/raw": {

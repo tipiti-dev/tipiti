@@ -1988,3 +1988,83 @@ fn own_authorities_are_trusted_without_a_restart() {
     let status = daemon.api("GET", "/status", None);
     assert!(!warnings(&status).contains("home-ca.pem"), "{}", status.body);
 }
+
+/// Runs the command on the files of a daemon.
+fn command(directory: &Path, arguments: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ampulexd"))
+        .args(arguments)
+        .arg("--config")
+        .arg(directory.join("ampulex.toml"))
+        .arg("--data")
+        .arg(directory.join("data"))
+        .output()
+        .unwrap()
+}
+
+#[cfg(not(feature = "backup"))]
+#[test]
+fn a_build_without_backups_says_so() {
+    let directory = std::env::temp_dir().join("ampulexd-no-backup");
+    for name in ["backup", "restore"] {
+        let output = command(&directory, &[name, "ampulex.backup"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains("this build has no command"), "{output:?}");
+    }
+}
+
+#[cfg(feature = "backup")]
+#[test]
+fn a_backup_of_a_running_daemon_brings_everything_back() {
+    let upstream = FakeUpstream::start();
+    let mut daemon = Daemon::start(&upstream, "");
+    let printed = fs::read_to_string(daemon.directory.join("output.txt")).unwrap();
+    let token = printed.lines().find_map(|line| line.split_once("setup token: ")).unwrap().1;
+    let password = json!({ "token": token, "password": "a long password" });
+    assert_eq!(daemon.api("POST", "/setup", Some(&password)).status, 200);
+    let created = daemon.api("POST", "/tokens", Some(&json!({ "name": "script", "scope": "full" }))).json();
+    let config = fs::read(daemon.directory.join("ampulex.toml")).unwrap();
+    let backup = daemon.directory.join("ampulex.backup");
+    let backup = backup.to_str().unwrap();
+
+    let output = command(&daemon.directory, &["backup", backup]);
+    assert!(output.status.success(), "backup: {output:?}");
+    assert_eq!(daemon.resolve("free.example"), "192.0.2.1", "DNS goes on");
+    let output = command(&daemon.directory, &["restore", backup]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && error.contains("ampulexd is running"), "restore: {output:?}");
+
+    let changed = change_config(&daemon, |config| config["server"]["name"] = "changed".into());
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let id = daemon.api("GET", "/tokens", None).json()[0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(daemon.api("DELETE", &format!("/tokens/{id}"), None).status, 200);
+    daemon.kill();
+    let output = command(&daemon.directory, &["restore", backup]);
+    assert!(output.status.success(), "restore: {output:?}");
+    assert_eq!(fs::read(daemon.directory.join("ampulex.toml")).unwrap(), config);
+
+    daemon.start_again();
+    daemon.token = created["token"].as_str().unwrap().into();
+    assert_eq!(daemon.api("GET", "/status", None).status, 200, "with the token that was deleted");
+    let login =
+        http(daemon.panel, "POST", "/api/v1/login", &[], Some(&json!({ "password": "a long password" })));
+    assert_eq!(login.status, 200, "{}", login.body);
+    assert_eq!(daemon.resolve("ads.example"), "0.0.0.0", "the lists are still there");
+}
+
+#[test]
+fn a_file_of_settings_is_checked_before_it_is_used() {
+    let upstream = FakeUpstream::start();
+    let daemon = Daemon::start(&upstream, "");
+    let before = daemon.api("GET", "/config", None).json();
+    let missing = daemon.directory.join("gone.pem").display().to_string();
+    let toml = format!("[server]\nname = \"new\"\nextra_authorities = ['{missing}']\n");
+    let checked = daemon.api("POST", "/config/check", Some(&json!({ "toml": toml })));
+    assert_eq!(checked.status, 200, "{}", checked.body);
+    assert_eq!(checked.json()["config"]["server"]["name"], "new");
+    let expected = json!([{ "path": "server.extra_authorities.0", "file": missing }]);
+    assert_eq!(checked.json()["missing"], expected);
+
+    let refused = daemon.api("POST", "/config/check", Some(&json!({ "toml": "[dns]\nport = 0\n" })));
+    assert_eq!((refused.status, &refused.json()["issues"][0]["path"]), (422, &json!("dns.port")));
+    assert_eq!(daemon.api("GET", "/config", None).json(), before, "nothing was changed");
+}

@@ -158,6 +158,55 @@ export function Action(props: {
   );
 }
 
+/** A button that asks for a file of this computer, and reports what is wrong with it. */
+export function ChooseFile(props: {
+  run: (file: File) => Promise<unknown>;
+  accept: string;
+  kind?: 'link';
+  confirm?: string;
+  children: ComponentChildren;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState('');
+  return (
+    <>
+      <button
+        type="button"
+        class={props.kind ?? ''}
+        onClick={() => {
+          if (!props.confirm || window.confirm(props.confirm)) input.current?.click();
+        }}
+      >
+        {props.children}
+      </button>
+      <input
+        ref={input}
+        type="file"
+        hidden
+        accept={props.accept}
+        onChange={async (e) => {
+          const field = e.currentTarget;
+          const file = field.files?.[0];
+          if (!file) return;
+          setError('');
+          try {
+            await props.run(file);
+          } catch (failure) {
+            setError(messageOf(failure));
+          }
+          // So that the same file can be chosen again once it is corrected.
+          field.value = '';
+        }}
+      />
+      {error && (
+        <span class="issue" role="alert">
+          {error}
+        </span>
+      )}
+    </>
+  );
+}
+
 /** How long blocking can be paused, for the network or a device. */
 export const PauseButtons = ({ pause }: { pause: (seconds: number) => () => Promise<unknown> }) => (
   <>

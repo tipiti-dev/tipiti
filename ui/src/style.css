@@ -309,6 +309,11 @@ html:has(.sections) {
 .empty {
   margin: 0.5rem 0;
 }
+/* What an uploaded file changes, above the editor with its text. */
+.review {
+  margin-bottom: 0.75rem;
+  overflow-wrap: anywhere;
+}
 .num {
   text-align: right;
   font-variant-numeric: tabular-nums;

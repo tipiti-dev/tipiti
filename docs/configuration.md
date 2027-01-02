@@ -1016,71 +1016,57 @@ Copy-Item C:\ProgramData\Ampulex.old\* C:\ProgramData\Ampulex -Recurse -Force
 powershell -ExecutionPolicy Bypass -File install.ps1 -Repair
 ```
 
-`-Repair` gives the service all files in its directory. The last three commands also restore a
-backup, with its path in place of `C:\ProgramData\Ampulex.old`.
+`-Repair` gives the service all files in its directory.
 
 ## Back up and move
 
-A backup is a copy of the configuration and the data directories. It holds the password hash, and with the proxy also the
-keys of the CA, so keep it as private as those. Stop Ampulex first, so that no file changes while it is copied. To move an
-installation, install Ampulex on the new machine, and restore there.
+One command writes everything that Ampulex cannot get again into a file, also while it runs. Another one puts it back,
+on the same machine or a new one where Ampulex is installed. Ampulex has to be stopped for that.
 
-These can be left out: `lists` in the data directory (downloaded again, so nothing is blocked by them until then), `log`
-(the query log and its statistics, gone for good) and `url-rules` in the proxy's directory (compiled again). Copy list
-files and certificates that the configuration names in other places, too.
+| System | Back up | Restore |
+|---|---|---|
+| Linux | `sudo ampulexd backup ampulex.backup` | `sudo systemctl stop ampulexd`<br>`sudo ampulexd restore ampulex.backup`<br>`sudo systemctl start ampulexd` |
+| Windows, in a terminal of an administrator | `& "$env:ProgramFiles\Ampulex\ampulexd.exe" backup ampulex.backup` | `Stop-Service ampulexd`<br>`& "$env:ProgramFiles\Ampulex\ampulexd.exe" restore ampulex.backup`<br>`Start-Service ampulexd` |
+| Docker | `docker run --rm --volumes-from ampulex -v "$PWD":/backup ampulex backup /backup/ampulex.backup` | `docker stop ampulex`<br>`docker run --rm --volumes-from ampulex -v "$PWD":/backup ampulex restore /backup/ampulex.backup`<br>`docker start ampulex` |
+| OpenWrt | `(umask 077; tar -czf /tmp/ampulex.backup -C / etc/ampulex)` | `/etc/init.d/ampulexd stop`<br>`tar -xzpf /tmp/ampulex.backup -C /`<br>`/etc/init.d/ampulexd start` |
 
-**Linux with systemd.** Leave `var/lib/ampulex-proxy` out of the command if you never turned the proxy on:
+In the commands for Docker, the first `ampulex` is the container and the second the image, such as
+`ghcr.io/ampulex-dev/ampulex` with its version if you did not build it.
 
-```sh
-sudo systemctl stop ampulexd
-sudo sh -c 'umask 077 && tar -czf ampulex-backup.tar.gz -C / etc/ampulex var/lib/ampulex var/lib/ampulex-proxy'
-sudo systemctl start ampulexd
-```
+Builds for routers do not have the commands of Ampulex, which would make them 2% larger. There, `tar` copies the one
+directory that matters, and the rest of this section is not about that copy. `/tmp` is in memory, so copy the file to
+another machine, for example with `scp -O root@192.168.1.1:/tmp/ampulex.backup .`. A firmware upgrade with `sysupgrade`
+that keeps settings needs no backup, as it keeps `/etc/ampulex`. To move from a router to another system, take the
+[settings only](#settings-only).
 
-To restore, on a machine where Ampulex is installed:
+**What is in it.** The configuration, the password hash, API tokens, certificates, the pairing and, with the proxy, the
+CA with its private key. Lists and compiled rules are made again. `--with-log` adds the query log on the disk. Files that
+the configuration names in other places, such as your own certificates and lists, are not in it. The command names them,
+and a restore names those that are missing.
 
-```sh
-sudo systemctl stop ampulexd
-sudo tar -xzpf ampulex-backup.tar.gz -C /
-sudo systemctl start ampulexd
-```
-
-**Windows.** In a terminal of an administrator, `Stop-Service ampulexd`, copy `C:\ProgramData\Ampulex`, then
-`Start-Service ampulexd`. [Windows](#windows) above has the commands to restore it.
-
-**Docker.** The image has no shell, so another container reads and writes the volumes:
-
-```sh
-docker stop ampulex
-docker run --rm -v ampulex-config:/all/etc/ampulex -v ampulex-data:/all/var/lib -v "$PWD":/backup alpine \
-  sh -c 'umask 077 && tar -czf /backup/ampulex-backup.tar.gz -C /all etc/ampulex var/lib'
-docker start ampulex
-```
-
-To restore, stop the container if there is one, and unpack into the volumes before you start it:
+**Keep it secret.** Only the account that made the file can read it. Whoever gets it can use your tokens and, with the key
+of the CA, imitate every site for the devices that trust it. To store it elsewhere, encrypt it, for example with
+[age](https://age-encryption.org):
 
 ```sh
-docker run --rm -v ampulex-config:/all/etc/ampulex -v ampulex-data:/all/var/lib -v "$PWD":/backup alpine \
-  tar -xzpf /backup/ampulex-backup.tar.gz -C /all
+age -p -o ampulex.backup.age ampulex.backup
+age -d -o ampulex.backup ampulex.backup.age
 ```
 
-**OpenWrt.** Everything to keep is in `/etc/ampulex`; lists and logs are in memory. Copy the file to another machine:
+**How a restore works.** It checks the whole file first, and changes nothing if something is wrong. A backup of an older
+version works. One of a newer version is refused: update Ampulex first. What the backup replaces stays in `before-restore`
+until the next restore: in the data directory, and for the CA in the directory of the proxy. These files have secrets too,
+so delete them once everything works. A CA stays if the backup has none. After a power failure in the middle of a restore,
+Ampulex does not start until you run the same restore again.
 
-```sh
-/etc/init.d/ampulexd stop
-(umask 077 && tar -czf /tmp/ampulex-backup.tar.gz -C / etc/ampulex)
-/etc/init.d/ampulexd start
-```
+If Ampulex runs with `--config`, `--data`, `--cache` or `--proxy-data`, or with their variables, give the commands the same.
+A location in the configuration has to be valid on the new system: `C:\lists\own.txt` is refused on Linux. The file is a `tar` archive in gzip, so `tar -tzf ampulex.backup` shows its content.
 
-To restore, install the package, copy the file back to `/tmp`, and:
+### Settings only
 
-```sh
-/etc/init.d/ampulexd stop
-tar -xzpf /tmp/ampulex-backup.tar.gz -C /
-/etc/init.d/ampulexd start
-```
+In the panel, **Download** under Settings, Configuration file, saves the configuration as a file, and **Upload** opens
+one. The panel then shows what the file changes and which files the server lacks, and nothing changes before **Save
+file**. On a new machine, **Restore from a file** in the first setup does the same once the password is set.
 
-A firmware upgrade with `sysupgrade` that keeps settings needs none of this, as it keeps `/etc/ampulex`.
-
-The commands above keep the owners of the files. Files that root copies into a data directory in another way belong to
-root. When Ampulex starts, it takes over those that are directly in such a directory, not those in folders below it.
+This file does not have the password of the panel, the API tokens or the CA. The panel never gets the key of the CA. If the
+address of a list has a password in it, the file is called `ampulex-private.toml`.

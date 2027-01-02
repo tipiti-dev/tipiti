@@ -666,6 +666,7 @@ async fn api<B: Backend>(
         RouteId::PutConfig => ok(backend.put_config(read(request, body).await?).await?),
         RouteId::GetRawConfig => ok(backend.raw_config()),
         RouteId::PutRawConfig => ok(backend.put_raw_config(read(request, body).await?).await?),
+        RouteId::CheckConfig => ok(backend.check_config(read(request, body).await?).await?),
         RouteId::ReloadConfig => ok(backend.reload_config().await?),
         RouteId::Upstreams => ok(backend.upstreams()),
         RouteId::LogExport => ok(backend.log_export()),
@@ -915,6 +916,9 @@ mod tests {
             unimplemented!()
         }
         async fn put_raw_config(&self, _: RawConfig) -> ApiResult<Applied> {
+            unimplemented!()
+        }
+        async fn check_config(&self, _: ConfigText) -> ApiResult<CheckedConfig> {
             unimplemented!()
         }
         async fn reload_config(&self) -> ApiResult<Applied> {

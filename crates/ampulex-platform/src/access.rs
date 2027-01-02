@@ -1,9 +1,16 @@
 //! Access lists of Windows. Directories below `C:\ProgramData` let every local
 //! user read their files unless they have a list of their own.
 
-use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
+use std::{
+    ffi::c_void,
+    fs::File,
+    io,
+    os::windows::{ffi::OsStrExt, io::FromRawHandle},
+    path::Path,
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree},
+    Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -11,9 +18,12 @@ use windows_sys::Win32::{
         },
         DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
-    Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW},
+    Storage::FileSystem::{
+        CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, GetVolumeInformationW,
+        GetVolumePathNameW,
+    },
     System::SystemServices::FILE_PERSISTENT_ACLS,
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -157,6 +167,52 @@ fn check_owner(path: &Path, owner: &str, user: &str) -> io::Result<()> {
     ))
 }
 
+/// The description of something that only `user`, the system and administrators
+/// may use, and that takes nothing over from its parent.
+fn private_descriptor(inheritance: &str, user: &str) -> io::Result<Local> {
+    let entry = |account: &str| format!("(A;{inheritance};FA;;;{account})");
+    let list = format!("D:P{}{}{}", entry("SY"), entry("BA"), entry(user));
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the text ends with a zero, and `descriptor` receives the result.
+    check(unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(list.as_ref()).as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    })?;
+    Ok(Local(descriptor))
+}
+
+/// Creates a file that is closed to others from its first moment. One that is
+/// closed later could be open elsewhere already.
+pub fn create_private_file(path: &Path) -> io::Result<File> {
+    let descriptor = private_descriptor("", &current_user()?)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: the path ends with a zero, and the descriptor outlives the call.
+    let handle = unsafe {
+        CreateFileW(
+            wide(path.as_os_str()).as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            &raw const attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle is open, and nothing else has it.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
 /// Closes a directory and what is in it to all but the account of this process,
 /// the system and administrators. Refuses one of another account. Does nothing
 /// on a file system without access lists.
@@ -173,19 +229,8 @@ pub fn make_private(directory: &Path) -> io::Result<()> {
         return Ok(());
     }
     check_owner(directory, &owner(directory)?, &user)?;
-    // P: nothing from the parent. OICI: also for files and directories inside.
-    let list = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user})");
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: the text ends with a zero, and `descriptor` receives the result.
-    check(unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            wide(list.as_ref()).as_ptr(),
-            SDDL_REVISION_1,
-            &raw mut descriptor,
-            null_mut(),
-        )
-    })?;
-    let descriptor = Local(descriptor);
+    // OICI: also for files and directories inside.
+    let descriptor = private_descriptor("OICI", &user)?;
     let mut entries = null_mut();
     let (mut is_present, mut is_default) = (0, 0);
     // SAFETY: the descriptor is valid, and the result points into it.

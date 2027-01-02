@@ -10,11 +10,13 @@ license.workspace = true
 [features]
 default = ["standard"]
 # Everything. OpenWrt minimal builds use `--no-default-features`.
-standard = ["panel", "quic", "proxy", "https"]
+standard = ["panel", "quic", "proxy", "https", "backup"]
 panel = ["ampulex-api/panel"]
 quic = ["ampulex-dns/quic"]
 # DNS over HTTPS for clients; DNS over TLS is always there.
 https = ["ampulex-dns/https"]
+# The commands `backup` and `restore`, about 110 KB in a build for routers.
+backup = []
 # HTTP proxy with optional inspection.
 proxy = ["dep:ampulex-proxy"]
 

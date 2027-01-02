@@ -39,6 +39,7 @@ import {
   settle,
   show,
   type,
+  upload,
 } from './dom.ts';
 
 const page = browser();
@@ -348,7 +349,8 @@ test('the first setup says that the password is set, though the profile was not 
 });
 
 describe('the setup form', () => {
-  const needed = () => [...page.root.querySelectorAll('input')].map((field) => field.type);
+  const needed = () =>
+    [...page.root.querySelectorAll('input')].filter((field) => !field.hidden).map((field) => field.type);
   beforeEach(() => {
     page.daemon.on('GET /info', () => ({ name: 'Ampulex', setup_required: true, authenticated: false }));
   });
@@ -357,6 +359,40 @@ describe('the setup form', () => {
     await show(page, <App />);
     expect(needed()).toEqual(['text', 'password', 'password']);
     expect(page.root.textContent).toContain('journalctl');
+  });
+
+  test('shows what a chosen file changes once the password is set', async () => {
+    location.hash = '#setup=abc123';
+    let sent: unknown;
+    page.daemon.on('POST /setup', (body) => {
+      sent = body;
+      loggedIn();
+      return { csrf: 'c' };
+    });
+    page.daemon.on('GET /config', () => document_(config()));
+    page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '' }));
+    page.daemon.on('POST /config/check', () => ({
+      config: setPath(config(), 'dns.port', 5353),
+      missing: [],
+    }));
+    emptySettings();
+    await show(page, <App />);
+    await choose(find(page.root, 'select'), 'full');
+    expect(button(page.root, 'Restore from a file').type).toBe('button');
+    await upload(page, new File(['# old'], 'old.toml'));
+    expect(page.root.textContent).toContain('the panel shows what old.toml changes');
+    for (const field of page.root.querySelectorAll<HTMLInputElement>('input[type="password"]'))
+      await type(field, 'a long password');
+    await act(async () => {
+      find(page.root, 'form').dispatchEvent(new page.window.Event('submit') as never);
+    });
+    await settle();
+    expect(sent).toEqual({ token: 'abc123', password: 'a long password' });
+    expect(location.hash).toBe('#settings/file');
+    // The fake browser does not say so by itself.
+    await act(() => void dispatchEvent(new Event('hashchange')));
+    await settle();
+    expect(page.root.textContent).toContain('dns.port: 53 → 5353');
   });
 
   test('takes the token from the link, and shows it when it is refused', async () => {
@@ -369,7 +405,8 @@ describe('the setup form', () => {
     await show(page, <App />);
     expect(needed()).toEqual(['password', 'password']);
     expect(page.window.document.activeElement).toBe(input('input[type="password"]') as never);
-    for (const field of page.root.querySelectorAll('input')) await type(field, 'a long password');
+    for (const field of page.root.querySelectorAll<HTMLInputElement>('input[type="password"]'))
+      await type(field, 'a long password');
     await act(async () => {
       find(page.root, 'form').dispatchEvent(new page.window.Event('submit') as never);
     });
@@ -640,6 +677,123 @@ describe('the configuration file as text', () => {
     await show(page, <p />);
     await show(page, <Settings />);
     expect(text().value).toBe('# new');
+  });
+});
+
+describe('settings as a file', () => {
+  /** The settings page with a daemon that says what a file means. */
+  async function opened(checked: unknown, now = config()) {
+    page.daemon.on('GET /config/raw', () => ({ revision: 'r1', toml: '# in use' }));
+    page.daemon.on('GET /config', () => document_(now));
+    page.daemon.on('POST /config/check', () => checked);
+    emptySettings();
+    store.saved = store.draft = now;
+    await show(page, <Settings />);
+    await upload(page, new File(['# uploaded'], 'old.toml'));
+  }
+  const text = () => find<HTMLTextAreaElement>(page.root, 'textarea.code');
+  const review = () => find(page.root, '#settings\\/file [role="status"]').textContent;
+
+  test('an upload says what it changes, and only a save uses it', async () => {
+    const next = setPath(config(), 'dns.port', 5353);
+    await opened({ config: next, missing: [{ path: 'panel.cert', file: '/etc/own.pem' }] });
+    expect(review()).toContain('old.toml changes these settings once you save it:dns.port: 53 → 5353');
+    expect(review()).toContain('/etc/own.pem panel.cert');
+    expect(text().value).toBe('# uploaded');
+    expect(page.daemon.requests.filter((request) => request.startsWith('PUT'))).toEqual([]);
+
+    let sent: unknown;
+    page.daemon.on('PUT /config/raw', (body) => {
+      sent = body;
+      return { revision: 'r2', warnings: [] };
+    });
+    await click(button(page.root, 'Save file'));
+    expect(sent).toEqual({ revision: 'r1', toml: '# uploaded' });
+    expect(page.root.textContent).not.toContain('once you save it');
+  });
+
+  test('the command for backups is named only where there is one', async () => {
+    emptySettings();
+    for (const proxy of [true, false]) {
+      await show(page, <Settings capabilities={{ proxy } as Capabilities} />);
+      const card = find(page.root, '#settings\\/file').textContent ?? '';
+      expect([proxy, card.includes('ampulexd backup')]).toEqual([proxy, proxy]);
+      expect(card).toContain('The login and the API tokens are not in it');
+    }
+  });
+
+  test('a file that is not valid can be corrected', async () => {
+    const issues = [
+      { path: 'dns.port', message: 'invalid port: 0' },
+      { path: 'panel.port', message: 'invalid port: 0' },
+    ];
+    await opened(new Refusal(422, '2 settings are invalid', issues));
+    expect(review()).toContain('dns.port: invalid port: 0\npanel.port: invalid port: 0');
+    await type(text(), '# corrected');
+    expect(page.root.textContent).not.toContain('cannot be used as it is');
+    expect(button(page.root, 'Save file').disabled).toBe(false);
+  });
+
+  test('the settings in use change nothing', async () => {
+    await opened({ config: config(), missing: [] });
+    expect(review()).toBe('old.toml has the settings that are in use.');
+  });
+
+  test('a long list of changes ends with their number', async () => {
+    const limits = (size: number) =>
+      Object.fromEntries(Array.from({ length: size }, (_, n) => [`limit${n}`, 1]));
+    for (const [size, last] of [
+      [30, 'limits.limit29: nothing → 1'],
+      [31, '1 more'],
+    ] as const) {
+      const now = setPath(config(), 'limits', {});
+      await opened({ config: setPath(now, 'limits', limits(size)), missing: [] }, now);
+      const lines = [...page.root.querySelectorAll('#settings\\/file li')].map((line) => line.textContent);
+      expect(lines.at(-1)).toBe(last);
+    }
+  });
+
+  test('an upload asks before it replaces edited text, and says what is wrong with a file', async () => {
+    await opened({ config: config(), missing: [] });
+    await type(text(), '# edited');
+    const questions = confirms(page, false);
+    await click(button(page.root, 'Upload'));
+    expect(questions.asked).toEqual(['Unsaved changes of the text are lost. Continue?']);
+    await upload(page, new File([new Uint8Array([0x1f, 0x8b, 8])], 'ampulex.backup'));
+    expect(page.root.textContent).toContain('ampulexd restore ampulex.backup');
+    expect(text().value).toBe('# edited');
+  });
+
+  test('a download is marked as private when a list has a password', async () => {
+    const names: string[] = [];
+    const blobs: Blob[] = [];
+    const original = [URL.createObjectURL, URL.revokeObjectURL] as const;
+    URL.createObjectURL = (blob: Blob) => `blob:${blobs.push(blob)}`;
+    URL.revokeObjectURL = () => {};
+    page.window.document.addEventListener('click', (event) => {
+      const link = event.target as unknown as HTMLAnchorElement;
+      if (link.download) names.push(link.download);
+    });
+    const create = page.window.document.createElement.bind(page.window.document);
+    // A link that is in no document tells nobody else of its click.
+    page.window.document.createElement = ((name: string) => {
+      const element = create(name);
+      if (name === 'a')
+        element.click = () => void names.push((element as unknown as HTMLAnchorElement).download);
+      return element;
+    }) as typeof create;
+    try {
+      const secret = setPath(config(), 'filter.list.0.url', 'https://me:secret@ads.example/list');
+      for (const now of [config(), secret]) {
+        await opened({ config: now, missing: [] }, now);
+        await click(button(page.root, 'Download'));
+      }
+      expect(page.root.textContent).toContain('Keep a download private');
+    } finally {
+      [URL.createObjectURL, URL.revokeObjectURL] = original;
+    }
+    expect(names).toEqual(['ampulex.toml', 'ampulex-private.toml']);
+    expect(await blobs[0]?.text()).toBe('# in use');
   });
 });
 

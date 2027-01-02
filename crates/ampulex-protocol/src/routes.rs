@@ -88,6 +88,7 @@ routes! {
     PutConfig Put "/config" private ("ConfigDocument") -> ("Applied") [] "Validate, apply and save the configuration";
     GetRawConfig Get "/config/raw" private ("") -> ("RawConfig") [] "Configuration file as text";
     PutRawConfig Put "/config/raw" private ("RawConfig") -> ("Applied") [] "Validate, apply and save the configuration file";
+    CheckConfig Post "/config/check" private ("ConfigText") -> ("CheckedConfig") [] "Validate a configuration file without using it";
     ReloadConfig Post "/config/reload" private ("") -> ("Applied") [] "Read the configuration file again";
     Upstreams Get "/upstreams" private ("") -> ("UpstreamStatus[]") [] "Health of every upstream";
     TestUpstream Post "/upstreams/test" private ("UpstreamTest") -> ("UpstreamTestResult") [] "Send one query to an upstream";

@@ -77,6 +77,28 @@ try {
     $null = & $ampulex set proxy.enabled true
     Assert-Equal 'the proxy runs beside it' 'yes' (Wait-Until { @(Get-Process ampulexd).Count -eq 2 })
 
+    # The commands of the guide, by an administrator for the account of the service.
+    $backup = Join-Path $env:TEMP 'ampulex-test.backup'
+    $root_key = "$settings\data\proxy\root-key.pem"
+    Assert-Equal 'there is a CA' 'yes' (Wait-Until { Test-Path "$settings\data\proxy\intermediate-cert.pem" })
+    $output = & $ampulexd backup $backup
+    Assert-Equal 'the running service can be backed up' 'True' "$([bool]($output -match 'the CA and its private key'))"
+    $key = (Get-FileHash $root_key).Hash
+    $null = & $ampulex set filter.update_hours 14
+    Stop-Service ampulexd
+    Remove-Item -LiteralPath $root_key
+    $output = & $ampulexd restore $backup
+    Assert-Equal 'the CA is back' $key (Get-FileHash $root_key).Hash
+    foreach ($path in $root_key, "$settings\ampulex.toml") {
+        Assert-Equal "nobody else reads the restored $path" $expected (& $allowed $path)
+    }
+    Start-Service ampulexd
+    Assert-Equal 'it runs with the restored files' 'yes' (Wait-Until { (Test-Health) -and @(Get-Process ampulexd).Count -eq 2 })
+    Assert-Equal 'the settings are back' '13' "$(& $ampulex get filter.update_hours)"
+    $null = & $ampulex set filter.update_hours 13
+    Remove-Item -LiteralPath $backup
+    $first = Get-MainProcess
+
     Stop-Process -Id $first -Force
     Assert-Equal 'it comes back after a crash' 'yes' `
         (Wait-Until { (Get-MainProcess) -notin 0, $first -and (Test-Health) })

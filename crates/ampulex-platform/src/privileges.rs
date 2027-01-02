@@ -240,6 +240,59 @@ pub fn become_user(user: User, bind_low_ports: bool) -> io::Result<()> {
     }
 }
 
+/// Takes the rights that `user` has on files until the result is dropped, and
+/// then goes on as root. What is created belongs to `user`, and a link that
+/// `user` planted leads nowhere that `user` could not go. For commands with a
+/// single thread: the whole process changes meanwhile.
+#[cfg(target_os = "linux")]
+pub fn act_as(user: User) -> io::Result<ActingAs> {
+    // SAFETY: with a length of 0, the call only counts. Then the list has room
+    // for that many.
+    let root = unsafe {
+        let count = libc::getgroups(0, std::ptr::null_mut());
+        check(count)?;
+        let mut groups = vec![0; count as usize];
+        check(libc::getgroups(count, groups.as_mut_ptr()))?;
+        ActingAs { group: libc::getegid(), groups }
+    };
+    // SAFETY: plain system calls. The user comes last, as only root may change
+    // the groups.
+    unsafe {
+        check(libc::setgroups(0, std::ptr::null()))?;
+        check(libc::setegid(user.gid))?;
+        check(libc::seteuid(user.uid))?;
+    }
+    Ok(root)
+}
+
+#[cfg(target_os = "linux")]
+fn check(result: libc::c_int) -> io::Result<()> {
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// What root had before [`act_as`].
+#[cfg(target_os = "linux")]
+pub struct ActingAs {
+    group: libc::gid_t,
+    groups: Vec<libc::gid_t>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ActingAs {
+    fn drop(&mut self) {
+        // SAFETY: plain system calls, and the list has the given length.
+        let back = unsafe {
+            check(libc::seteuid(0))
+                .and_then(|()| check(libc::setegid(self.group)))
+                .and_then(|()| check(libc::setgroups(self.groups.len() as _, self.groups.as_ptr())))
+        };
+        if let Err(error) = back {
+            eprintln!("ampulexd: cannot go on as root: {error}");
+            std::process::abort();
+        }
+    }
+}
+
 /// Asks the kernel to kill this process when its parent dies. The parent
 /// thread counts, so the parent must start children from its main thread.
 #[cfg(target_os = "linux")]
@@ -405,6 +458,33 @@ mod tests {
         assert!(!is_ours(), "with another file at the name");
         std::fs::rename(&secret, &name).unwrap();
         assert!(is_ours(), "with its only name here");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// CI runs this one alone, because the whole process changes its user.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs root and a process of its own"]
+    fn work_as_a_user_has_the_rights_of_that_user_only() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("ampulex-as-user-{}", std::process::id()));
+        let data = base.join("data");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let user = User { uid: 12345, gid: 12346 };
+        give_directory(&data, user).unwrap();
+        std::fs::write(base.join("secret"), "x").unwrap();
+        // For root and its group only.
+        std::fs::set_permissions(base.join("secret"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(base.join("secret"), data.join("planted")).unwrap();
+        let acting = act_as(user).unwrap();
+        std::fs::write(data.join("own"), "x").unwrap();
+        let read = std::fs::read(data.join("planted"));
+        drop(acting);
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::PermissionDenied, "a secret of root");
+        let own = std::fs::metadata(data.join("own")).unwrap();
+        assert_eq!((own.uid(), own.gid()), (12345, 12346), "what was created");
+        std::fs::read(data.join("planted")).expect("root again");
         std::fs::remove_dir_all(base).unwrap();
     }
 

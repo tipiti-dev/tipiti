@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { ApiToken, CreatedToken, Status, TokenScope } from '../api.gen.ts';
-import { call, post, startSession } from '../api.ts';
+import type { ApiToken, Capabilities, CreatedToken, RawConfig, Status, TokenScope } from '../api.gen.ts';
+import { call, get, post, startSession } from '../api.ts';
 import { AccessHelp, Bind } from '../bind.tsx';
 import { Lines, Num, Select, Size, Text, Toggle } from '../fields.tsx';
 import { bytes, calendarDate, parseBytes } from '../format.ts';
@@ -8,8 +8,9 @@ import { isSaveShortcut } from '../lead.ts';
 import { LogServer } from '../log-server.tsx';
 import { LOG_MODES, PREFERRED, TOKEN_SCOPES } from '../options.ts';
 import { Pairing } from '../pairing.tsx';
-import { store, usePolling, useStore } from '../store.ts';
-import { Action, Card, Copy, Empty, Sections } from '../ui.tsx';
+import { type Review, store, usePolling, useStore } from '../store.ts';
+import { download, hasPasswords, readSettings } from '../transfer.ts';
+import { Action, Card, ChooseFile, Copy, Empty, Sections } from '../ui.tsx';
 
 const SECTIONS: [id: string, label: string][] = [
   ['settings/panel', 'Control panel'],
@@ -24,7 +25,7 @@ const SECTIONS: [id: string, label: string][] = [
   ['settings/file', 'File'],
 ];
 
-export function Settings() {
+export function Settings({ capabilities }: { capabilities?: Capabilities }) {
   return (
     <>
       <Sections items={SECTIONS} />
@@ -180,7 +181,7 @@ export function Settings() {
           help="Free addresses of your network, outside the DHCP range. The instance that works answers there, so devices need no second DNS server. Both need the full build, started as root on Linux."
         />
       </Pairing>
-      <Raw />
+      <Raw hasBackups={capabilities?.proxy ?? false} />
     </>
   );
 }
@@ -362,12 +363,59 @@ function Tokens() {
   );
 }
 
-/** The configuration file itself, comments included. */
-function Raw() {
+/** More lines than this would push the editor out of sight. */
+const MAX_CHANGES = 30;
+
+/** What an uploaded file would change. */
+function Reviewed({ review }: { review: Review }) {
+  const { name, changes, missing, error } = review;
+  const more = changes.length - MAX_CHANGES;
+  if (error)
+    return (
+      <div class="review" role="status">
+        <p>{name} cannot be used as it is. Correct it below, or close it.</p>
+        <p class="issue code">{error}</p>
+      </div>
+    );
+  return (
+    <div class="review" role="status">
+      {changes.length === 0 ? (
+        <p>{name} has the settings that are in use.</p>
+      ) : (
+        <>
+          <p>{name} changes these settings once you save it:</p>
+          <ul>
+            {/* Two records with the same name can have the same line. */}
+            {changes.slice(0, MAX_CHANGES).map((change, n) => (
+              <li key={`${n} ${change}`}>{change}</li>
+            ))}
+            {more > 0 && <li>{more} more</li>}
+          </ul>
+        </>
+      )}
+      {missing.length > 0 && (
+        <>
+          <p>It names files that this server does not have or cannot read. Copy them there first:</p>
+          <ul>
+            {missing.map(({ path, file }) => (
+              <li key={path}>
+                <code class="wrap">{file}</code> <span class="muted">{path}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The configuration file itself, comments included. Builds without the proxy have no command for backups. */
+function Raw({ hasBackups }: { hasBackups: boolean }) {
   const saved = useStore((s) => s.saved);
   const dirty = useStore((s) => s.dirty);
   const file = useStore((s) => s.file);
   const edited = useStore((s) => s.fileEdited);
+  const isPrivate = useStore((s) => s.saved !== null && hasPasswords(s.saved));
   // Begins with the button that saves.
   const save = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -382,12 +430,43 @@ function Raw() {
     <Card
       title="Configuration file"
       id="settings/file"
-      help="Everything above in one file. Invalid content is never applied."
+      help={
+        <>
+          All settings in one file. Invalid content is never applied. The login and the API tokens are not in
+          it
+          {hasBackups && (
+            <>
+              , nor is the certificate authority: <code>ampulexd backup</code> on the server saves those too
+            </>
+          )}
+          .{isPrivate && ' Keep a download private: the address of a list has a password in it.'}
+        </>
+      }
+      actions={
+        <>
+          <Action
+            run={async () => {
+              const { toml } = await get<RawConfig>('/config/raw');
+              download(isPrivate ? 'ampulex-private.toml' : 'ampulex.toml', toml);
+            }}
+          >
+            Download
+          </Action>
+          <ChooseFile
+            accept=".toml"
+            confirm={dropped}
+            run={async (chosen) => store.reviewFile(await readSettings(chosen))}
+          >
+            Upload
+          </ChooseFile>
+        </>
+      }
     >
       {file === null ? (
         <Action run={() => store.openFile()}>Edit as text</Action>
       ) : (
         <>
+          {file.review?.text === file.text && <Reviewed review={file.review} />}
           <textarea
             class="code"
             aria-label="Configuration file"

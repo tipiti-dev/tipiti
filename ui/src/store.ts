@@ -1,8 +1,18 @@
 // The configuration being edited. Every page changes one shared draft, and the
 // save bar sends all changes together.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { Applied, Config, ConfigDocument, ConfigIssue, RawConfig, SeenDevice } from './api.gen.ts';
+import type {
+  Applied,
+  CheckedConfig,
+  Config,
+  ConfigDocument,
+  ConfigIssue,
+  NamedFile,
+  RawConfig,
+  SeenDevice,
+} from './api.gen.ts';
 import { ApiFailure, call, get, post, whileVisible } from './api.ts';
+import { changesBetween, type SettingsFile } from './transfer.ts';
 
 /** Whether the path of an issue is that of a setting, or of a line or an entry inside it. */
 const isWithin = (issue: string, path: string) => `${issue}.`.startsWith(`${path}.`);
@@ -35,6 +45,17 @@ export function panelAddress(before?: Config['panel'], after?: Config['panel']):
   return `${after.tls === 'off' ? 'http' : 'https'}://${location.hostname}:${after.port}/`;
 }
 
+/** What an uploaded file would do. Nothing is changed before it is saved. */
+export interface Review {
+  name: string;
+  /** What it says, as long as nobody edits it. */
+  text: string;
+  changes: string[];
+  missing: NamedFile[];
+  /** Why it cannot be used. */
+  error: string;
+}
+
 class Store {
   saved: Config | null = null;
   draft: Config | null = null;
@@ -52,7 +73,7 @@ class Store {
   /** Where the panel is after a change of its port or encryption. */
   moved: string | null = null;
   /** The file as edited as text. It is here, so that other pages keep it. */
-  file: { raw: RawConfig; text: string } | null = null;
+  file: { raw: RawConfig; text: string; review?: Review } | null = null;
   /** The last save under way or waiting. */
   private last: Promise<unknown> | null = null;
   private revision = '';
@@ -141,6 +162,24 @@ class Store {
   async openFile() {
     const raw = await get<RawConfig>('/config/raw');
     this.file = { raw, text: raw.toml };
+    this.changed();
+  }
+
+  /** Opens an uploaded file in place of the one in use, and says what it would change. */
+  async reviewFile({ name, text }: SettingsFile) {
+    const [raw, current] = await Promise.all([get<RawConfig>('/config/raw'), get<ConfigDocument>('/config')]);
+    const review: Review = { name, text, changes: [], missing: [], error: '' };
+    try {
+      const { config, missing } = await post<CheckedConfig>('/config/check', { toml: text });
+      Object.assign(review, { missing, changes: changesBetween(current.config, config) });
+    } catch (error) {
+      // It can be corrected in the editor. Without an answer, there is nothing to say about it.
+      if (!(error instanceof ApiFailure) || error.status === 0) throw error;
+      const issues = error.body.issues ?? [];
+      review.error =
+        issues.length > 1 ? issues.map((i) => `${i.path}: ${i.message}`).join('\n') : error.message;
+    }
+    this.file = { raw, text, review };
     this.changed();
   }
 
@@ -233,6 +272,12 @@ class Store {
   /** The first message for a setting or for a line or an entry inside it. */
   issueWithin(path: string): string | undefined {
     return this.issues.find((issue) => isWithin(issue.path, path))?.message;
+  }
+
+  /** Says something in the save bar. */
+  warn(warning: string) {
+    this.warnings = [...this.warnings, warning];
+    this.changed();
   }
 
   /** Closes the notes about the last save. */

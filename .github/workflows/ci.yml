@@ -82,6 +82,9 @@ jobs:
       - name: Transparent mode and privilege separation
         if: matrix.os == 'ubuntu-latest'
         run: sudo crates/ampulexd/tests/gateway.sh target/debug/ampulexd
+      - name: Backup and restore between accounts
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo crates/ampulexd/tests/backup.sh target/debug/ampulexd
       - name: Two instances that share an address
         if: matrix.os == 'ubuntu-latest'
         run: sudo crates/ampulexd/tests/shared-address.sh target/debug/ampulexd

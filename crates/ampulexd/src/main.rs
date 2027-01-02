@@ -2,6 +2,10 @@
 
 mod app;
 mod authorities;
+#[cfg(feature = "backup")]
+mod backup;
+#[cfg(any(feature = "backup", feature = "proxy"))]
+mod ca_place;
 mod certificate;
 mod config_file;
 mod fetch;
@@ -48,6 +52,8 @@ Commands:
   check           Validate the configuration file and exit
   health          Exit successfully if the running daemon answers DNS
   set-password    Read a new panel password from standard input
+  backup <file>   Write a file with everything to keep, also while ampulexd runs
+  restore <file>  Put back what is in such a file, while ampulexd is stopped
   export-ca-key   Print the private key of the root certificate, to keep it offline
   remove-ca-key   Delete that key here; replacing the intermediate then needs it back
 
@@ -57,6 +63,7 @@ Options:
   --cache <directory> Another place for lists and logs, such as a RAM disk
   --panel <directory> Panel files, for builds without an embedded panel
   --proxy-data <directory>  Files of the proxy, including the CA key
+  --with-log          For backup: also the query log on the disk
   --profile <name>    First start only: minimal, standard or full
   --version           Print the version
   --help              Print this text
@@ -66,6 +73,9 @@ struct Arguments {
     paths: Paths,
     profile: Profile,
     command: String,
+    /// The file of `backup` and `restore`.
+    file: Option<std::path::PathBuf>,
+    with_log: bool,
     /// Set by the supervisor for the process it starts.
     supervised: bool,
 }
@@ -73,7 +83,14 @@ struct Arguments {
 fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option<Arguments>, String> {
     // Builds without the proxy target small devices, so they start small.
     let profile = if cfg!(feature = "standard") { Profile::Standard } else { Profile::Minimal };
-    let mut parsed = Arguments { paths: default_paths(), profile, command: String::new(), supervised: false };
+    let mut parsed = Arguments {
+        paths: default_paths(),
+        profile,
+        command: String::new(),
+        file: None,
+        with_log: false,
+        supervised: false,
+    };
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("missing value after {argument}"));
         match argument.as_str() {
@@ -83,6 +100,7 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
             "--cache" => parsed.paths.cache = Some(value()?.into()),
             "--proxy-data" => parsed.paths.proxy = Some(value()?.into()),
             "--supervised" => parsed.supervised = true,
+            "--with-log" => parsed.with_log = true,
             "--profile" => {
                 parsed.profile = match value()?.as_str() {
                     "minimal" => Profile::Minimal,
@@ -106,11 +124,24 @@ fn parse_arguments(mut arguments: impl Iterator<Item = String>) -> Result<Option
             command if parsed.command.is_empty() && !command.starts_with('-') => {
                 parsed.command = command.into()
             }
+            file if parsed.file.is_none() && takes_file(&parsed.command) && !file.starts_with('-') => {
+                parsed.file = Some(file.into())
+            }
             other => return Err(format!("unexpected argument: {other:?}; see ampulexd --help")),
         }
     }
+    if takes_file(&parsed.command) && parsed.file.is_none() {
+        return Err(format!("missing file | expected: ampulexd {} <file>", parsed.command));
+    }
+    if parsed.with_log && parsed.command != "backup" {
+        return Err("unexpected argument: \"--with-log\" | expected: with the command backup".into());
+    }
     make_absolute(&mut parsed.paths)?;
     Ok(Some(parsed))
+}
+
+fn takes_file(command: &str) -> bool {
+    matches!(command, "backup" | "restore")
 }
 
 fn print(text: &str) -> Result<(), String> {
@@ -151,6 +182,10 @@ fn main() -> ExitCode {
             "check" => check(&arguments.paths.config),
             "health" => health(&arguments.paths.data),
             "set-password" => set_password(&arguments.paths.data),
+            command @ ("backup" | "restore") => {
+                let file = arguments.file.as_deref().unwrap_or(Path::new(""));
+                back_up_or_restore(command, &arguments.paths, file, arguments.with_log)
+            }
             #[cfg(windows)]
             "service" => run_service(arguments),
             #[cfg(feature = "proxy")]
@@ -180,6 +215,24 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(feature = "backup")]
+fn back_up_or_restore(command: &str, paths: &Paths, file: &Path, with_log: bool) -> Result<(), String> {
+    let report = if command == "backup" {
+        backup::create(paths, file, with_log)
+    } else {
+        backup::restore(paths, file)
+    };
+    print(&report?)
+}
+
+#[cfg(not(feature = "backup"))]
+fn back_up_or_restore(command: &str, _: &Paths, _: &Path, _: bool) -> Result<(), String> {
+    Err(format!(
+        "this build has no command {command:?} | expected: a full build. On OpenWrt, \"Back up and move\" in \
+         docs/configuration.md has the commands that copy /etc/ampulex"
+    ))
 }
 
 fn check(path: &Path) -> Result<(), String> {
@@ -379,35 +432,8 @@ fn reload_report(result: ampulex_api::ApiResult<ampulex_protocol::api::Applied>)
 /// The root key of the CA that this installation uses.
 #[cfg(feature = "proxy")]
 fn root_key(paths: &Paths) -> Result<std::path::PathBuf, String> {
-    use ampulex_proxy::{ROOT_CERT, ROOT_KEY};
-    // The proxy keeps its files beside the data directory when it has a user of
-    // its own, and inside it otherwise.
-    let [beside, inside] = [true, false].map(|is_isolated| paths.proxy(is_isolated));
-    let holds_ca = |directory: &Path| {
-        for file in [ROOT_CERT, ROOT_KEY] {
-            let file = directory.join(file);
-            // A directory that cannot be looked into may hold the CA in use.
-            if file.try_exists().map_err(|e| format!("cannot look for {}: {e}", file.display()))? {
-                return Ok::<_, String>(true);
-            }
-        }
-        Ok(false)
-    };
-    let in_beside = holds_ca(&beside)?;
-    let directory = match (in_beside, beside != inside && holds_ca(&inside)?) {
-        // One is left over from before, and nothing tells which.
-        (true, true) => {
-            return Err(format!(
-                "there is a CA in {} and in {} | expected: one. Name the directory that the daemon uses with \
-                 --proxy-data, or delete the other",
-                beside.display(),
-                inside.display()
-            ));
-        }
-        (false, true) => inside,
-        _ => beside,
-    };
-    let key = directory.join(ROOT_KEY);
+    let directory = ca_place::ca_directory(paths)?.unwrap_or_else(|| paths.proxy(true));
+    let key = directory.join(ampulex_proxy::ROOT_KEY);
     if key.is_file() {
         return Ok(key);
     }
@@ -749,6 +775,9 @@ mod tests {
             (&["--profile", "huge"], "invalid profile: \"huge\""),
             (&["--nope"], "unexpected argument: \"--nope\""),
             (&["run", "again"], "unexpected argument: \"again\""),
+            (&["backup"], "missing file | expected: ampulexd backup <file>"),
+            (&["restore", "a", "b"], "unexpected argument: \"b\""),
+            (&["restore", "a", "--with-log"], "expected: with the command backup"),
         ] {
             let error = parse(bad).err().unwrap();
             assert!(error.contains(expected), "{error}");

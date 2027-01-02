@@ -35,6 +35,8 @@ fn main() {
         LogExportTestResult,
         ConfigDocument,
         RawConfig,
+        ConfigText,
+        CheckedConfig,
         Applied,
         UpstreamStatus,
         UpstreamTest,

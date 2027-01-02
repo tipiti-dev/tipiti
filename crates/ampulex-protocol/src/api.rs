@@ -239,6 +239,24 @@ api_types! {
         pub toml: String,
     }
 
+    pub struct ConfigText {
+        pub toml: String,
+    }
+
+    /// What a configuration file means before it is used.
+    pub struct CheckedConfig {
+        pub config: Config,
+        /// Files that it names and that the daemon cannot read.
+        pub missing: Vec<NamedFile>,
+    }
+
+    /// A file that a setting names.
+    pub struct NamedFile {
+        /// The setting, such as `panel.cert`.
+        pub path: String,
+        pub file: String,
+    }
+
     pub struct Applied {
         pub revision: String,
         /// Settings that were saved but could not take full effect.

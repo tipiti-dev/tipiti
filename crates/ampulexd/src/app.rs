@@ -120,6 +120,9 @@ pub struct App {
     /// Wakes the periodic work that rests while its feature is off.
     pub configured: Notify,
     pub started: Instant,
+    /// Held while the daemon runs, so that nobody restores a backup meanwhile.
+    #[cfg(feature = "backup")]
+    _lock: Option<std::fs::File>,
 }
 
 #[derive(Clone, Default)]
@@ -249,6 +252,8 @@ impl App {
     pub async fn start(paths: Paths, initial: Config, launcher: Launcher) -> Result<Arc<Self>, String> {
         files::create_private_directory(&paths.data)
             .map_err(|e| format!("cannot create {}: {e}", paths.data.display()))?;
+        #[cfg(feature = "backup")]
+        let lock = crate::backup::claim(&paths.data)?;
         files::create_private_directory(paths.cache())
             .map_err(|e| format!("cannot create {}: {e}", paths.cache().display()))?;
         let file = ConfigFile::new(&paths.config);
@@ -298,6 +303,8 @@ impl App {
             configured: Notify::new(),
             started: Instant::now(),
             paths,
+            #[cfg(feature = "backup")]
+            _lock: lock,
         });
         let config = app.settings();
         let (rules, certificate) = app.access_or_fallback(&config)?;
@@ -1141,6 +1148,18 @@ impl Backend for App {
             Ok(new)
         };
         self.shared()?.apply(change, true).await
+    }
+
+    async fn check_config(&self, text: ConfigText) -> ApiResult<CheckedConfig> {
+        let (first, old) = (self.pairing.first_name(), self.settings());
+        // Many rules take long, and DNS uses this thread.
+        let check = move || {
+            let config = config_file::parse(&text.toml)?;
+            Pairing::check_change(first.as_deref(), &old, &config)?;
+            Ok::<_, ConfigError>(CheckedConfig { missing: config_file::missing_files(&config), config })
+        };
+        let checked = tokio::task::spawn_blocking(check).await;
+        Ok(checked.map_err(|error| ApiFailure::new(500, error.to_string()))??)
     }
 
     async fn reload_config(&self) -> ApiResult<Applied> {
