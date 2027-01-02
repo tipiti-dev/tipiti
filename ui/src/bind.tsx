@@ -55,7 +55,7 @@ function askForInterfaces() {
 }
 
 /** The interfaces of the server, asked when the page opens or becomes visible. */
-function useInterfaces(): Interface[] {
+export function useInterfaces(): Interface[] {
   const [found, setFound] = useState(known);
   useEffect(() => {
     readers.add(setFound);

@@ -104,6 +104,7 @@ OpenWrt sets for all packages, makes the program a third smaller.
 
 - [Configuration](docs/configuration.md), with how to [back up and move](docs/configuration.md#back-up-and-move)
 - [Proxy, certificate and transparent mode](docs/proxy.md)
+- [Devices on Tailscale and WireGuard](docs/vpn.md)
 - [Design decisions and dependencies](docs/decisions.md)
 - [Design of the control panel](docs/design.md)
 - [What is verified, and what is not yet](docs/acceptance.md)

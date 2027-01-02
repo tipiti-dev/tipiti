@@ -18,6 +18,7 @@ import { milliseconds, number, queries } from '../format.ts';
 import { useAdding } from '../lead.ts';
 import { BLOCK_MODES } from '../options.ts';
 import { store, usePolling, useStore, useStoreCopy } from '../store.ts';
+import { Tailscale } from '../tailscale.tsx';
 import { Action, Badge, Card, Empty, Sections } from '../ui.tsx';
 import { uniqueId } from './filters.tsx';
 
@@ -107,6 +108,7 @@ export function Dns() {
         help="Give one of these addresses to your devices, or to your router as its DNS server."
       >
         <Bind path="dns.bind" label="Answer DNS queries on" />
+        <Tailscale />
         <div class="grid">
           <Num path="dns.port" label="Port" min={1} max={65535} />
           <Num path="dns.rate_limit" label="Rate limit" unit="queries/s per client" help="0 turns it off." />
