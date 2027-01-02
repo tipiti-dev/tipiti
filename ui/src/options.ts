@@ -12,6 +12,7 @@ export const BLOCK_MODES: [BlockMode, string][] = [
 export const TOKEN_SCOPES: [TokenScope, string][] = [
   ['full', 'Everything the panel can'],
   ['metrics', 'Only read metrics'],
+  ['log', 'Only read the query log'],
 ];
 
 export const PREFERRED: [Preferred, string][] = [

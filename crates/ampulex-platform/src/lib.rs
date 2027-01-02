@@ -9,6 +9,7 @@ pub mod firewall;
 mod forward;
 pub mod interfaces;
 pub mod listen;
+pub mod machine;
 pub mod memory;
 pub mod neighbors;
 #[cfg(target_os = "linux")]

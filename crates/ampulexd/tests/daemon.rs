@@ -1030,6 +1030,75 @@ fn a_bind_setting_without_an_address_is_reported() {
     assert_eq!(daemon.resolve("example.com"), "192.0.2.1");
 }
 
+#[test]
+fn a_log_server_gets_exactly_what_the_log_gets() {
+    /// One message, with its length before it.
+    fn read_entry(stream: &mut TcpStream) -> Value {
+        let mut length = String::new();
+        let mut byte = [0];
+        loop {
+            stream.read_exact(&mut byte).expect("a message");
+            if byte[0] == b' ' {
+                break;
+            }
+            length.push(char::from(byte[0]));
+        }
+        let mut message = vec![0; length.parse().unwrap()];
+        stream.read_exact(&mut message).unwrap();
+        let message = String::from_utf8(message).unwrap();
+        let (header, json) = message.split_once(" - ").unwrap();
+        assert!(header.starts_with("<30>1 ") && header.ends_with(" query"), "{header}");
+        serde_json::from_str(json).unwrap()
+    }
+    let upstream = FakeUpstream::start();
+    let device = "[[device]]\nid = \"laptop\"\nname = \"Laptop\"\nmatch = [\"127.0.0.1\"]\n";
+    let daemon = Daemon::start(&upstream, device);
+    let state = || daemon.api("GET", "/log/export", None).json()["state"].clone();
+    let metrics = || daemon.api("GET", "/metrics", None).body;
+    assert_eq!(state(), "off");
+    assert!(!metrics().contains("log_export"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("tcp://{}", listener.local_addr().unwrap());
+    let reply = save(&daemon, daemon.panel, |config| {
+        config["log"] = json!({
+            "queries": "blocked", "keep_days": 0, "exclude": ["secret.ads.example"],
+            "anonymize": true, "full_urls": false, "export": { "url": url },
+        });
+    });
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(
+        daemon.config_text().contains(&format!("[log.export]\nurl = \"{url}\"")),
+        "{}",
+        daemon.config_text()
+    );
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for name in ["example.com", "secret.ads.example", "ads.example", "sub.ads.example"] {
+        daemon.resolve(name);
+    }
+    let received = [read_entry(&mut stream), read_entry(&mut stream)];
+    let client = json!(["ads.example", "sub.ads.example"]);
+    assert_eq!(json!([received[0]["domain"], received[1]["domain"]]), client);
+    assert_eq!((&received[0]["client"], received[0].get("device")), (&json!("127.0.0.0"), None));
+    let mut logged = daemon.api("GET", "/queries", None).json()["entries"].clone();
+    logged.as_array_mut().unwrap().reverse();
+    assert_eq!(logged, json!(received), "the log here and the log server");
+    assert!(metrics().contains("ampulex_log_export_dropped_total 0\n"), "{}", metrics());
+
+    // Another setting leaves the connection alone.
+    assert_eq!(save(&daemon, daemon.panel, |config| config["log"]["keep_days"] = json!(1)).status, 200);
+    daemon.resolve("ads.example");
+    assert_eq!(read_entry(&mut stream)["domain"], "ads.example");
+    let reply = save(&daemon, daemon.panel, |config| {
+        config["log"].as_object_mut().unwrap().remove("export");
+    });
+    assert_eq!((reply.status, state()), (200, json!("off")));
+    assert_eq!(stream.read(&mut [0]).unwrap_or(0), 0, "expected: a closed connection");
+    let refused = daemon.api("POST", "/log/export/test", Some(&json!({ "url": "logs.example" })));
+    assert!(refused.status == 422 && refused.body.contains("invalid log server"), "{}", refused.body);
+}
+
 /// Saves a changed configuration through the panel on `port`.
 fn save(daemon: &Daemon, port: u16, change: impl FnOnce(&mut Value)) -> Reply {
     let bearer = format!("Bearer {}", daemon.token);

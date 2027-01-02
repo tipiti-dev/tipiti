@@ -55,6 +55,12 @@ pub trait Backend: Send + Sync + 'static {
     fn queries(&self, filter: QueryFilter) -> impl Future<Output = QueryPage> + Send;
     fn clear_queries(&self) -> impl Future<Output = ApiResult<()>> + Send;
 
+    fn log_export(&self) -> LogExportStatus;
+    fn test_log_export(
+        &self,
+        test: LogExportTest,
+    ) -> impl Future<Output = ApiResult<LogExportTestResult>> + Send;
+
     fn config(&self) -> ConfigDocument;
     fn raw_config(&self) -> RawConfig;
     fn put_config(&self, document: ConfigDocument) -> impl Future<Output = ApiResult<Applied>> + Send;

@@ -1306,6 +1306,18 @@
             },
             "type": "array"
           },
+          "export": {
+            "default": null,
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LogExportConfig",
+                "description": "Sends each new entry to a log server too. Without this table, nothing is sent."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "full_urls": {
             "default": false,
             "description": "Record full URLs of inspected requests. Off unless chosen explicitly.",
@@ -1323,6 +1335,103 @@
             "default": "all"
           }
         },
+        "type": "object"
+      },
+      "LogExportConfig": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "description": "A syslog server: `tls://`, `tcp://` or `udp://` with a host and perhaps a port.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "LogExportState": {
+        "enum": [
+          "off",
+          "connecting",
+          "connected",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "LogExportStatus": {
+        "description": "How sending the query log to the server in `log.export` goes.",
+        "properties": {
+          "dropped": {
+            "description": "Entries given up since then, because too many waited or they could not be sent.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "description": "Why the last connection failed or ended.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent": {
+            "description": "Entries handed to the connection since `log.export` was set or the\ndaemon started. Syslog has no answer that says whether they arrived.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/LogExportState"
+          },
+          "waiting": {
+            "description": "Entries that wait now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "sent",
+          "dropped",
+          "waiting"
+        ],
+        "type": "object"
+      },
+      "LogExportTest": {
+        "properties": {
+          "url": {
+            "description": "As in `log.export.url`. It does not have to be saved.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "LogExportTestResult": {
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The message as it was sent, with the made-up entry.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "Whether the entry was sent. Over UDP, nothing tells if anyone listens.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "message"
+        ],
         "type": "object"
       },
       "LogMode": {
@@ -2750,6 +2859,7 @@
         "enum": [
           "full",
           "metrics",
+          "log",
           "pair"
         ],
         "type": "string"
@@ -3283,6 +3393,7 @@
     },
     "/api/v1/events": {
       "get": {
+        "description": "Also for API tokens with the scope `log`.",
         "operationId": "Events",
         "parameters": [
           {
@@ -3295,7 +3406,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Server-sent events: `query` and `status`, or one of them with `only`"
+            "description": "Server-sent events: `query` and `status`, or one of them with `only`. A token with the scope `log` needs `only=query`"
           },
           "default": {
             "content": {
@@ -3316,7 +3427,7 @@
             "token": []
           }
         ],
-        "summary": "Server-sent events: `query` and `status`, or one of them with `only`"
+        "summary": "Server-sent events: `query` and `status`, or one of them with `only`. A token with the scope `log` needs `only=query`"
       }
     },
     "/api/v1/info": {
@@ -3469,6 +3580,88 @@
           }
         ],
         "summary": "Download lists now"
+      }
+    },
+    "/api/v1/log/export": {
+      "get": {
+        "operationId": "LogExport",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogExportStatus"
+                }
+              }
+            },
+            "description": "How sending the query log to a log server goes"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "How sending the query log to a log server goes"
+      }
+    },
+    "/api/v1/log/export/test": {
+      "post": {
+        "operationId": "TestLogExport",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogExportTest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogExportTestResult"
+                }
+              }
+            },
+            "description": "Send a made-up entry to a log server"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          },
+          {
+            "token": []
+          }
+        ],
+        "summary": "Send a made-up entry to a log server"
       }
     },
     "/api/v1/login": {
@@ -4193,6 +4386,7 @@
         "summary": "Delete the query log"
       },
       "get": {
+        "description": "Also for API tokens with the scope `log`.",
         "operationId": "Queries",
         "parameters": [
           {

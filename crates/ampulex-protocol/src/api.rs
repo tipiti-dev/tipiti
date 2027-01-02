@@ -191,6 +191,36 @@ api_types! {
         pub rule: String,
     }
 
+    /// How sending the query log to the server in `log.export` goes.
+    #[derive(Default)]
+    pub struct LogExportStatus {
+        pub state: LogExportState,
+        /// Why the last connection failed or ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        /// Entries handed to the connection since `log.export` was set or the
+        /// daemon started. Syslog has no answer that says whether they arrived.
+        pub sent: u64,
+        /// Entries given up since then, because too many waited or they could not be sent.
+        pub dropped: u64,
+        /// Entries that wait now.
+        pub waiting: u64,
+    }
+
+    pub struct LogExportTest {
+        /// As in `log.export.url`. It does not have to be saved.
+        pub url: String,
+    }
+
+    pub struct LogExportTestResult {
+        /// Whether the entry was sent. Over UDP, nothing tells if anyone listens.
+        pub ok: bool,
+        /// The message as it was sent, with the made-up entry.
+        pub message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+    }
+
     pub struct ConfigDocument {
         /// Changes with every edit; send it back to avoid overwriting someone else's.
         pub revision: String,
@@ -550,8 +580,22 @@ api_enums! {
         Full,
         /// Only read `/metrics`.
         Metrics,
+        /// Only read the query log and its new entries.
+        Log,
         /// Only what a paired instance needs. Pairing creates it.
         Pair,
+    }
+
+    pub enum LogExportState {
+        /// There is no `log.export`.
+        #[default]
+        Off,
+        /// The first attempt is under way.
+        Connecting,
+        /// Over UDP, this only means that entries are sent.
+        Connected,
+        /// It is tried again after a pause.
+        Failed,
     }
 
     /// Why a pair is not inspected.
@@ -591,12 +635,13 @@ api_enums! {
 
 impl TokenScope {
     /// Every scope but `full`.
-    pub const LIMITED: [Self; 2] = [Self::Metrics, Self::Pair];
+    pub const LIMITED: [Self; 3] = [Self::Metrics, Self::Log, Self::Pair];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
             Self::Metrics => "metrics",
+            Self::Log => "log",
             Self::Pair => "pair",
         }
     }

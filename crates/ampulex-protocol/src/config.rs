@@ -3,6 +3,7 @@
 
 use crate::{
     ByteSize,
+    log_server::LogServer,
     net::{BindTarget, Cidr, Network, is_interface_name, is_web_address, parse_mac, without_login},
     time_zone::TimeZone,
 };
@@ -255,6 +256,14 @@ config_types! {
         pub anonymize: bool,
         /// Record full URLs of inspected requests. Off unless chosen explicitly.
         pub full_urls: bool,
+        /// Sends each new entry to a log server too. Without this table, nothing is sent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub export: Option<LogExportConfig>,
+    }
+
+    pub struct LogExportConfig {
+        /// A syslog server: `tls://`, `tcp://` or `udp://` with a host and perhaps a port.
+        pub url: String,
     }
 
     #[serde(default)]
@@ -661,7 +670,14 @@ impl Default for LimitsConfig {
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { queries: LogMode::All, keep_days: 0, exclude: Vec::new(), anonymize: false, full_urls: false }
+        Self {
+            queries: LogMode::All,
+            keep_days: 0,
+            exclude: Vec::new(),
+            anonymize: false,
+            full_urls: false,
+            export: None,
+        }
     }
 }
 
@@ -932,6 +948,19 @@ pub fn time_of_day(text: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("invalid time: {text:?} | expected: 00:00 to 23:59, such as 21:00"))
 }
 
+/// The host in lowercase and the port of `host`, `host:port` or `[IPv6]:port`.
+pub(crate) fn host_and_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let (host, port) = rest.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        (host, port.strip_prefix(':').or(port.is_empty().then_some(""))?)
+    } else {
+        authority.split_once(':').unwrap_or((authority, ""))
+    };
+    let port = if port.is_empty() { default_port } else { port.parse().ok()? };
+    (port != 0 && is_address_or_name(host)).then(|| (host.to_ascii_lowercase(), port))
+}
+
 pub const UPSTREAM_SCHEMES: [(&str, u16); 5] =
     [("udp", 53), ("tcp", 53), ("tls", 853), ("https", 443), ("quic", 853)];
 
@@ -977,24 +1006,14 @@ impl std::str::FromStr for UpstreamUrl {
             Some(at) => rest.split_at(at),
             None => (rest, ""),
         };
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let (host, port) = rest.split_once(']').ok_or_else(invalid)?;
-            host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
-            (host, port.strip_prefix(':').or(port.is_empty().then_some("")).ok_or_else(invalid)?)
-        } else {
-            authority.split_once(':').unwrap_or((authority, ""))
-        };
-        let port = if port.is_empty() { default_port } else { port.parse().map_err(|_| invalid())? };
-        if port == 0 || !is_address_or_name(host) {
-            return Err(invalid());
-        }
+        let (host, port) = host_and_port(authority, default_port).ok_or_else(invalid)?;
         let path = match (scheme, path) {
             ("https", "" | "/") => "/dns-query",
             ("https", path) if path.bytes().all(|b| b.is_ascii_graphic()) => path,
             (_, "" | "/") => "",
             _ => return Err(invalid()),
         };
-        Ok(Self { scheme, host: host.to_ascii_lowercase(), port, path: path.into() })
+        Ok(Self { scheme, host, port, path: path.into() })
     }
 }
 
@@ -1100,6 +1119,9 @@ impl Config {
         for (n, name) in self.log.exclude.iter().enumerate() {
             // Connections of the proxy without a name have the address instead.
             i.check(format!("log.exclude.{n}"), address_or_name(name));
+        }
+        if let Some(export) = &self.log.export {
+            i.check("log.export.url", export.url.parse::<LogServer>());
         }
         i.at_least("panel.session_hours", self.panel.session_hours, 1);
         if self.proxy.default_level == Level::Inspect {
@@ -1565,6 +1587,22 @@ mod tests {
     }
 
     /// As a name, a mistyped address would be an alias that leads nowhere.
+    #[test]
+    fn a_log_server_is_optional_and_checked() {
+        let parse = |text: &str| toml::from_str::<Config>(text).map_err(|error| error.to_string());
+        let config = Config::default();
+        assert!(config.log.export.is_none() && !toml::to_string(&config).unwrap().contains("export"));
+        let config = parse("[log.export]\nurl = \"tls://logs.example.com\"").unwrap();
+        assert_eq!(config.validate(), []);
+        assert_eq!(config.shared_part().log, config.log, "a pair shares it");
+        let issues = parse("[log.export]\nurl = \"logs.example.com\"").unwrap().validate();
+        assert!(
+            issues.len() == 1 && issues[0].path == "log.export.url" && issues[0].message.contains("tls://"),
+            "{issues:?} | expected: one for log.export.url"
+        );
+        assert!(parse("[log.export]").unwrap_err().contains("url"), "a table without an address");
+    }
+
     #[test]
     fn records_lead_to_addresses_or_names() {
         let invalid = |value: &str| {

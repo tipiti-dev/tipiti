@@ -628,6 +628,10 @@ async fn api<B: Backend>(
         }
         RouteId::Events => {
             let wanted = Wanted::parse(query_parameter(request, "only").as_deref())?;
+            if wanted.status && matches!(identity, Identity::Token { scope: TokenScope::Log, .. }) {
+                let message = "invalid only for a token with the scope log | expected: only=query";
+                return Err(ApiFailure::new(403, message));
+            }
             let command = is_local_command(auth, connection, request.headers());
             events(panel.clone(), identity, (connection, command), wanted)
         }
@@ -664,6 +668,8 @@ async fn api<B: Backend>(
         RouteId::PutRawConfig => ok(backend.put_raw_config(read(request, body).await?).await?),
         RouteId::ReloadConfig => ok(backend.reload_config().await?),
         RouteId::Upstreams => ok(backend.upstreams()),
+        RouteId::LogExport => ok(backend.log_export()),
+        RouteId::TestLogExport => ok(backend.test_log_export(read(request, body).await?).await?),
         RouteId::TestUpstream => ok(backend.test_upstream(read(request, body).await?).await),
         RouteId::Lists => ok(backend.lists()),
         RouteId::UpdateLists => {
@@ -888,9 +894,15 @@ mod tests {
             self.journal.get_or_init(|| broadcast::channel(1).0).subscribe()
         }
         async fn queries(&self, _: QueryFilter) -> QueryPage {
-            unimplemented!()
+            QueryPage { entries: Vec::new(), next: None }
         }
         async fn clear_queries(&self) -> ApiResult<()> {
+            unimplemented!()
+        }
+        fn log_export(&self) -> LogExportStatus {
+            unimplemented!()
+        }
+        async fn test_log_export(&self, _: LogExportTest) -> ApiResult<LogExportTestResult> {
             unimplemented!()
         }
         fn config(&self) -> ConfigDocument {
@@ -1157,6 +1169,35 @@ mod tests {
         let bearer = format!("\r\nauthorization: Bearer {}", test.panel.auth.local_token());
         let answer = test.post(true, "/tokens", &bearer, "{\"name\":\"x\",\"scope\":\"metric\"}").await;
         assert!(answer.starts_with("HTTP/1.1 400"), "an unknown scope must not become full: {answer}");
+    }
+
+    #[tokio::test]
+    async fn a_log_token_reads_queries_and_their_events_and_nothing_else() {
+        let test = TestPanel::ready("log-scope");
+        let token = test.panel.auth.create_token("x", TokenScope::Log).unwrap().unwrap().token;
+        let bearer = format!("\r\nauthorization: Bearer {token}");
+        for path in ["/queries", "/queries?client=tv", "/events?only=query"] {
+            let answer = test.get(true, path, &bearer).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{path} | received: {answer}");
+        }
+        for path in ["/events", "/events?only=status"] {
+            let answer = test.get(true, path, &bearer).await;
+            assert!(
+                answer.starts_with("HTTP/1.1 403") && answer.contains("only=query"),
+                "{path} | expected: 403 that names only=query | received: {answer}"
+            );
+        }
+        let allowed = [RouteId::Queries, RouteId::Events];
+        for route in routes::ROUTES.iter().filter(|r| !r.public && !allowed.contains(&r.id)) {
+            let path = route.path.replace("{id}", "ab12");
+            let head = format!("{} {API_PREFIX}{path} HTTP/1.1{bearer}", route.method.as_str());
+            let answer = test.send(true, true, &head, "{}").await;
+            assert!(
+                answer.starts_with("HTTP/1.1 403") && answer.contains("invalid token scope: log"),
+                "{} {path} | expected: 403 that names the scope | received: {answer}",
+                route.method.as_str()
+            );
+        }
     }
 
     /// Reads until `done` or until the connection closes.

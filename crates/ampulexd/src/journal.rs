@@ -9,6 +9,7 @@ mod stats;
 #[cfg(test)]
 mod tests;
 
+use crate::log_export::LogExport;
 use ampulex_api::QueryFilter;
 use ampulex_dns::{Event, Observer};
 use ampulex_platform::lock;
@@ -17,6 +18,7 @@ use ampulex_protocol::api::Reason;
 use ampulex_protocol::{
     api::{Bucket, Counters, Outcome, QueryEntry, QueryPage, Stats},
     config::{Config, DEFAULT_POLICY, LogMode},
+    log_server::LogServer,
     net::Cidr,
 };
 #[cfg(feature = "proxy")]
@@ -223,6 +225,8 @@ pub struct Journal {
     recent: Mutex<Recent>,
     seen: Mutex<HashMap<IpAddr, Seen>>,
     live: broadcast::Sender<Arc<QueryEntry>>,
+    /// Exists only with `log.export`.
+    export: Mutex<Option<Arc<LogExport>>>,
     disk: DiskLog,
     /// Entries in files with a smaller id are from before the start.
     restore_before: u64,
@@ -245,6 +249,7 @@ impl Journal {
             recent: Mutex::new(recent),
             seen: Mutex::default(),
             live: broadcast::channel(256).0,
+            export: Mutex::default(),
             restore_before: disk.last_id() + 1,
             disk,
         })
@@ -266,6 +271,20 @@ impl Journal {
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<QueryEntry>> {
         self.live.subscribe()
+    }
+
+    /// Sends new entries to `server` from now on. One that gets them already
+    /// keeps its connection; `start` makes that to another one.
+    pub fn export_to(&self, server: Option<LogServer>, start: impl FnOnce(LogServer) -> LogExport) {
+        let mut export = lock(&self.export);
+        if export.as_ref().map(|export| export.server()) != server.as_ref() {
+            *export = server.map(|server| Arc::new(start(server)));
+        }
+    }
+
+    /// Where the entries go besides this log. Others than queries can use it too.
+    pub fn export(&self) -> Option<Arc<LogExport>> {
+        lock(&self.export).clone()
     }
 
     pub fn memory_used(&self) -> usize {
@@ -324,7 +343,7 @@ impl Journal {
         entry.blocked += u64::from(blocked);
     }
 
-    /// Stores an entry and passes it to the disk log and open panels.
+    /// Stores an entry and passes it to the disk log, open panels and the log server.
     fn store(&self, mut entry: Entry<'_>) {
         if lock(&self.settings).anonymize {
             entry.client = network_of(entry.client);
@@ -339,6 +358,10 @@ impl Journal {
             let _ = self.live.send(Arc::new(entry.to_api(id)));
         }
         recent.push(id, &entry);
+        drop(recent);
+        if let Some(export) = self.export() {
+            export.send("query", id, || entry.to_api(id));
+        }
     }
 
     #[cfg(feature = "proxy")]

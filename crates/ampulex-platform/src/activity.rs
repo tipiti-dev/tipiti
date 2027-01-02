@@ -148,6 +148,16 @@ pub fn keep_alive(stream: &TcpStream) {
     let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&probes());
 }
 
+/// Ends a connection whose peer confirms nothing for `timeout` although data is
+/// on the way. Other systems than Linux take minutes, as they decide.
+pub fn give_up_after<'s>(stream: impl Into<socket2::SockRef<'s>>, timeout: Duration) {
+    let socket = stream.into();
+    #[cfg(target_os = "linux")]
+    let _ = socket.set_tcp_user_timeout(Some(timeout));
+    #[cfg(not(target_os = "linux"))]
+    let _ = (socket, timeout);
+}
+
 /// Raises the number of files and connections this process may have open to
 /// what the system permits. The usual start value of 1024 is less than the
 /// configurable limits of connections.
@@ -203,6 +213,15 @@ mod tests {
         client.shutdown().await.unwrap();
         assert!(!copy.await.unwrap());
         assert!(started.elapsed() <= 2 * HALF_CLOSED, "{:?}", started.elapsed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_peer_that_confirms_nothing_is_given_up() {
+        // Without a port, which another test may have just found to be free.
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        give_up_after(&socket, IDLE);
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(IDLE));
     }
 
     #[tokio::test(start_paused = true)]
